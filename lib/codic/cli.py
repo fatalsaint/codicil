@@ -189,6 +189,28 @@ def _slot_name(f: Codic, role: str, roster: dict, live: dict) -> str:
     sys.exit(f"no free slot for role {role}")
 
 
+def _start_slot(f: Codic, backend, role: str, name: str, mode: str = "", cwd: str = "") -> tuple:
+    """Launch one role slot and register it; shared by `launch` and `dispatch --fresh`."""
+    rc = f.role_cfg(role)
+    ca = f.launcher(rc["agent"])
+    cmd = f.agent_command(role)
+    mode = mode or f.launch_mode()
+    if mode == "window":
+        mode = "workspace"
+    env = {str(k): str(v) for k, v in (f.cfg["llm"].get("env") or {}).items()}
+    kind = ca.get("herdr_kind", "")
+    # herdr's `agent start` launches the kind's canonical executable itself;
+    # args after -- are native args only. Plain-command launches need the exe.
+    launch_cmd = cmd[1:] if (kind and backend.name == "herdr") else cmd
+    info = backend.start(name, launch_cmd, mode, cwd or str(f.repo), kind=kind, env=env)
+    roster = S.roster_load(f)
+    roster[name] = {"role": role, "agent": rc["agent"], "model": rc["model"],
+                    "mode": mode, "target": info["target"], "kind": info["kind"],
+                    "started": S.now_utc()}
+    S.roster_save(f, roster)
+    return info, roster[name]
+
+
 def cmd_launch(f: Codic, a) -> int:
     rc = f.role_cfg(a.role)
     ca = f.launcher(rc["agent"])
@@ -206,24 +228,10 @@ def cmd_launch(f: Codic, a) -> int:
     live = backend.list_agents()
     name = a.name or _slot_name(f, a.role, roster, live)
     H.validate_name(name)
-    ca = f.launcher(rc["agent"])
-    cmd = f.agent_command(a.role)
-    mode = (a.mode or f.launch_mode())
-    if mode == "window":
-        mode = "workspace"
-    cwd = str(Path(a.dir).resolve()) if a.dir else str(f.repo)
-    env = {str(k): str(v) for k, v in (f.cfg["llm"].get("env") or {}).items()}
-    kind = ca.get("herdr_kind", "")
-    # herdr's `agent start` launches the kind's canonical executable itself;
-    # args after -- are native args only. Plain-command launches need the exe.
-    launch_cmd = cmd[1:] if (kind and backend.name == "herdr") else cmd
-    info = backend.start(name, launch_cmd, mode, cwd, kind=kind, env=env)
-    roster[name] = {"role": a.role, "agent": rc["agent"], "model": rc["model"],
-                    "mode": mode, "target": info["target"], "kind": info["kind"],
-                    "started": S.now_utc()}
-    S.roster_save(f, roster)
-    print(f"launched {name} ({a.role}, {rc['agent']}"
-          f"{', ' + rc['model'] if rc['model'] else ''}) as {mode}: {info['target']}")
+    info, entry = _start_slot(f, backend, a.role, name, mode=a.mode or "",
+                              cwd=str(Path(a.dir).resolve()) if a.dir else "")
+    print(f"launched {name} ({a.role}, {entry['agent']}"
+          f"{', ' + entry['model'] if entry['model'] else ''}) as {entry['mode']}: {info['target']}")
     B.run_board(f, backend, quiet=True)
     return 0
 
@@ -455,10 +463,40 @@ def _claim_ticket(f: Codic, tid: str, slot: str) -> int:
     return epoch + 1
 
 
+def _boot_conflict(f: Codic, slot: str, boot: str, tid: str) -> str:
+    """One ticket per session (6.1, I16): a slot's boot may carry evidence
+    for at most one ticket. Returns the other ticket id sharing this boot."""
+    if not boot:
+        return ""
+    for rp in sorted(f.reports_dir.glob("*.md")) if f.reports_dir.exists() else []:
+        parts = rp.read_text().split("\n", 1)[0].split("  ")
+        if (len(parts) >= 5 and parts[1] == slot and parts[4] == f"boot={boot}"
+                and parts[2].startswith("ticket ") and parts[2][7:] != tid):
+            return parts[2][7:]
+    for vp in sorted(f.evidence_dir.glob("*/verdict*.md")) if f.evidence_dir.exists() else []:
+        txt = vp.read_text()
+        if (f"slot: {slot}\n" in txt and f"boot: {boot}\n" in txt
+                and vp.parent.name != tid):
+            return vp.parent.name
+    return ""
+
+
 def cmd_dispatch(f: Codic, a) -> int:
     p = _find_ticket(f, a.id)
     t = T.load(p)
     t["_state"] = p.parent.name
+    if a.send:
+        H.validate_name(a.send)
+        if not a.fresh:
+            for cp in sorted(f.claims_dir.glob("*.claim")) if f.claims_dir.exists() else []:
+                try:
+                    c = json.loads(cp.read_text())
+                except Exception:
+                    continue
+                if c.get("slot") == a.send and cp.stem != str(t["id"]):
+                    sys.exit(f"one ticket per session: slot {a.send!r} still holds ticket "
+                             f"{cp.stem} (epoch {c.get('epoch')}); finish or move it, or "
+                             "relaunch the slot with --fresh")
     text = S.dispatch_render(f, t, a.delta, a.budget, a.send or "")
     for msg in S.dispatch_check_size(f, text, "dispatch"):
         sys.exit(msg)
@@ -474,7 +512,30 @@ def cmd_dispatch(f: Codic, a) -> int:
     print(text)
     print(f"[saved {out.relative_to(f.root)}] sha256={digest} recorded in evidence/{a.id}/dispatches.log]")
     if a.send:
-        H.get(f).prompt(a.send, text, wait=False, timeout_ms=0)
+        backend = H.get(f)
+        if a.fresh:
+            roster = S.roster_load(f)
+            if a.send in roster:
+                backend.stop(a.send, roster[a.send])
+                del roster[a.send]
+                S.roster_save(f, roster)
+            elif backend.list_agents().get(a.send):
+                sys.exit(f"{a.send} is live but not in the roster; `codic forget {a.send}` first")
+            info, _ = _start_slot(f, backend, t["role"], a.send)
+            print(f"[fresh slot {a.send}: {info['target']}]")
+            released = []
+            for cp in sorted(f.claims_dir.glob("*.claim")) if f.claims_dir.exists() else []:
+                try:
+                    c = json.loads(cp.read_text())
+                except Exception:
+                    continue
+                if c.get("slot") == a.send and cp.stem != str(t["id"]):
+                    cp.unlink()
+                    released.append(cp.stem)
+            if released:
+                print(f"[released claim(s) {', '.join(released)}: the slot was relaunched; "
+                      "re-dispatch those tickets to a live slot]")
+        backend.prompt(a.send, text, wait=False, timeout_ms=0)
         print(f"[dispatched to {a.send}]")
         epoch = _claim_ticket(f, a.id, a.send)
         print(f"[ticket {a.id} claimed by {a.send} epoch {epoch}; "
@@ -504,12 +565,22 @@ def cmd_verdict(f: Codic, a) -> int:
                  "exact commit it reviewed (I14)")
     ev = f.evidence_dir / t["id"]
     ev.mkdir(parents=True, exist_ok=True)
+    slot = (a.as_agent or "").strip()
+    boot = S.roster_load(f).get(slot, {}).get("started", "") if slot else ""
+    other = _boot_conflict(f, slot, boot, t["id"])
+    if other:
+        sys.exit(f"one ticket per session: slot {slot!r} booted {boot} already carries "
+                 f"ticket {other}'s evidence; relaunch before reviewing {t['id']} (6.1)")
     tsha = hashlib.sha256(p.read_bytes()).hexdigest()
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     out = ev / f"verdict-{stamp}.md"
     body = [a.status, "", f"commit: {a.commit}"]
     if a.model:
         body.append(f"model: {a.model}")
+    if slot:
+        body.append(f"slot: {slot}")
+    if boot:
+        body.append(f"boot: {boot}")
     body += [f"ticket-sha: {tsha}", "",
              (a.note or "").strip() or f"{a.status} by {a.as_agent or 'reviewer'}", ""]
     S.atomic_write(out, "\n".join(body))
@@ -638,10 +709,17 @@ def cmd_report(f: Codic, a) -> int:
             or f.role_cfg("orchestrator")["prefix"])
     H.validate_name(wake)
     stamp = S.now_utc()
+    boot = S.roster_load(f).get(a.as_agent, {}).get("started", "")
+    other = _boot_conflict(f, a.as_agent, boot, t["id"])
+    if other:
+        sys.exit(f"one ticket per session: slot {a.as_agent!r} booted {boot} already "
+                 f"reported ticket {other}; stop and relaunch the slot before "
+                 f"reporting {t['id']} (6.1)")
     f.reports_dir.mkdir(parents=True, exist_ok=True)
     out = f.reports_dir / (f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
                            f"-{t['id']}-{a.status}.md")
-    S.atomic_write(out, f"{stamp}  {a.as_agent}  ticket {t['id']}  {a.status}\n{line}\n")
+    S.atomic_write(out, f"{stamp}  {a.as_agent}  ticket {t['id']}  {a.status}"
+                        f"{f'  boot={boot}' if boot else ''}\n{line}\n")
     disarmed = []
     wd = f.watches_dir
     for w in sorted(wd.glob("*.watch")) if wd.exists() else []:
@@ -904,6 +982,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--delta", default="first dispatch")
     s.add_argument("--budget", default="default model, no extra slots")
     s.add_argument("--send", help="also prompt this agent name")
+    s.add_argument("--fresh", action="store_true",
+                   help="with --send: stop the slot if live, relaunch it fresh, then send "
+                        "(one ticket per session, 6.1)")
     s.add_argument("--no-watch", action="store_true", help="do not arm the silence watchdog")
 
     s = sub.add_parser("report", help="worker completion report: wakes the orchestrator, disarms the watchdog")

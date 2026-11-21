@@ -110,6 +110,9 @@ a ticket, and the ledger records the ruling.
 
 - Never paste context into an agent session. If an agent needs to know
   something, it belongs in Law, a skill, a ticket, or the ledger.
+- One ticket per session: relaunch worker slots between tickets
+  (`dispatch --send --fresh`); the fleet refuses evidence from a boot that
+  already carried another ticket (I16).
 - Never quote a rate or pass from an unpinned gate run.
 - Read `STATE.md` before intervening. Don't intervene from transcript memory.
 - Your scarce resource is decisions, not information. L0 exists so you spend
