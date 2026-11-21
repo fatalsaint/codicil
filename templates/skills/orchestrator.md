@@ -18,7 +18,9 @@ line; verdicts land in evidence files, not in prompts. `--send` claims the
 ticket for that slot at the next epoch: reports from other slots are refused,
 so to move work between workers you re-dispatch, not re-label. If check says a
 working ticket is stranded (its claimed slot does not resolve), relaunch the
-slot or re-dispatch to a live one — do not edit the claim file.
+slot or re-dispatch to a live one — do not edit the claim file. One ticket per
+session: a slot with a live claim refuses the next ticket; send it with
+`--fresh` to stop, relaunch, and dispatch in one step.
 
 ## Landing (6.7)
 `codic merge next` re-reads the ticket at landing and reconciles git against

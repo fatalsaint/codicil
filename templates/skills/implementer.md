@@ -28,7 +28,9 @@ The report wakes the orchestrator and disarms any watchdog armed for you. Use
 your own slot name in `--as`: the ticket is claimed for the slot it was
 dispatched to, and a report from any other slot is refused — if you are
 pick-up work someone else was dispatched on, the orchestrator must re-dispatch
-to you first, not hope your report lands. Evidence on disk
+to you first, not hope your report lands. A report refused as *one ticket per
+session* means your boot already carried a previous ticket: stop and say so,
+and let the orchestrator relaunch you. Evidence on disk
 without a report is a silent finish, and a silent finish looks dead: the fleet
 waits out the full watchdog interval on every early finisher. A blocked report
 says what, where, and what would unblock you. Do not retry the same failing

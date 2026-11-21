@@ -714,6 +714,81 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after all enforcement takes")
+
+        print("[19] one ticket per session")
+
+        # a slot with a live claim refuses the next ticket; --fresh bypasses
+        # the refusal and goes for the relaunch (none backend cannot launch)
+        codic(repo, "ticket", "new", "25", "--role", "implementer", "--title", "first",
+              "--question", "Q25?", "--accept", "true")
+        codic(repo, "ticket", "new", "26", "--role", "implementer", "--title", "second",
+              "--question", "Q26?", "--accept", "true")
+        codic(repo, "ticket", "move", "25", "doing")
+        subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "cli._claim_ticket(f, '25', 'impl1')",
+            libdir, str(repo)], capture_output=True, text=True, check=True)
+        r = codic(repo, "dispatch", "26", "--delta", "next", "--send", "impl1", expect=1)
+        expect_contains(r.stdout + r.stderr, "one ticket per session",
+                        "a claimed slot refuses the next ticket")
+        r = codic(repo, "dispatch", "26", "--delta", "next", "--send", "impl1",
+                  "--fresh", expect=1)
+        expect_contains(r.stdout + r.stderr, "cannot launch",
+                        "--fresh skips the refusal and relaunches")
+
+        # evidence stamps the slot's boot; a second ticket from one boot dies
+        (st / "roster.json").write_text(json.dumps({
+            "impl1": {"role": "implementer", "agent": "echo", "model": "", "mode": "pane",
+                      "target": "x", "kind": "", "started": "2026-01-01T00:00:00Z"},
+            "rev1": {"role": "reviewer", "agent": "echo", "model": "", "mode": "pane",
+                     "target": "y", "kind": "", "started": "2026-01-02T00:00:00Z"}}, indent=1))
+        codic(repo, "report", "25", "done", "first ticket from this boot", "--as", "impl1")
+        stamped = [p for p in (st / "reports").glob("*-25-done.md")
+                   if "boot=2026-01-01T00:00:00Z" in p.read_text()]
+        if stamped:
+            print("  ✓ report stamps the slot boot")
+        else:
+            FAILURES.append("report carries no boot stamp")
+            print("  ✗ report stamps the slot boot")
+        r = codic(repo, "report", "26", "done", "second ticket same boot",
+                  "--as", "impl1", expect=1)
+        expect_contains(r.stdout + r.stderr, "one ticket per session",
+                        "a second report from one boot is refused")
+        forged = st / "reports" / "20260101T000100Z-26-done.md"
+        forged.write_text("2026-01-01T00:01:00Z  impl1  ticket 26  done  "
+                          "boot=2026-01-01T00:00:00Z\nforged past the refusal\n")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout + r.stderr, "one ticket per session",
+                        "one boot carrying two tickets fails I16")
+        forged.unlink()
+
+        # verdicts stamp too, and refuse a reviewer's second ticket
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        codic(repo, "verdict", "24", "accept", "--commit", head, "--as", "rev1")
+        vstamped = [p for p in (st / "evidence" / "24").glob("verdict-*.md")
+                    if "boot: 2026-01-02T00:00:00Z" in p.read_text()]
+        if vstamped:
+            print("  ✓ verdict stamps the slot boot")
+        else:
+            FAILURES.append("verdict carries no boot stamp")
+            print("  ✗ verdict stamps the slot boot")
+        r = codic(repo, "verdict", "25", "accept", "--commit", head, "--as", "rev1",
+                  expect=1)
+        expect_contains(r.stdout + r.stderr, "one ticket per session",
+                        "a reviewer's second ticket from one boot is refused")
+
+        for p in list((st / "queue" / "doing").glob("25-*.md")) + \
+                 list((st / "queue" / "ready").glob("26-*.md")) + \
+                 list((st / "dispatch").glob("26-*.md")):
+            p.unlink()
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green with the freshness rule on")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

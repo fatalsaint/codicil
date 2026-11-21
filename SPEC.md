@@ -356,6 +356,16 @@ itself a ticket.
 No agent is ever oriented by a summary of prior chat. If L0 is insufficient to
 act correctly, that is a defect in L0, and fixing it is itself a ticket.
 
+One ticket per session. A worker slot's boot carries at most one ticket:
+`dispatch --send` claims the slot, and reports and verdicts stamp the slot's
+boot time. Evidence from a boot that already carries another ticket's evidence
+is refused at write time, and check fails it (I16). The rule is per ticket, not
+per message: deltas on the same ticket reuse the session. The orchestrator
+relaunches between tickets — `dispatch --send --fresh` stops, relaunches, and
+sends in one step. The orchestrator itself is exempt; it is stateless by R3,
+not by boot stamp. Slots launched outside the harness carry no stamp and no
+guarantee.
+
 ### 6.2 Ticket lifecycle
 
 ```
@@ -447,6 +457,9 @@ the dispatches feeding it were re-pasted briefs.
 - Every dispatch records its exact bytes in `evidence/<id>/dispatches.log`
   (timestamp, slot or `file`, sha256): "what was this agent told" is evidence,
   not memory.
+- A slot holding a live claim for a different ticket refuses a new dispatch:
+  one ticket per session (6.1). `--fresh` overrides by stopping and relaunching
+  the slot first, releasing its old claim for re-dispatch.
 
 ### 6.7 Merge queue
 
@@ -532,11 +545,17 @@ Machine-checkable. `codic check` (8) enforces all of them.
       must differ from the ticket's dispatched `model:` family. Fleets with
       access to one model family opt out and keep same-family review from a
       fresh session; the verdict still names its model.
+- I16 No slot boot carries evidence for two tickets. Reports and verdicts
+      stamped with the slot's boot time make a stale-context worker
+      mechanically visible: the second ticket's evidence is refused at write
+      time, and a boot that carries two tickets' evidence fails the check.
+      Evidence without a stamp (written before the rule, or by a slot launched
+      outside the harness) cannot be judged and passes.
 
 ## 8. `codic check`
 
 One command, run by CI and by `codic board` before publishing L0.
-It enforces I1 through I15 and exits nonzero on any violation. This is the
+It enforces I1 through I16 and exits nonzero on any violation. This is the
 Atelier lesson generalized: the seam between "what the generator assumes" and
 "what the files actually look like" is where fleets die, so make the seam a
 command. A schema mismatch that surfaces after a 25-minute exclusive-resource

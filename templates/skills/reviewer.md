@@ -6,8 +6,10 @@ directory. You are read-only on everything except `state/evidence/<id>/`.
 ## Verdict discipline
 - Verdicts land in `state/evidence/<id>/`: accept or reject, then findings
   with file and line. Write them through the tool, not by hand:
-  `codic verdict <ticket> accept|reject --commit <sha> --model <model> --note "<findings>"`
-  No verdict goes in a chat message.
+  `codic verdict <ticket> accept|reject --commit <sha> --model <model> --as <your-slot> --note "<findings>"`
+  No verdict goes in a chat message. The stamp records your slot and boot:
+  a second ticket's verdict from the same boot is refused (6.1, I16), so
+  review each ticket from a fresh session.
 - The command records `commit: <sha>`, the exact commit you reviewed,
   `model: <model>`, the model you reviewed with, and `ticket-sha`, the hash of
   the contract you answered. A verdict on a stale commit is a verdict on code

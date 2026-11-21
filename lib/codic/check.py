@@ -1,4 +1,4 @@
-"""codic.check — enforce SPEC section 7 invariants I1..I15. Exit nonzero on any."""
+"""codic.check — enforce SPEC section 7 invariants I1..I16. Exit nonzero on any."""
 from __future__ import annotations
 
 import fnmatch
@@ -454,6 +454,30 @@ def run_check(f, backend) -> int:
                     fail("I15", f"ticket {t['id']}: reviewer model {vm!r} shares the family of "
                                 f"implementer model {tm!r}; cross_family review requires another "
                                 "family, or set [review] cross_family = false")
+
+    # I16 one ticket per session: no slot boot carries evidence for two tickets
+    boots: dict = {}
+    if f.reports_dir.exists():
+        for rp in sorted(f.reports_dir.glob("*.md")):
+            parts = rp.read_text(errors="replace").split("\n", 1)[0].split("  ")
+            if (len(parts) >= 5 and parts[1] and parts[4].startswith("boot=")
+                    and parts[2].startswith("ticket ")):
+                boots.setdefault((parts[1], parts[4][5:]), set()).add(parts[2][7:])
+    if f.evidence_dir.exists():
+        for vp in sorted(f.evidence_dir.glob("*/verdict*.md")):
+            slot = boot = ""
+            for ln in vp.read_text(errors="replace").splitlines():
+                if ln.startswith("slot: "):
+                    slot = ln[6:].strip()
+                elif ln.startswith("boot: "):
+                    boot = ln[6:].strip()
+            if slot and boot:
+                boots.setdefault((slot, boot), set()).add(vp.parent.name)
+    for (slot, boot), ids in sorted(boots.items()):
+        if len(ids) > 1:
+            fail("I16", f"slot {slot} boot {boot} carries evidence for tickets "
+                        f"{', '.join(sorted(ids, key=int))}; one ticket per session, "
+                        "relaunch between tickets (6.1)")
 
     for w in warns:
         print(f"WARN {w}")
