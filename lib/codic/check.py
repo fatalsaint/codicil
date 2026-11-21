@@ -1,6 +1,8 @@
 """codic.check — enforce SPEC section 7 invariants I1..I15. Exit nonzero on any."""
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import re
 import subprocess
@@ -193,6 +195,25 @@ def run_check(f, backend) -> int:
                     continue
                 if wake not in live:
                     fail("I10", f"armed watchdog {w.stem} wakes {wake!r} which does not resolve — it will fire into silence")
+        # stranded claims (competitor take: dead-owner recovery): a working
+        # ticket claimed by a slot that no longer resolves is held by a ghost;
+        # codic surfaces it, the orchestrator re-dispatches or relaunches
+        if f.claims_dir.exists():
+            for t in tickets:
+                if t.get("_state") not in ("doing", "gpu"):
+                    continue
+                cp = f.claims_dir / f"{t['id']}.claim"
+                if not cp.exists():
+                    continue
+                try:
+                    claim = json.loads(cp.read_text())
+                except Exception:
+                    fail("I10", f"claim registration for ticket {t['id']} unreadable")
+                    continue
+                if claim.get("slot") and claim["slot"] not in live:
+                    fail("I10", f"ticket {t['id']} is claimed by {claim['slot']!r} "
+                                f"(epoch {claim.get('epoch')}) which does not resolve — the work "
+                                "is stranded; relaunch the slot or re-dispatch to a live one")
     else:
         warn("I10", f"backend '{f.backend_name()}' cannot resolve agent names; roster check skipped")
 
@@ -224,15 +245,40 @@ def run_check(f, backend) -> int:
         elif not S.has_counterexample(ll["text"]):
             fail("I12", f"law line {ll['cite']} carries no counterexample clause: {ll['raw'][:80]}")
 
-    # I13 in-flight write scopes must not intersect
+    # I13 in-flight write scopes must not intersect (glob-aware: a pattern
+    # collides with any path or pattern it can match; conservative on purpose,
+    # a false collision costs a re-scope, a missed one costs a merge war)
     def _norm_path(p):
         p = str(p).strip()
         while p.startswith("./"):
             p = p[2:]
         return p.rstrip("/")
 
+    def _dir_prefix(p):
+        # literal directory prefix up to the first wildcard-bearing segment
+        segs = p.split("/")
+        out = []
+        for s in segs[:-1]:
+            if any(c in s for c in "*?["):
+                break
+            out.append(s)
+        return "/".join(out) + "/" if out else None
+
     def _scope_hit(a, b):
-        return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+        if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+            return True
+        for pat, other in ((a, b), (b, a)):
+            if any(c in pat for c in "*?["):
+                if fnmatch.fnmatch(other, pat):
+                    return True
+                dp = _dir_prefix(pat)
+                if dp and not any(c in other for c in "*?[") and other.startswith(dp):
+                    return True
+        if any(c in a for c in "*?[") and any(c in b for c in "*?["):
+            da, db = _dir_prefix(a), _dir_prefix(b)
+            if da and db and (da.startswith(db) or db.startswith(da)):
+                return True
+        return False
 
     inflight = [t for t in tickets if t.get("_state") in ("doing", "review")]
     for i in range(len(inflight)):
@@ -243,6 +289,18 @@ def run_check(f, backend) -> int:
             if hit:
                 fail("I13", f"tickets {inflight[i]['id']} and {inflight[j]['id']} have intersecting "
                             f"write scopes ({hit[0]!r} vs {hit[1]!r}); one writer per path (6.7)")
+
+    # I13 exclusive resources: a window takes one working writer (law made
+    # mechanical — GPU windows used to be enforced by prose)
+    res: dict[str, list] = {}
+    for t in tickets:
+        r = str(t.get("resource") or "").strip()
+        if r and t.get("_state") in ("doing", "gpu"):
+            res.setdefault(r, []).append(str(t["id"]))
+    for r, ids in sorted(res.items()):
+        if len(ids) > 1:
+            fail("I13", f"resource {r!r} is held by {len(ids)} working tickets "
+                        f"({', '.join(ids)}); exclusive windows take one writer")
 
     # I4 ticket ids are permanent addresses (issue #17): live and archive
     # sharing an id means two tickets sharing one evidence/<id>/ directory.
@@ -261,6 +319,44 @@ def run_check(f, backend) -> int:
     for tid, names in sorted(arch_ids.items(), key=lambda kv: int(kv[0])):
         if len(names) > 1:
             fail("I4", f"archive/ holds {len(names)} tickets sharing id {tid}: {', '.join(names)}")
+
+    # I4 blocked-by is a graph, not prose: ticket-id targets must exist
+    # somewhere real and the graph must be acyclic — a cycle is a deadlock no
+    # dispatch clears. resource:<name> targets name windows, not tickets, and
+    # are audited by the Census holder instead.
+    known = set(live_ids) | set(arch_ids)
+    edges = {str(t["id"]): [str(b).strip() for b in (t.get("blocked-by") or [])
+                            if not str(b).strip().startswith("resource:")]
+             for t in tickets}
+    for tid, bs in sorted(edges.items(), key=lambda kv: int(kv[0])):
+        for b in bs:
+            if b == tid:
+                fail("I4", f"ticket {tid} is blocked by itself")
+            elif b not in known:
+                fail("I4", f"ticket {tid} is blocked by {b}, which exists in no live "
+                           "state or archive — the ticket can never unblock")
+    color = {tid: 0 for tid in edges}          # 0 white, 1 gray, 2 black
+
+    def _cycle(tid, path):
+        color[tid] = 1
+        for b in edges.get(tid, []):
+            if b not in color:
+                continue
+            if color[b] == 1:
+                return path + [tid, b]
+            if color[b] == 0:
+                found = _cycle(b, path + [tid])
+                if found:
+                    return found
+        color[tid] = 2
+        return None
+
+    for tid in sorted(edges, key=int):
+        if color[tid] == 0:
+            cyc = _cycle(tid, [])
+            if cyc:
+                fail("I4", "blocked-by cycle: " + " -> ".join(cyc) + " — nobody can start")
+                break
 
     # deferred_files (issue #19): a deferral is a promise with paperwork.
     # Deferred paths are not in-flight, so I13 above never counts them; what
@@ -282,6 +378,7 @@ def run_check(f, backend) -> int:
 
     # I14 done verdicts pin the exact commit reviewed
     commit_re = re.compile(r"^commit:\s*([0-9a-f]{7,40})\s*$", re.M)
+    tsha_re = re.compile(r"^ticket-sha:\s*([0-9a-f]{64})\s*$", re.M)
     git_roots = [root for root in (f.repo, f.root) if (root / ".git").exists()]
 
     def _commit_exists(sha):
@@ -300,9 +397,12 @@ def run_check(f, backend) -> int:
             continue
         ev = f.evidence_dir / t["id"]
         shas = []
+        pinned = []
         if ev.exists():
             for vp in sorted(ev.glob("verdict*.md")):
-                shas += commit_re.findall(vp.read_text(errors="replace"))
+                text = vp.read_text(errors="replace")
+                shas += commit_re.findall(text)
+                pinned += tsha_re.findall(text)
         if not shas:
             fail("I14", f"done ticket {t['id']} verdict records no 'commit: <sha>' — "
                         "a verdict must name the exact commit it reviewed (I14)")
@@ -311,6 +411,18 @@ def run_check(f, backend) -> int:
                 if not _commit_exists(sha):
                     fail("I14", f"done ticket {t['id']} verdict cites commit {sha} "
                                 "which exists in neither the fleet repo nor the codic install tree")
+        # contract pin (competitor take: verdict bound to evaluated bytes):
+        # a ticket edited after review invalidates the verdict that answered it
+        if pinned:
+            current = hashlib.sha256(Path(t["_path"]).read_bytes()).hexdigest()
+            if current not in pinned:
+                fail("I14", f"done ticket {t['id']} was edited after review — verdict pins "
+                            f"ticket-sha {pinned[-1][:12]}, the file now hashes to {current[:12]}; "
+                            "re-review the changed contract")
+        elif shas:
+            warn("I14", f"done ticket {t['id']} verdict pins no ticket-sha; `codic verdict` "
+                        "writes it — without it a ticket edited after review stays silently "
+                        "invalidated")
 
     # I15 cross-family review, opt-in via [review] cross_family
     if f.cfg["review"]["cross_family"]:

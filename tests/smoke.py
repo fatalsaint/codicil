@@ -599,6 +599,121 @@ def main() -> int:
                         "a role model with no flag to ride on warns loudly (issue #21)")
         cfg.write_text(cfg.read_text().replace(
             '[agents.supervisor]\nagent = "opencode"\nmodel = "test/model"', "[agents.supervisor]"))
+
+        print("[18] enforcement takes: claims, landing, scopes, contract pins")
+
+        # dispatch bytes are recorded as evidence
+        dlog = st / "evidence" / "7" / "dispatches.log"
+        if dlog.exists() and "sha256=" in dlog.read_text():
+            print("  ✓ dispatch bytes recorded in evidence")
+        else:
+            FAILURES.append("dispatches.log missing or hashless")
+            print("  ✗ dispatch bytes recorded")
+
+        # claims rise per dispatch; foreign reports are refused; owner reports pass
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "e1 = cli._claim_ticket(f, '7', 'impl1')\n"
+            "e2 = cli._claim_ticket(f, '7', 'impl1')\n"
+            "assert (e1, e2) == (1, 2), f'epochs {e1},{e2}'\n"
+            "print('epochs')",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "epochs", "claims rise per dispatch")
+        r = codic(repo, "report", "7", "done", "late zombie report", "--as", "zombie1", expect=1)
+        expect_contains(r.stdout + r.stderr, "claimed by 'impl1'",
+                        "a foreign slot's report is refused")
+        r = codic(repo, "report", "7", "done", "owner report lands", "--as", "impl1")
+        expect_contains(r.stdout, "report file stands", "the owning slot still reports fine")
+
+        # a dead claim slot strands the work visibly (stub interactive backend)
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import check as C\n"
+            "class Stub:\n"
+            "    name = 'stub'; interactive = True\n"
+            "    def list_agents(self): return {}\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "C.run_check(f, Stub())",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "stranded", "a dead claim slot fails I10")
+        (st / "claims" / "7.claim").unlink()
+
+        # glob-aware scope collision, then exclusive resources, then the graph
+        codic(repo, "ticket", "new", "22", "--role", "implementer", "--title", "glob a",
+              "--question", "Q22?", "--accept", "true", "--file", "src/**")
+        codic(repo, "ticket", "new", "23", "--role", "implementer", "--title", "glob b",
+              "--question", "Q23?", "--accept", "true", "--file", "src/gpu/x.rs")
+        codic(repo, "ticket", "move", "22", "doing")
+        codic(repo, "ticket", "move", "23", "doing")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout + r.stderr, "intersecting", "glob scope vs path collides")
+        p22 = next((st / "queue" / "doing").glob("22-*.md"))
+        p23 = next((st / "queue" / "doing").glob("23-*.md"))
+        p23.write_text(p23.read_text().replace("  - src/gpu/x.rs", "  - tools/x"))
+        for p in (p22, p23):
+            p.write_text(p.read_text().replace("role: implementer",
+                                               "role: implementer\nresource: gpu-win-1"))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout + r.stderr, "exclusive windows",
+                        "two workers on one resource fail")
+        p23.write_text(p23.read_text().replace("resource: gpu-win-1\n", "")
+                       .replace("role: implementer", "role: implementer\nblocked-by: [\"999\"]"))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout + r.stderr, "no live state or archive",
+                        "unknown blocked-by target fails I4")
+        p23.write_text(p23.read_text().replace("blocked-by: [\"999\"]", "blocked-by: [\"22\"]"))
+        p22.write_text(p22.read_text().replace("resource: gpu-win-1\n", "")
+                       .replace("role: implementer", "role: implementer\nblocked-by: [\"23\"]"))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout + r.stderr, "blocked-by cycle", "a blocked-by cycle fails I4")
+        p22.unlink()
+        p23.unlink()
+        codic(repo, "board")
+
+        # verdicts pin the contract; editing the ticket after review fails
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        codic(repo, "verdict", "14", "accept", "--commit", head, "--model", "gpt-5.2",
+              "--note", "re-review through the tool")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "pinned verdict is green")
+        t14 = next((st / "queue" / "done").glob("14-*.md"))
+        t14.write_text(t14.read_text().replace("title:", "title: EDITED AFTER REVIEW x", 1))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout + r.stderr, "edited after review",
+                        "a ticket edited after review invalidates its verdict")
+        t14.write_text(t14.read_text().replace("title: EDITED AFTER REVIEW x", "title:", 1))
+
+        # landing reconciles a crashed merge from git, never retries it
+        codic(repo, "ticket", "new", "24", "--role", "implementer", "--title", "land me",
+              "--question", "Q24?", "--accept", "true", "--worktree", "work/wt/24")
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "ticket-24",
+                        "work/wt/24"], check=True, capture_output=True)
+        (repo / "work" / "wt" / "24" / "f24.py").write_text("print('24')\n")
+        subprocess.run(["git", "-C", str(repo / "work/wt/24"), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo / "work/wt/24"), "-c", "user.name=w",
+                        "-c", "user.email=w@x", "commit", "-qm", "ticket 24 work"], check=True)
+        codic(repo, "ticket", "move", "24", "reviewed")
+        codic(repo, "ticket", "move", "16", "ready")   # clear the queue head
+        subprocess.run(["git", "-C", str(repo), "merge", "-q", "--no-ff", "-m", "manual land",
+                        "ticket-24"], check=True, capture_output=True)
+        r = codic(repo, "merge", "next")
+        expect_contains(r.stdout, "reconciled", "a crashed merge's ledger line is repaired")
+        codic(repo, "verdict", "24", "accept", "--commit", head, "--model", "gpt-5.2")
+        codic(repo, "ticket", "move", "24", "done")
+        codic(repo, "ticket", "move", "16", "reviewed")
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", "work/wt/24"],
+                       capture_output=True)
+
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after all enforcement takes")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

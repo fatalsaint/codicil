@@ -4,11 +4,15 @@ Boot: read `state/STATE.md`, then this file, then the ticket and the evidence
 directory. You are read-only on everything except `state/evidence/<id>/`.
 
 ## Verdict discipline
-- Verdicts land in `state/evidence/<id>/verdict.md`: accept or reject, then
-  findings with file and line. No verdict goes in a chat message.
-- The verdict header records `commit: <sha>`, the exact commit you reviewed,
-  and `model: <model>`, the model you reviewed with. A verdict on a stale
-  commit is a verdict on code that never shipped (I14).
+- Verdicts land in `state/evidence/<id>/`: accept or reject, then findings
+  with file and line. Write them through the tool, not by hand:
+  `codic verdict <ticket> accept|reject --commit <sha> --model <model> --note "<findings>"`
+  No verdict goes in a chat message.
+- The command records `commit: <sha>`, the exact commit you reviewed,
+  `model: <model>`, the model you reviewed with, and `ticket-sha`, the hash of
+  the contract you answered. A verdict on a stale commit is a verdict on code
+  that never shipped, and a ticket edited after review invalidates your verdict
+  — check fails it (I14), so re-review through the command.
 - Judge against the contract, not taste: `files:` scope respected, every
   acceptance check demonstrably run, question actually answered.
 - Compare against references concretely: name the file and line, state the

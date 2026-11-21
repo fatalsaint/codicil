@@ -128,6 +128,10 @@ class Codic:
         self.runs_dir = self.state / "runs"
         self.watches_dir = self.state / "watches"
         self.reports_dir = self.state / "reports"
+        # per-ticket ownership registrations written by dispatch --send (epoch
+        # fencing): a zombie's late report is refused, a dead slot strands the
+        # work visibly
+        self.claims_dir = self.state / "claims"
         # retired tickets rest here (issue #17): outside queue/ so the board
         # and invariant scans skip it, but its ids stay spent forever
         self.archive_dir = self.state / "archive"

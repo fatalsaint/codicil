@@ -438,6 +438,15 @@ the dispatches feeding it were re-pasted briefs.
 - Dispatch templates are generated from ticket frontmatter and capped in size
   (I11). A template that embeds a ticket body or a scenario predicate fails the
   check.
+- `dispatch --send <slot>` claims the ticket for that slot at the next epoch
+  (`state/claims/<id>.claim`). A `report` from any other slot is refused: a
+  zombie worker whose ticket was re-dispatched cannot land a late report on
+  the new owner's work. Re-dispatch re-claims; moving the ticket ends the
+  claim. A working ticket claimed by a slot that no longer resolves is
+  stranded, and check says so (I10).
+- Every dispatch records its exact bytes in `evidence/<id>/dispatches.log`
+  (timestamp, slot or `file`, sha256): "what was this agent told" is evidence,
+  not memory.
 
 ### 6.7 Merge queue
 
@@ -453,7 +462,15 @@ inherits the first's breakage, so landing is serialized.
   commit.
 - On conflict the merge is aborted, the lock released, and the command exits
   with a diagnostic: resolution happens in the worktree, then `next` runs
-  again.
+  again. If HEAD moved anyway — an anomaly, not a conflict — the repo is
+  rewound to the pre-merge commit recorded in the lock before exiting.
+- Landing re-reads the ticket from disk: a ticket that left `reviewed`
+  between the queue snapshot and the landing step aborts the merge. A green
+  snapshot is not a green landing.
+- Git is the truth: if a previous merge landed but died before its ledger
+  line, `next` detects the already-merged branch and appends the missing
+  ledger line marked `(reconciled)` instead of silently skipping the audit
+  trail. An interrupted merge is not a failed one.
 - Merging does not move the ticket. Only the approver moves tickets to `done`
   (R1).
 - `codic merge status` shows the queue and the lock.
@@ -469,7 +486,11 @@ Machine-checkable. `codic check` (8) enforces all of them.
 - I4  Every ticket parses; every ticket sits in a known state directory; every
       frontmatter field is in schema. Ticket ids are permanent addresses: one
       id may not appear twice across the live states and `archive/`, because
-      `evidence/<id>/` is shared by everything bearing the id.
+      `evidence/<id>/` is shared by everything bearing the id. `blocked-by`
+      ticket-id targets must exist (live or archived) and the graph must be
+      acyclic; a cycle is a deadlock no dispatch clears, and a missing target
+      never unblocks. `resource:<name>` targets are exempt (the Census names
+      window holders).
 - I5  Every frozen gate matches its pin.
 - I6  No script or dispatch template addresses an agent by pane id or pid.
 - I7  Every `done` ticket has a reviewer verdict and, if `resource: gpu`, a
@@ -479,24 +500,34 @@ Machine-checkable. `codic check` (8) enforces all of them.
       `scenarios/`. The ledger check applies to entries appended after a
       scenario's designation date; earlier leaks retire the scenario (5.6).
 - I9  Census counts equal directory counts.
-- I10 Every roster name resolves through the harness, and every running
-      detached job has a wake registration.
+- I10 Every roster name resolves through the harness, every running
+      detached job and armed watchdog has a wake registration whose target
+      resolves, and no working ticket (`doing`, `gpu`) is claimed by a slot
+      that does not resolve — a stranded claim is work held by a ghost, and
+      check names the epoch so the re-dispatch decision is explicit.
 - I11 Dispatch templates are generated from ticket frontmatter, within budget,
       and contain no scenario predicates.
 - I12 Every role has a declared skill set within budget, and every law line
       carries a citation, an owner tag, and a counterexample clause.
 - I13 Two in-flight tickets (`doing` or `review`) must not have intersecting
-      `files:` write scopes, directory prefixes included. Overlapping scopes
-      are a collision at merge time; fail at dispatch time instead. A ticket
-      may defer paths it deliberately leaves to another ticket
+      `files:` write scopes. Matching is glob-aware and conservative: a
+      pattern collides with any path or pattern it can match, and two
+      patterns sharing a literal directory prefix collide — a false collision
+      costs a re-scope, a missed one costs a merge war. A ticket may defer
+      paths it deliberately leaves to another ticket
       (`deferred_files:`); deferred paths are not in-flight. The deferral is a
       promise with paperwork: each entry carries `(since <date>: <unblock
       condition>)`, and a path listed in both `files` and `deferred_files` is
-      a contradiction. Both warn.
+      a contradiction. Both warn. Two working tickets (`doing` or `gpu`) must
+      not declare the same `resource:` — an exclusive window takes one writer.
 - I14 Every `done` ticket's verdict records the exact commit it reviewed
       (`commit: <sha>`), and that commit exists in the fleet repository or the
       codic install tree (harness tickets commit to the clone). A verdict
-      on a stale commit is a verdict on code that never shipped.
+      on a stale commit is a verdict on code that never shipped. The verdict
+      also pins the contract it answered (`ticket-sha: <sha256 of the ticket
+      file>`, written by `codic verdict`): a ticket edited after review
+      invalidates the verdict that answered it. A verdict without the
+      contract pin warns until re-reviewed through the command.
 - I15 When `[review] cross_family` is enabled, the verdict's `model:` family
       must differ from the ticket's dispatched `model:` family. Fleets with
       access to one model family opt out and keep same-family review from a
