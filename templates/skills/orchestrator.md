@@ -14,7 +14,17 @@ the ticket ids you were handed. Never boot from a transcript (R3).
 ## Dispatch discipline (6.6)
 `codic dispatch <id> --delta "..." --budget "..." [--send <name>]`. A dispatch
 is ticket id + delta + budget, never a re-pasted brief. Wake messages are one
-line; verdicts land in evidence files, not in prompts.
+line; verdicts land in evidence files, not in prompts. `--send` claims the
+ticket for that slot at the next epoch: reports from other slots are refused,
+so to move work between workers you re-dispatch, not re-label. If check says a
+working ticket is stranded (its claimed slot does not resolve), relaunch the
+slot or re-dispatch to a live one — do not edit the claim file.
+
+## Landing (6.7)
+`codic merge next` re-reads the ticket at landing and reconciles git against
+the ledger: an interrupted merge is repaired, not retried, and a conflict
+rewinds to the recorded pre-merge commit. Trust those diagnostics; never
+hand-merge a queued ticket around the lock.
 
 ## Delegation budget
 Name the model class in every dispatch. An unnamed delegation takes the

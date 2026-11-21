@@ -6,6 +6,7 @@ Every command works from anywhere; paths derive from the clone location.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -322,6 +323,9 @@ def cmd_ticket(f: Codic, a) -> int:
             sys.exit(f"unknown state '{a.state}' (known: {', '.join(STATE_DIRS)})")
         dst = dst_dir / src.name
         src.rename(dst)
+        # ownership ends with the dispatch cycle that put it there; the next
+        # dispatch --send re-claims at a higher epoch
+        (f.claims_dir / f"{a.id}.claim").unlink(missing_ok=True)
         print(f"moved {src.name}: {src.parent.name} -> {a.state}")
         if a.note:
             lid = S.ledger_append(f, "orchestrator", f"ticket {a.id}: {src.parent.name} -> {a.state}", a.note)
@@ -433,6 +437,24 @@ def cmd_scenario(f: Codic, a) -> int:
 
 
 # --------------------------------------------------------- dispatch ----
+def _claim_ticket(f: Codic, tid: str, slot: str) -> int:
+    """Ownership registration (competitor take: fenced leases, file-state
+    shape): dispatch --send claims the ticket for a slot at the next epoch.
+    A report from any other slot is refused, so a zombie worker whose ticket
+    was re-dispatched cannot land a late report on the new owner's work."""
+    cd = f.claims_dir
+    cd.mkdir(parents=True, exist_ok=True)
+    cp = cd / f"{tid}.claim"
+    epoch = 0
+    if cp.exists():
+        try:
+            epoch = int(json.loads(cp.read_text()).get("epoch", 0))
+        except Exception:
+            pass
+    S.atomic_write(cp, json.dumps({"slot": slot, "epoch": epoch + 1, "at": S.now_utc()}) + "\n")
+    return epoch + 1
+
+
 def cmd_dispatch(f: Codic, a) -> int:
     p = _find_ticket(f, a.id)
     t = T.load(p)
@@ -442,11 +464,21 @@ def cmd_dispatch(f: Codic, a) -> int:
         sys.exit(msg)
     out = f.dispatch_dir / f"{a.id}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.md"
     S.atomic_write(out, text)
+    # record exactly what the agent was told (competitor take: instruction
+    # provenance) in the ticket's own evidence, not the ledger
+    ev = f.evidence_dir / a.id
+    ev.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    with open(ev / "dispatches.log", "a") as fh:
+        fh.write(f"{S.now_utc()} {a.send or 'file'} sha256={digest}\n")
     print(text)
-    print(f"[saved {out.relative_to(f.root)}]")
+    print(f"[saved {out.relative_to(f.root)}] sha256={digest} recorded in evidence/{a.id}/dispatches.log]")
     if a.send:
         H.get(f).prompt(a.send, text, wait=False, timeout_ms=0)
         print(f"[dispatched to {a.send}]")
+        epoch = _claim_ticket(f, a.id, a.send)
+        print(f"[ticket {a.id} claimed by {a.send} epoch {epoch}; "
+              "reports from other slots are refused until re-dispatch]")
         r = S.roster_load(f).get(a.send)
         if r and r.get("role") == t["role"] and r.get("model"):
             fm, body = T.split(p)
@@ -457,6 +489,32 @@ def cmd_dispatch(f: Codic, a) -> int:
             wid = _arm_watchdog(f, a.send, f"dispatch ticket {a.id}", 0, "")
             print(f"[watchdog {wid} armed: silent worker wakes the orchestrator "
                   f"in {int(f.cfg['watchdog']['after_secs'])}s; cancel when the report lands]")
+    return 0
+
+
+# ---------------------------------------------------------------- verdict ----
+def cmd_verdict(f: Codic, a) -> int:
+    """Machine-written reviewer verdict (I7/I14): status line, exact commit,
+    model, and the sha256 of the ticket contract reviewed — so check can
+    detect a ticket edited after review and invalidate the verdict."""
+    p = _find_ticket(f, a.id)
+    t = T.load(p)
+    if not a.commit:
+        sys.exit("codic verdict needs --commit <sha>: a verdict must name the "
+                 "exact commit it reviewed (I14)")
+    ev = f.evidence_dir / t["id"]
+    ev.mkdir(parents=True, exist_ok=True)
+    tsha = hashlib.sha256(p.read_bytes()).hexdigest()
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    out = ev / f"verdict-{stamp}.md"
+    body = [a.status, "", f"commit: {a.commit}"]
+    if a.model:
+        body.append(f"model: {a.model}")
+    body += [f"ticket-sha: {tsha}", "",
+             (a.note or "").strip() or f"{a.status} by {a.as_agent or 'reviewer'}", ""]
+    S.atomic_write(out, "\n".join(body))
+    print(f"verdict {a.status}: ticket {t['id']} at commit {a.commit}, "
+          f"contract {tsha[:12]} -> {out.relative_to(f.root)}")
     return 0
 
 
@@ -504,6 +562,12 @@ def cmd_merge(f: Codic, a) -> int:
             sys.exit(f"merge lock held (pid {holder}); wait for it or use --force")
         print(f"[replacing {'stale' if not alive else 'forced'} merge lock: {holder}]")
     t = q[0]
+    # exit-0-is-not-done (competitor take): re-read the ticket from disk at
+    # landing time — the snapshot may be stale; the state on disk is the truth
+    tp = _find_ticket(f, t["id"])
+    if tp.parent.name != "reviewed":
+        sys.exit(f"ticket {t['id']} left the merge queue between snapshot and "
+                 f"landing (now in {tp.parent.name}); re-run `codic merge status`")
     wt = Path(str(t["worktree"]))
     if not wt.is_absolute():
         wt = f.repo / wt
@@ -513,14 +577,31 @@ def cmd_merge(f: Codic, a) -> int:
     if branch == git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip():
         sys.exit(f"ticket {t['id']}: worktree is on the current branch {branch}; nothing to merge")
     if git(["merge-base", "--is-ancestor", branch, "HEAD"], check=False).returncode == 0:
-        print(f"ticket {t['id']}: branch {branch} is already merged; "
-              "only the approver moves tickets to done (R1)")
+        # crash reconciliation (competitor take): git is the truth; if a
+        # previous merge landed but died before the ledger line, repair the
+        # ledger instead of silently skipping the audit trail
+        sha = git(["rev-parse", "--short", "HEAD"]).stdout.strip()
+        led = f.ledger_path.read_text() if f.ledger_path.exists() else ""
+        if f"merge ticket {t['id']} branch {branch}" not in led:
+            S.ledger_append(f, "orchestrator",
+                            f"merge ticket {t['id']} branch {branch} at {sha} (reconciled)")
+            print(f"ticket {t['id']}: branch {branch} was already merged; ledger "
+                  f"reconciled at {sha} — approver still moves the ticket (R1)")
+        else:
+            print(f"ticket {t['id']}: branch {branch} is already merged; "
+                  "only the approver moves tickets to done (R1)")
         return 0
-    S.atomic_write(lock, f"{os.getpid()} ticket {t['id']} {S.now_utc()}\n")
+    pre = git(["rev-parse", "HEAD"]).stdout.strip()
+    S.atomic_write(lock, f"{os.getpid()} ticket {t['id']} pre {pre} {S.now_utc()}\n")
     try:
         m = git(["merge", "--no-ff", "-m", f"ticket {t['id']}: {t['title']}", branch], check=False)
         if m.returncode != 0:
             git(["merge", "--abort"], check=False)
+            if git(["rev-parse", "HEAD"]).stdout.strip() != pre:
+                # HEAD moved and the merge still failed: an anomaly, not a
+                # conflict — rewind to the recorded pre-merge commit
+                git(["reset", "--hard", pre], check=False)
+                print(f"[rewound {f.repo} to pre-merge {pre[:9]} after failed merge]")
             sys.exit(f"ticket {t['id']}: merge of {branch} conflicts; resolve in {wt}, "
                      f"then run `codic merge next` again\n{m.stdout.strip()[:300]}")
         sha = git(["rev-parse", "--short", "HEAD"]).stdout.strip()
@@ -539,6 +620,17 @@ def cmd_report(f: Codic, a) -> int:
     p = _find_ticket(f, a.id)
     t = T.load(p)
     H.validate_name(a.as_agent)
+    cp = f.claims_dir / f"{t['id']}.claim"
+    if cp.exists():
+        try:
+            claim = json.loads(cp.read_text())
+        except Exception:
+            claim = {}
+        if claim.get("slot") and claim["slot"] != a.as_agent:
+            sys.exit(f"ticket {t['id']} is claimed by {claim['slot']!r} "
+                     f"(epoch {claim.get('epoch')}, {claim.get('at')}); a report from "
+                     f"{a.as_agent!r} is refused — if ownership moved, re-dispatch with "
+                     "`codic dispatch --send` (it re-claims at the next epoch)")
     line = a.line.strip()
     if not line:
         sys.exit("codic report needs a one-line summary")
@@ -821,6 +913,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--as", dest="as_agent", required=True, metavar="AGENT", help="your slot name")
     s.add_argument("--wake", default="", help="who to wake (default: [watchdog] wake or the orchestrator)")
 
+    s = sub.add_parser("verdict", help="machine-written reviewer verdict with commit and contract pin (I7/I14)")
+    s.add_argument("id", help="ticket id")
+    s.add_argument("status", choices=("accept", "reject"))
+    s.add_argument("--commit", required=True, help="exact sha reviewed (I14)")
+    s.add_argument("--model", default="", help="model the review ran on (I15)")
+    s.add_argument("--note", default="", help="verdict prose")
+    s.add_argument("--as", dest="as_agent", default="", metavar="AGENT", help="reviewing slot")
+
     s = sub.add_parser("merge", help="serialized landing of reviewed worktrees (SPEC 6.7)")
     s.add_argument("action", choices=("next", "status"))
     s.add_argument("--force", action="store_true", help="take over a held merge lock")
@@ -874,6 +974,7 @@ def main(argv: list[str]) -> int:
         "prompt": cmd_prompt, "read": cmd_read, "ledger": cmd_ledger, "law": cmd_law,
         "ticket": cmd_ticket, "gate": cmd_gate_dispatch, "scenario": cmd_scenario,
         "dispatch": cmd_dispatch, "run": cmd_run, "watch": cmd_watch, "report": cmd_report,
+        "verdict": cmd_verdict,
         "merge": cmd_merge,
         "_watchfire": cmd_watchfire, "_wakeup": cmd_wakeup, "config": cmd_config,
     }

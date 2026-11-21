@@ -47,7 +47,10 @@ rule into `AGENTS.md`/`CLAUDE.md`. Then, by hand:
 6. **CI.** `codic check` runs on every push. Red check, no merges.
 7. **Land through the queue.** `codic merge next` merges the oldest `reviewed`
    worktree under the merge lock and writes the ledger line; `codic merge
-   status` shows the queue. Merges never move tickets (6.7).
+   status` shows the queue. Landing re-reads the ticket (a green snapshot is
+   not a green landing), reconciles an interrupted merge from git instead of
+   retrying it, and rewinds to the recorded pre-merge commit on anomaly.
+   Merges never move tickets (6.7).
 
 ### Where contracts come from (recommended pattern)
 
@@ -98,7 +101,7 @@ a ticket, and the ledger records the ruling.
 | orchestrator | tickets, its own operational Law lines, ledger, window records, dispatches |
 | architect | ticket contracts |
 | implementer | its worktree, its evidence directory |
-| reviewer | evidence and verdict files, never tickets |
+| reviewer | evidence and verdict files (via `codic verdict`), never tickets |
 | approver | ticket state transitions to done |
 | supervisor | its own log and result files, nothing else |
 | `codic board` | BOARD.md and the Census section, nothing else |
