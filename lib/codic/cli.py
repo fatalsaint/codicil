@@ -190,6 +190,14 @@ def _slot_name(f: Codic, role: str, roster: dict, live: dict) -> str:
 
 def cmd_launch(f: Codic, a) -> int:
     rc = f.role_cfg(a.role)
+    ca = f.launcher(rc["agent"])
+    if rc["model"] and not ca["model_flag"] and not any("{model}" in x for x in rc["args"]):
+        # a silently dropped model is the issue #21 class of failure: the
+        # operator believes the slot runs the configured model and it does not
+        print(f"[warn] role {a.role} sets model {rc['model']!r} but launcher "
+              f"{rc['agent']!r} has no model_flag and no args carry {{model}}; "
+              "the model is NOT passed to the agent (set model_flag, carry it "
+              "in args, or clear the role model and configure the agent itself)")
     backend = H.get(f)
     if not backend.interactive:
         sys.exit(f"backend '{backend.name}' cannot launch agents; set harness.backend in codic.toml")

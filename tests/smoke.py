@@ -581,6 +581,24 @@ def main() -> int:
 
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after all regressions")
+
+        print("[17] opencode model flag (issue #21)")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys, tomllib\n"
+            "from pathlib import Path\n"
+            "cfg = tomllib.loads(Path(sys.argv[1], '.codic', 'codic.toml').read_text())\n"
+            "oc = cfg['coding_agents']['opencode']\n"
+            "assert oc['model_flag'] == '', 'opencode still carries: ' + oc['model_flag']\n"
+            "print('noflag')",
+            str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "noflag", "opencode template carries no model flag (issue #21)")
+        cfg.write_text(cfg.read_text().replace(
+            "[agents.supervisor]", '[agents.supervisor]\nagent = "opencode"\nmodel = "test/model"'))
+        r = codic(repo, "launch", "supervisor", expect=1)
+        expect_contains(r.stdout + r.stderr, "NOT passed to the agent",
+                        "a role model with no flag to ride on warns loudly (issue #21)")
+        cfg.write_text(cfg.read_text().replace(
+            '[agents.supervisor]\nagent = "opencode"\nmodel = "test/model"', "[agents.supervisor]"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

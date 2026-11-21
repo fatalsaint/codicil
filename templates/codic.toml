@@ -44,7 +44,11 @@ herdr_kind = "codex"
 
 [coding_agents.opencode]
 launch = "opencode"
-model_flag = "-m"
+model_flag = ""                # opencode v2's interactive TUI has no model flag
+                               # (only `opencode run`/`mini` take --model); the
+                               # TUI reads its default from opencode.json ("model"
+                               # key). codic launch warns when a role model has no
+                               # flag to ride on.
 herdr_kind = "opencode"
 
 # One table per agent role: how many slots, which coding agent, which model,
