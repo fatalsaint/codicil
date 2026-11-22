@@ -246,11 +246,16 @@ def dispatch_render(f, t: dict, delta: str, budget: str, agent: str = "") -> str
     The Report footer is part of the handoff: a worker that finishes silently
     is indistinguishable from a dead one, and the watchdog backstop burns the
     full interval on every early finish."""
-    read = [".codic/state/STATE.md", f".codic/state/skills/{t['role']}.md",
+    # the handoff boots the RECIPIENT (6.1): a cross-role dispatch (architect
+    # hardening an implementer ticket) must not silently mis-boot it (#26)
+    boot_role = (roster_load(f).get(agent or "") or {}).get("role") or t["role"]
+    read = [".codic/state/STATE.md", f".codic/state/skills/{boot_role}.md",
             f".codic/state/queue/{t['_state']}/{Path(t['_path']).name}"]
+    role_line = f"Role: {boot_role}" + (
+        f"  Ticket-role: {t['role']}" if boot_role != t["role"] else "")
     lines = [DISPATCH_MARK.format(tid=t["id"]),
              f"Ticket: {t['id']} — {t['title']}",
-             f"Role: {t['role']}  Worktree: {t.get('worktree', '(none)')}  Engine: {t.get('engine', '(n/a)')}",
+             f"{role_line}  Worktree: {t.get('worktree', '(none)')}  Engine: {t.get('engine', '(n/a)')}",
              f"Delta: {delta}",
              f"Budget: {budget}",
              "Read (nothing else): " + ", ".join(read),

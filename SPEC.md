@@ -449,6 +449,11 @@ the dispatches feeding it were re-pasted briefs.
   declaration (which model, which slots it may spend). The ticket is the
   contract (5.3); re-pasting it into the prompt creates a second, drifting copy
   of the contract and is forbidden.
+- The handoff boots the recipient: the skill path resolves from the recipient
+  slot's roster role when the slot is known, and the header names the ticket's
+  role separately when they differ. A cross-role dispatch (an architect
+  hardening an implementer ticket) must not silently mis-boot the worker; the
+  dispatched model stamp follows the recipient slot for the same reason.
 - Wake messages are one line (6.5). Verdicts land in evidence files, not in the
   prompt that announces them.
 - Dispatch templates are generated from ticket frontmatter and capped in size

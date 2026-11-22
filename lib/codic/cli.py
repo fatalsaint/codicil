@@ -587,7 +587,11 @@ def cmd_dispatch(f: Codic, a) -> int:
         print(f"[ticket {a.id} claimed by {a.send} epoch {epoch}; "
               "reports from other slots are refused until re-dispatch]")
         r = S.roster_load(f).get(a.send)
-        if r and r.get("role") == t["role"] and r.get("model"):
+        if r and r.get("model"):
+            # the stamp names the model of the slot doing the work, whoever
+            # that is: SPEC 5.3 says "stamped from the roster", and a
+            # cross-role dispatch (architect on an implementer ticket, #26)
+            # must still feed I15 with the real worker's model
             fm, body = T.split(p)
             fm["model"] = r["model"]
             S.atomic_write(p, T.render(fm, body))
