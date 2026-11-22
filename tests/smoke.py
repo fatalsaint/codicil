@@ -832,6 +832,55 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green with sweep on")
+
+        print("[21] cross-role dispatch boots the recipient (#26)")
+        roster = json.loads((st / "roster.json").read_text())
+        roster["arch1"] = {"role": "architect", "agent": "echo", "model": "test/arch-model",
+                           "mode": "pane", "target": "z", "kind": "",
+                           "started": "2026-01-03T00:00:00Z"}
+        (st / "roster.json").write_text(json.dumps(roster, indent=1))
+        codic(repo, "ticket", "new", "28", "--role", "implementer", "--title", "arch hardening",
+              "--question", "Q28?", "--accept", "true")
+        r = codic(repo, "dispatch", "28", "--delta", "harden", "--send", "arch1", expect=1)
+        expect_contains(r.stdout, "state/skills/architect.md",
+                        "cross-role dispatch boots the recipient's skill")
+        expect_contains(r.stdout, "Ticket-role: implementer", "header names both roles")
+        expect_contains(r.stdout, "Role: architect", "header leads with the boot role")
+        # full send path (stubbed interactive backend): claim and model stamp
+        r = subprocess.run([sys.executable, "-c",
+            "import sys, argparse; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli\n"
+            "class Stub:\n"
+            "    name = 'stub'; interactive = True\n"
+            "    def list_agents(self): return {'arch1': {'state': 'idle'}}\n"
+            "    def prompt(self, name, text, wait, timeout_ms): return ''\n"
+            "import codic.harness as Hh\n"
+            "Hh.get = lambda f: Stub()\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "a = argparse.Namespace(id='28', delta='harden', budget='default',\n"
+            "                       send='arch1', fresh=False, no_watch=True)\n"
+            "raise SystemExit(cli.cmd_dispatch(f, a))",
+            libdir, str(repo)], capture_output=True, text=True)
+        t28 = next((st / "queue" / "ready").glob("28-*.md")).read_text()
+        if "model: test/arch-model" in t28:
+            print("  ✓ dispatched model follows the recipient slot")
+        else:
+            FAILURES.append(f"cross-role dispatch did not stamp the model ({r.stdout[-200:]})")
+            print("  ✗ dispatched model follows the recipient slot")
+        if (st / "claims" / "28.claim").exists():
+            print("  ✓ cross-role dispatch claims the ticket for the slot")
+        else:
+            FAILURES.append("cross-role dispatch left no claim")
+            print("  ✗ cross-role dispatch claims the ticket for the slot")
+        for p in list((st / "queue" / "ready").glob("28-*.md")) + \
+                 list((st / "dispatch").glob("28-*.md")) + \
+                 list((st / "claims").glob("28.claim")):
+            p.unlink()
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green with the recipient boot rule")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
