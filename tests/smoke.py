@@ -784,11 +784,54 @@ def main() -> int:
 
         for p in list((st / "queue" / "doing").glob("25-*.md")) + \
                  list((st / "queue" / "ready").glob("26-*.md")) + \
-                 list((st / "dispatch").glob("26-*.md")):
+                 list((st / "dispatch").glob("26-*.md")) + \
+                 list((st / "claims").glob("25.claim")):
             p.unlink()
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green with the freshness rule on")
+
+        print("[20] sweep: claimed-work triage")
+        r = codic(repo, "sweep")
+        expect_contains(r.stdout, "(no claimed work)", "sweep on a quiet fleet")
+        codic(repo, "ticket", "new", "27", "--role", "implementer", "--title", "talker",
+              "--question", "Q27?", "--accept", "true")
+        codic(repo, "ticket", "move", "27", "doing")
+        subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "cli._claim_ticket(f, '27', 'imp27')",
+            libdir, str(repo)], capture_output=True, text=True, check=True)
+        r = codic(repo, "sweep")
+        expect_contains(r.stdout, "no report since claim", "sweep flags the unreported slot")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys, argparse; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli\n"
+            "class Stub:\n"
+            "    name = 'stub'; interactive = True\n"
+            "    def list_agents(self): return {'imp27': {'state': 'idle'}}\n"
+            "    def read(self, name, lines): return 'BLOCKED: gpu window held by 22'\n"
+            "import codic.harness as Hh\n"
+            "Hh.get = lambda f: Stub()\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "cli.cmd_sweep(f, argparse.Namespace(lines=12))",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "BLOCKED: gpu window", "sweep tails the silent slot")
+        codic(repo, "report", "27", "blocked", "gpu busy; waiting on window", "--as", "imp27")
+        r = codic(repo, "sweep")
+        expect_contains(r.stdout, "report landed", "sweep sees the blocked report")
+        for p in list((st / "queue" / "doing").glob("27-*.md")) + \
+                 list((st / "reports").glob("*-27-*.md")) + \
+                 list((st / "claims").glob("27.claim")):
+            p.unlink()
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green with sweep on")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -28,6 +28,13 @@ the ledger: an interrupted merge is repaired, not retried, and a conflict
 rewinds to the recorded pre-merge commit. Trust those diagnostics; never
 hand-merge a queued ticket around the lock.
 
+## Waiting (6.5)
+`codic sweep` before ending a turn that waits on workers: it lists every
+claimed slot with or without a report and tails the silent ones. A block an
+agent typed into chat is invisible to you until a watchdog fires; sweep is
+how you see it early, and `codic report ... blocked` is how the worker should
+have said it.
+
 ## Delegation budget
 Name the model class in every dispatch. An unnamed delegation takes the
 default slot; if the default is your own class, you just burned your slot.

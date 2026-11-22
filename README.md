@@ -150,6 +150,7 @@ herdr_kind = ""          # "" -> launched as a plain command, no lifecycle state
 
 ```bash
 codic status                      # roster, resources, running jobs
+codic sweep                       # claimed work: report landed? silent slots: what they're saying
 codic ticket new 7 --role implementer --title "add retry to client" \
   --question "Does the client retry 503s with backoff?" \
   --file src/client.py --accept "pytest tests/test_retry.py"

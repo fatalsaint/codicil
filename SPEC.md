@@ -432,6 +432,12 @@ scarce exclusive resource (GPU, staging environment, paid API quota, license sea
   of destroying it.
 - An agent that must wait for a detached job ends its turn. Waiting in-session is
   forbidden; it burns context and dies with the session.
+- A block is a report, not a paragraph. An agent that types its block into chat
+  notifies no one: chat output is not a signal, and the slot looks busy until a
+  watchdog fires. `codic sweep` is the triage between signals: for every claimed
+  ticket it says whether a report has landed since the claim, and tails the pane
+  of every silent slot so the orchestrator reads what the worker is saying
+  instead of tab-hopping.
 
 ### 6.6 Budget the writes
 
