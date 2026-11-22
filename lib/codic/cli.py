@@ -145,6 +145,52 @@ def cmd_check(f: Codic, a) -> int:
     return C.run_check(f, H.get(f))
 
 
+def cmd_sweep(f: Codic, a) -> int:
+    """Claimed-work triage (6.5): which claimed slots have a report landed,
+    and what the silent ones are actually saying. Chat output is not a
+    signal; this is how the orchestrator sees it without tab-hopping."""
+    backend = H.get(f)
+    claims = {}
+    if f.claims_dir.exists():
+        for cp in sorted(f.claims_dir.glob("*.claim")):
+            try:
+                claims[cp.stem] = json.loads(cp.read_text())
+            except Exception:
+                claims[cp.stem] = {}
+    if not claims:
+        print("(no claimed work)")
+        return 0
+    live = backend.list_agents() if backend.interactive else {}
+    for tid, c in sorted(claims.items(), key=lambda kv: int(kv[0])):
+        try:
+            p = _find_ticket(f, tid)
+            state = p.parent.name
+        except SystemExit:
+            state = "?"
+        slot = c.get("slot", "?")
+        since = str(c.get("at", "")).replace("-", "").replace(":", "")[:15]
+        rep = ""
+        if f.reports_dir.exists():
+            for rp in sorted(f.reports_dir.glob(f"*-{tid}-*.md")):
+                if rp.name[:15] >= since:
+                    rep = rp.name
+                    break
+        st = live.get(slot, {}).get("state", "absent") if backend.interactive else "?"
+        if rep:
+            print(f"ticket {tid} ({state}) slot {slot} [{st}]: report landed ({rep})")
+            continue
+        print(f"ticket {tid} ({state}) slot {slot} [{st}]: "
+              f"no report since claim {c.get('at')}")
+        if backend.interactive and slot in live:
+            try:
+                tail = backend.read(slot, a.lines).strip().splitlines()[-a.lines:]
+            except SystemExit:
+                tail = []
+            for ln in tail:
+                print(f"    | {ln}")
+    return 0
+
+
 def cmd_status(f: Codic, a) -> int:
     backend = H.get(f)
     live = backend.list_agents() if backend.available() else {}
@@ -905,8 +951,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-agents-md", action="store_true", help="do not touch AGENTS.md/CLAUDE.md")
 
     sub.add_parser("board", help="regenerate BOARD.md + Census")
-    sub.add_parser("check", help="enforce invariants I1-I12")
+    sub.add_parser("check", help="enforce invariants I1-I16")
     sub.add_parser("status", help="roster, resources, jobs")
+    s = sub.add_parser("sweep", help="claimed work: report landed? silent slots: what they are saying")
+    s.add_argument("--lines", type=int, default=12, help="pane tail lines for unreported slots")
 
     s = sub.add_parser("launch", help="start a named agent per config")
     s.add_argument("role")
@@ -1051,6 +1099,7 @@ def main(argv: list[str]) -> int:
             sys.exit("codic run needs a command after --")
     handlers = {
         "init": cmd_init, "board": cmd_board, "check": cmd_check, "status": cmd_status,
+        "sweep": cmd_sweep,
         "launch": cmd_launch, "stop": cmd_stop, "forget": cmd_forget,
         "prompt": cmd_prompt, "read": cmd_read, "ledger": cmd_ledger, "law": cmd_law,
         "ticket": cmd_ticket, "gate": cmd_gate_dispatch, "scenario": cmd_scenario,

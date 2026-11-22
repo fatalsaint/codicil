@@ -33,5 +33,8 @@ session* means your boot already carried a previous ticket: stop and say so,
 and let the orchestrator relaunch you. Evidence on disk
 without a report is a silent finish, and a silent finish looks dead: the fleet
 waits out the full watchdog interval on every early finisher. A blocked report
-says what, where, and what would unblock you. Do not retry the same failing
+says what, where, and what would unblock you — and a block is a report, not a
+paragraph: typed into chat it notifies no one, so report it with
+`codic report <ticket> blocked --as <your-slot> "<why, what would unblock>"`.
+Do not retry the same failing
 command into the ground; a step that ran and returned nonzero is a result.
