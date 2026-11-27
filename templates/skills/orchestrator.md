@@ -20,7 +20,10 @@ so to move work between workers you re-dispatch, not re-label. If check says a
 working ticket is stranded (its claimed slot does not resolve), relaunch the
 slot or re-dispatch to a live one — do not edit the claim file. One ticket per
 session: a slot with a live claim refuses the next ticket; send it with
-`--fresh` to stop, relaunch, and dispatch in one step.
+`--fresh` to stop, relaunch, and dispatch in one step. The role's `count` in
+codic.toml is a hard cap: `codic launch` refuses the slot past it and check
+fails an over-cap roster (I17). More parallelism is a config change you ask
+the maintainer for, never a launch you take.
 
 ## Landing (6.7)
 `codic merge next` re-reads the ticket at landing and reconciles git against

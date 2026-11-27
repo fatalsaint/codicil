@@ -366,6 +366,11 @@ sends in one step. The orchestrator itself is exempt; it is stateless by R3,
 not by boot stamp. Slots launched outside the harness carry no stamp and no
 guarantee.
 
+Per-role slot counts are a hard cap, not an aspiration: `[agents.<role>].count`
+bounds the roster, `codic launch` refuses beyond it, and check fails an
+over-cap roster (I17). Wanting more parallelism is a config change the
+maintainer makes, never a launch the orchestrator takes.
+
 ### 6.2 Ticket lifecycle
 
 ```
@@ -570,11 +575,15 @@ Machine-checkable. `codic check` (8) enforces all of them.
       time, and a boot that carries two tickets' evidence fails the check.
       Evidence without a stamp (written before the rule, or by a slot launched
       outside the harness) cannot be judged and passes.
+- I17 The roster holds no more slots for a role than `[agents.<role>].count`
+      allows. The cap is the maintainer's config, not the orchestrator's
+      judgment about parallelism: `codic launch` refuses at the cap (a human
+      may `--force` once), and an over-cap roster fails the check either way.
 
 ## 8. `codic check`
 
 One command, run by CI and by `codic board` before publishing L0.
-It enforces I1 through I16 and exits nonzero on any violation. This is the
+It enforces I1 through I17 and exits nonzero on any violation. This is the
 Atelier lesson generalized: the seam between "what the generator assumes" and
 "what the files actually look like" is where fleets die, so make the seam a
 command. A schema mismatch that surfaces after a 25-minute exclusive-resource
