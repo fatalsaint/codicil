@@ -119,7 +119,7 @@ default = "omp"          # omp | claude | codex | opencode | your own launcher
 model = "..."            # fleet-wide default model
 env = {}                 # provider env for launched agents
 
-[agents.implementer]     # per agent type: count, coding agent, model, args
+[agents.implementer]     # per agent type: count (hard cap, I17), coding agent, model, args
 count = 3
 agent = "omp"
 model = "some-fast-model"

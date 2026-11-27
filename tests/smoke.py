@@ -1023,6 +1023,62 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the dispatch pin fixtures")
+
+        print("[24] role count is a hard cap (#34, I17)")
+        cfg = repo / ".codic" / "codic.toml"
+        cfg.write_text(cfg.read_text().replace("count = 3", "count = 2", 1))
+        roster = json.loads((st / "roster.json").read_text())
+        for nm in ("impl1", "impl2"):
+            roster[nm] = {"role": "implementer", "agent": "echo", "model": "",
+                          "mode": "pane", "target": "z", "kind": "",
+                          "started": "2026-01-05T00:00:00Z"}
+        (st / "roster.json").write_text(json.dumps(roster, indent=1))
+        r = codic(repo, "launch", "implementer", expect=1)
+        expect_contains(r.stdout + r.stderr, "at its cap of 2 slot(s): impl1, impl2",
+                        "launch refuses past the configured count")
+        r = codic(repo, "launch", "implementer", "--force", expect=1)
+        expect_contains(r.stdout + r.stderr, "cannot launch agents",
+                        "--force passes the cap (the backend wall is next)")
+        codic(repo, "ticket", "new", "34", "--role", "implementer", "--title", "cap",
+              "--question", "Q34?", "--accept", "true")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys, argparse; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli\n"
+            "class Stub:\n"
+            "    name = 'stub'; interactive = True\n"
+            "    def list_agents(self): return {}\n"
+            "    def prompt(self, name, text, wait, timeout_ms): return ''\n"
+            "    def stop(self, name, entry): pass\n"
+            "import codic.harness as Hh\n"
+            "Hh.get = lambda f: Stub()\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "a = argparse.Namespace(id='34', delta='x', budget='default',\n"
+            "                       send='impl9', fresh=True, no_watch=True, force=False)\n"
+            "raise SystemExit(cli.cmd_dispatch(f, a))",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout + r.stderr, "at its cap of 2",
+                        "fresh dispatch cannot mint a slot past the cap")
+        roster["impl3"] = dict(roster["impl1"], started="2026-01-05T01:00:00Z")
+        (st / "roster.json").write_text(json.dumps(roster, indent=1))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "[I17]", "an over-cap roster fails check")
+        del roster["impl3"]
+        (st / "roster.json").write_text(json.dumps(roster, indent=1))
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "a roster at cap is green")
+        for nm in ("impl1", "impl2"):
+            del roster[nm]
+        (st / "roster.json").write_text(json.dumps(roster, indent=1))
+        for p in list((st / "queue" / "ready").glob("34-*.md")) + \
+                 list((st / "dispatch").glob("34-*.md")) + \
+                 list((st / "claims").glob("34.claim")):
+            p.unlink()
+        shutil.rmtree(st / "evidence" / "34", ignore_errors=True)
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green with the cap enforced")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

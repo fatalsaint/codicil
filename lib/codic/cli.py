@@ -259,6 +259,16 @@ def _start_slot(f: Codic, backend, role: str, name: str, mode: str = "", cwd: st
 
 def cmd_launch(f: Codic, a) -> int:
     rc = f.role_cfg(a.role)
+    # #34: [agents.<role>].count is a hard cap, not a census wish. An
+    # orchestrator that believes it found parallelism must hit a wall here,
+    # not a comment in a config file it is not reading.
+    roster = S.roster_load(f)
+    cap = int(rc["count"])
+    held = sorted(n for n, e in roster.items() if e.get("role") == a.role)
+    if len(held) >= cap and not a.force:
+        sys.exit(f"role {a.role!r} is at its cap of {cap} slot(s): {', '.join(held)}; "
+                 "more parallelism is a codic.toml change the maintainer makes "
+                 f"([agents.{a.role}].count), or stop/forget a slot; --force once")
     ca = f.launcher(rc["agent"])
     if rc["model"] and not ca["model_flag"] and not any("{model}" in x for x in rc["args"]):
         # a silently dropped model is the issue #21 class of failure: the
@@ -270,7 +280,6 @@ def cmd_launch(f: Codic, a) -> int:
     backend = H.get(f)
     if not backend.interactive:
         sys.exit(f"backend '{backend.name}' cannot launch agents; set harness.backend in codic.toml")
-    roster = S.roster_load(f)
     live = backend.list_agents()
     name = a.name or _slot_name(f, a.role, roster, live)
     H.validate_name(name)
@@ -576,6 +585,15 @@ def cmd_dispatch(f: Codic, a) -> int:
                 S.roster_save(f, roster)
             elif backend.list_agents().get(a.send):
                 sys.exit(f"{a.send} is live but not in the roster; `codic forget {a.send}` first")
+            else:
+                # a fresh dispatch onto a new name mints a slot, so the role
+                # cap applies here too (#34) - relaunch in place is exempt
+                cap = int(f.role_cfg(t["role"])["count"])
+                held = sorted(n for n, e in roster.items() if e.get("role") == t["role"])
+                if len(held) >= cap and not getattr(a, "force", False):
+                    sys.exit(f"cannot mint fresh slot {a.send!r}: role {t['role']!r} is at "
+                             f"its cap of {cap} slot(s): {', '.join(held)}; raise "
+                             f"[agents.{t['role']}].count (maintainer) or reuse a slot")
             info, _ = _start_slot(f, backend, t["role"], a.send)
             print(f"[fresh slot {a.send}: {info['target']}]")
             released = []
@@ -988,6 +1006,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--name")
     s.add_argument("--mode", choices=("pane", "tab", "window", "workspace"))
     s.add_argument("--dir", help="working directory (default: repo root)")
+    s.add_argument("--force", action="store_true",
+                   help="launch past the role's configured count (human override; "
+                        "check still fails the over-cap roster, I17)")
 
     s = sub.add_parser("stop", help="close an agent codic launched")
     s.add_argument("name")

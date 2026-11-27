@@ -1,4 +1,4 @@
-"""codic.check — enforce SPEC section 7 invariants I1..I16. Exit nonzero on any."""
+"""codic.check — enforce SPEC section 7 invariants I1..I17. Exit nonzero on any."""
 from __future__ import annotations
 
 import fnmatch
@@ -490,6 +490,21 @@ def run_check(f, backend) -> int:
             fail("I16", f"slot {slot} boot {boot} carries evidence for tickets "
                         f"{', '.join(sorted(ids, key=int))}; one ticket per session, "
                         "relaunch between tickets (6.1)")
+
+    # I17 roster slots per role never exceed the configured count (#34):
+    # the cap is codic.toml's, not the orchestrator's judgment; an over-cap
+    # roster means something launched past the wall (--force, or hand edits)
+    per_role: dict = {}
+    for name, e in roster.items():
+        per_role.setdefault(e.get("role", "?"), []).append(name)
+    for role, names in sorted(per_role.items()):
+        if role not in f.cfg["agents"]:
+            continue
+        cap = int(f.cfg["agents"][role]["count"])
+        if len(names) > cap:
+            fail("I17", f"role {role} has {len(names)} roster slot(s) "
+                        f"({', '.join(sorted(names))}) over [agents.{role}].count = {cap}; "
+                        "stop or forget slots, or the maintainer raises the count")
 
     for w in warns:
         print(f"WARN {w}")
