@@ -468,6 +468,14 @@ the dispatches feeding it were re-pasted briefs.
 - Every dispatch records its exact bytes in `evidence/<id>/dispatches.log`
   (timestamp, slot or `file`, sha256): "what was this agent told" is evidence,
   not memory.
+- A dispatch never rewrites a ticket that a verdict has pinned (I14): the
+  model stamp is skipped, the handoff says `render_skipped: verdict pinned at
+  <sha>`, and the only way to restamp is a re-review. The pin is the security
+  property of the review chain; a convenience stamp never outranks it.
+- `dispatch --send` refuses a slot whose current boot already reported another
+  ticket (`boot already reported <id>; relaunch or use --fresh`): the refusal
+  belongs at dispatch time, not after the second job is finished and only the
+  stamp is refused (6.1, I16).
 - A slot holding a live claim for a different ticket refuses a new dispatch:
   one ticket per session (6.1). `--fresh` overrides by stopping and relaunching
   the slot first, releasing its old claim for re-dispatch.
