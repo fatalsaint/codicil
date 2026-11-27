@@ -953,6 +953,76 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the satellite fixtures")
+
+        print("[23] dispatch respects verdict pins and booted slots (#28, #29)")
+        roster = json.loads((st / "roster.json").read_text())
+        roster["rev9"] = {"role": "reviewer", "agent": "echo", "model": "test/rev-model",
+                          "mode": "pane", "target": "z", "kind": "",
+                          "started": "2026-01-04T00:00:00Z"}
+        roster["appr1"] = {"role": "approver", "agent": "echo", "model": "test/appr-model",
+                           "mode": "pane", "target": "z", "kind": "",
+                           "started": "2026-01-04T01:00:00Z"}
+        (st / "roster.json").write_text(json.dumps(roster, indent=1))
+        codic(repo, "ticket", "new", "32", "--role", "implementer", "--title", "pinned",
+              "--question", "Q32?", "--accept", "true")
+        codic(repo, "ticket", "new", "33", "--role", "implementer", "--title", "second",
+              "--question", "Q33?", "--accept", "true")
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo),
+                              capture_output=True, text=True).stdout.strip()
+        codic(repo, "verdict", "32", "accept", "--commit", head,
+              "--model", "test/rev-model", "--as", "rev9")
+
+        def stub_dispatch(tid, slot, force=False):
+            return subprocess.run([sys.executable, "-c",
+                "import sys, argparse; sys.path.insert(0, sys.argv[1])\n"
+                "from pathlib import Path\n"
+                "from codic.config import Codic\n"
+                "from codic import cli\n"
+                "class Stub:\n"
+                "    name = 'stub'; interactive = True\n"
+                "    def list_agents(self): return {'appr1': {'state': 'idle'},\n"
+                "                                    'rev9': {'state': 'idle'}}\n"
+                "    def prompt(self, name, text, wait, timeout_ms): return ''\n"
+                "import codic.harness as Hh\n"
+                "Hh.get = lambda f: Stub()\n"
+                "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+                "a = argparse.Namespace(id=sys.argv[3], delta='close-out', budget='default',\n"
+                "                       send=sys.argv[4], fresh=False, no_watch=True,\n"
+                "                       force=" + repr(bool(force)) + ")\n"
+                "raise SystemExit(cli.cmd_dispatch(f, a))",
+                libdir, str(repo), tid, slot], capture_output=True, text=True)
+
+        tp32 = next((st / "queue" / "ready").glob("32-*.md"))
+        before = tp32.read_bytes()
+        r = stub_dispatch("32", "appr1")
+        expect_contains(r.stdout, "render_skipped: verdict pinned at",
+                        "dispatch to a verdict-pinned ticket skips the model stamp")
+        if tp32.read_bytes() == before:
+            print("  ✓ verdict-pinned ticket bytes are untouched by dispatch")
+        else:
+            FAILURES.append("dispatch rewrote a verdict-pinned ticket (#29)")
+            print("  ✗ verdict-pinned ticket bytes are untouched by dispatch")
+        r = codic(repo, "dispatch", "33", "--delta", "x", "--send", "rev9", expect=1)
+        expect_contains(r.stdout + r.stderr, "boot already reported ticket 32",
+                        "dispatch refuses a slot whose boot already reported")
+        r = stub_dispatch("33", "rev9", force=True)
+        if "boot already reported" not in r.stdout + r.stderr:
+            print("  ✓ --force overrides the boot-reported refusal")
+        else:
+            FAILURES.append(f"--force did not override the boot check ({r.stderr[-200:]})")
+            print("  ✗ --force overrides the boot-reported refusal")
+        for p in list((st / "queue" / "ready").glob("3[23]-*.md")) + \
+                 list((st / "dispatch").glob("3[23]-*.md")) + \
+                 list((st / "claims").glob("3[23].claim")):
+            p.unlink()
+        shutil.rmtree(st / "evidence" / "32")
+        shutil.rmtree(st / "evidence" / "33", ignore_errors=True)
+        roster = json.loads((st / "roster.json").read_text())
+        del roster["rev9"], roster["appr1"]
+        (st / "roster.json").write_text(json.dumps(roster, indent=1))
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the dispatch pin fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

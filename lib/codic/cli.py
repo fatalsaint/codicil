@@ -543,6 +543,15 @@ def cmd_dispatch(f: Codic, a) -> int:
                     sys.exit(f"one ticket per session: slot {a.send!r} still holds ticket "
                              f"{cp.stem} (epoch {c.get('epoch')}); finish or move it, or "
                              "relaunch the slot with --fresh")
+            # #28: the claim is gone but the boot is not - a slot whose current
+            # boot already reported another ticket would do the whole second
+            # job and only then be refused its stamp, stranding finished work
+            boot = S.roster_load(f).get(a.send, {}).get("started", "")
+            other = _boot_conflict(f, a.send, boot, str(t["id"]))
+            if other and not getattr(a, "force", False):
+                sys.exit(f"slot {a.send!r} boot already reported ticket {other}; "
+                         "relaunch or use --fresh (--force overrides, the verdict "
+                         "or report will still be refused at stamp time)")
     text = S.dispatch_render(f, t, a.delta, a.budget, a.send or "")
     for msg in S.dispatch_check_size(f, text, "dispatch"):
         sys.exit(msg)
@@ -591,11 +600,25 @@ def cmd_dispatch(f: Codic, a) -> int:
             # the stamp names the model of the slot doing the work, whoever
             # that is: SPEC 5.3 says "stamped from the roster", and a
             # cross-role dispatch (architect on an implementer ticket, #26)
-            # must still feed I15 with the real worker's model
-            fm, body = T.split(p)
-            fm["model"] = r["model"]
-            S.atomic_write(p, T.render(fm, body))
-            print(f"[stamped model {r['model']} from roster slot {a.send} (I15)]")
+            # must still feed I15 with the real worker's model.
+            # But a verdict pins the exact ticket bytes it adjudicated (I14):
+            # re-rendering a verdict-pinned ticket self-voids the verdict
+            # (#29). The pin is the security property; it wins.
+            evd = f.evidence_dir / str(t["id"])
+            verdicts = sorted(evd.glob("verdict*.md")) if evd.exists() else []
+            if verdicts:
+                tshas = re.findall(r"^ticket-sha:\s*([0-9a-f]{64})\s*$",
+                                   verdicts[-1].read_text(errors="replace"), re.M)
+                pinned = tshas[-1] if tshas else \
+                    hashlib.sha256(p.read_bytes()).hexdigest()
+                print(f"render_skipped: verdict pinned at {pinned}; ticket bytes "
+                      f"left untouched, model {r['model']} NOT stamped (I14 over "
+                      "I15; re-review is the only way to restamp)")
+            else:
+                fm, body = T.split(p)
+                fm["model"] = r["model"]
+                S.atomic_write(p, T.render(fm, body))
+                print(f"[stamped model {r['model']} from roster slot {a.send} (I15)]")
         if not a.no_watch:
             wid = _arm_watchdog(f, a.send, f"dispatch ticket {a.id}", 0, "")
             print(f"[watchdog {wid} armed: silent worker wakes the orchestrator "
@@ -1037,6 +1060,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fresh", action="store_true",
                    help="with --send: stop the slot if live, relaunch it fresh, then send "
                         "(one ticket per session, 6.1)")
+    s.add_argument("--force", action="store_true",
+                   help="with --send: dispatch anyway when the slot's boot already "
+                        "reported another ticket (#28); the stamp-time refusal still stands")
     s.add_argument("--no-watch", action="store_true", help="do not arm the silence watchdog")
 
     s = sub.add_parser("report", help="worker completion report: wakes the orchestrator, disarms the watchdog")
