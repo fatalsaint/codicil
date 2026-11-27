@@ -5,6 +5,7 @@ Creates a throwaway repo, clones the harness into .codic, inits with
 backend=none, exercises the ticket/board/check/ledger/gate/scenario/dispatch
 loop, then breaks invariants one by one and proves `codic check` goes red.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -881,6 +882,77 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green with the recipient boot rule")
+
+        print("[22] retired scenarios and satellite pins (#30, #31)")
+        # #30: front matter parses, so retirement actually retires
+        (st / "scenarios" / "S99.md").write_text(
+            "---\nid: S99\ntitle: leak probe\nstatus: retired\ndesignated: 2026-01-01\n---\n"
+            "```predicate\nPRED-LEAK-99\n```\n")
+        codic(repo, "ticket", "new", "31", "--role", "implementer", "--title", "probe",
+              "--question", "PRED-LEAK-99?", "--accept", "true")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "retired scenario's leaked predicate is skipped")
+        (st / "scenarios" / "S99.md").write_text(
+            "---\nid: S99\ntitle: leak probe\nstatus: active\ndesignated: 2026-01-01\n---\n"
+            "```predicate\nPRED-LEAK-99\n```\n")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "[I8]", "active scenario with the same leak still fails")
+        (st / "scenarios" / "S99.md").unlink()
+        for p in (st / "queue" / "ready").glob("31-*.md"):
+            p.unlink()
+        # #31: verdicts may pin commits in explicitly registered satellite repos
+        sat = st
+        subprocess.run(["git", "init", "-q"], cwd=str(sat), check=True)
+        (sat / "sat-note.md").write_text("state history\n")
+        subprocess.run(["git", "add", "-A"], cwd=str(sat), check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-qm", "sat"], cwd=str(sat), check=True)
+        sat_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(sat),
+                                 capture_output=True, text=True).stdout.strip()
+        codic(repo, "ticket", "new", "30", "--role", "implementer", "--title", "sat pin",
+              "--question", "Q30?", "--accept", "true")
+        codic(repo, "ticket", "move", "30", "done")
+        ev30 = st / "evidence" / "30"
+        ev30.mkdir(parents=True, exist_ok=True)
+        tp = next((st / "queue" / "done").glob("30-*.md"))
+        tsha = hashlib.sha256(tp.read_bytes()).hexdigest()
+
+        def verdict30(body):
+            (ev30 / "verdict.md").write_text(body)
+
+        verdict30(f"accept\n\ncommit: {sat_sha}\nmodel: gpt-5.2\n\n"
+                  f"ticket-sha: {tsha}\n\nnone.\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "verdict pinning a state-satellite commit passes")
+        verdict30("accept\n\nbaseline aabbccddeeff00 was checked\n\n"
+                  f"ticket-sha: {tsha}\n\nnone.\n")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "[I14]", "prose-only sha does not satisfy the strict pin")
+        planted = repo / ".codic" / "planted"
+        planted.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(planted), check=True)
+        (planted / "x").write_text("x\n")
+        subprocess.run(["git", "add", "-A"], cwd=str(planted), check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-qm", "p"], cwd=str(planted), check=True)
+        p_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(planted),
+                               capture_output=True, text=True).stdout.strip()
+        verdict30(f"accept\n\ncommit: {p_sha}\nmodel: gpt-5.2\n\n"
+                  f"ticket-sha: {tsha}\n\nnone.\n")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "[I14]", "a planted repo under the install tree is no sha source")
+        # leave the fleet green: restore the satellite verdict, retire fixtures
+        verdict30(f"accept\n\ncommit: {sat_sha}\nmodel: gpt-5.2\n\n"
+                  f"ticket-sha: {tsha}\n\nnone.\n")
+        shutil.rmtree(planted)
+        shutil.rmtree(sat / ".git")
+        (sat / "sat-note.md").unlink()
+        for p in (st / "queue" / "done").glob("30-*.md"):
+            p.unlink()
+        shutil.rmtree(ev30)
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the satellite fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
