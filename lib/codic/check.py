@@ -376,10 +376,22 @@ def run_check(f, backend) -> int:
                             "files and deferred_files — a path cannot be in-flight and "
                             "deferred at once (issue #19)")
 
-    # I14 done verdicts pin the exact commit reviewed
+    # I14 done verdicts pin the exact commit reviewed: strict
+    # "commit: <sha>" line form only. Prose mentions are not pins -
+    # a verdict quoting a baseline or reference sha must not satisfy
+    # the gate that way.
     commit_re = re.compile(r"^commit:\s*([0-9a-f]{7,40})\s*$", re.M)
     tsha_re = re.compile(r"^ticket-sha:\s*([0-9a-f]{64})\s*$", re.M)
     git_roots = [root for root in (f.repo, f.root) if (root / ".git").exists()]
+    # Explicitly registered satellite repos: the state tree carries
+    # evidence commits and fleet tooling ships in .codic/tools; verdicts
+    # legitimately pin commits that exist only there. Registration is by
+    # explicit list, never by directory scan - a planted repo must not
+    # become a valid sha source.
+    for _sat_name in ("state", "tools"):
+        _sat = f.root / _sat_name
+        if (_sat / ".git").exists() and _sat not in git_roots:
+            git_roots.append(_sat)
 
     def _commit_exists(sha):
         # harness tickets commit to the codic install tree; fleet tickets to

@@ -230,7 +230,7 @@ def scenarios_load(f) -> list[dict]:
         text = p.read_text()
         meta = {}
         for key in ("id", "title", "status", "designated"):
-            m = re.match(rf"^{key}:\s*(.*)$", text, re.M)
+            m = re.search(rf"^{key}:\s*(.*)$", text, re.M)
             if m:
                 meta[key] = m.group(1).strip().strip("\"'")
         preds = re.findall(r"```predicate\n(.*?)```", text, re.S)
