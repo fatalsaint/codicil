@@ -1,4 +1,4 @@
-"""codic.check — enforce SPEC section 7 invariants I1..I18. Exit nonzero on any."""
+"""codic.check — enforce SPEC section 7 invariants I1..I19. Exit nonzero on any."""
 from __future__ import annotations
 
 import fnmatch
@@ -553,6 +553,35 @@ def run_check(f, backend) -> int:
                 warn("I18", f"{name} carries a stale codic block (it differs from the harness "
                             "template); re-copy .codic/templates/AGENTS.snippet.md or re-run "
                             "`codic init` — boot guidance must match the harness that booted")
+
+    # I19 reject loops are bounded (Archon and Shipfox, independently: every
+    # loop has a round limit). attempts >= 2 warns; a re-reject whose
+    # acceptance text is byte-identical across rounds fails - the third round
+    # must change the contract, not just the code.
+    accsha_re = re.compile(r"^acceptance-sha:\s*([0-9a-f]{64})\s*$", re.M)
+    for t in tickets:
+        try:
+            attempts = int(str(t.get("attempts") or 0))
+        except ValueError:
+            attempts = 0
+        if attempts < 2:
+            continue
+        evd = f.evidence_dir / t["id"]
+        rejects: list[str] = []
+        if evd.exists():
+            for vp in sorted(evd.glob("verdict*.md")):
+                txt = vp.read_text(errors="replace")
+                if txt.split("\n", 1)[0].strip() == "reject":
+                    rejects += accsha_re.findall(txt)
+        acc = "\n".join(str(x) for x in (t.get("acceptance") or []))
+        cur = hashlib.sha256(acc.encode()).hexdigest()
+        if len(rejects) >= 2 and rejects[0] == rejects[1] == cur:
+            fail("I19", f"ticket {t['id']} rejected {attempts}x with byte-identical "
+                        "acceptance lines; the third round must change the contract "
+                        "(question, acceptance, or files), not just the code")
+        else:
+            warn("I19", f"ticket {t['id']} is in reject round {attempts}; the next "
+                        "dispatch must carry a changed contract (6.6)")
 
     for w in warns:
         print(f"WARN {w}")
