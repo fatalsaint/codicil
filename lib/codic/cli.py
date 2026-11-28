@@ -411,6 +411,8 @@ def cmd_gate(f: Codic, a) -> int:
             sys.exit(f"{gp} does not exist")
         name = a.name or gp.stem
         pins[name] = {"path": _rel(f, gp), "sha256": S.sha256_file(gp)}
+        if a.scope:
+            pins[name]["scope"] = list(a.scope)
         if a.against:
             _falsify(f, gp, Path(a.against).resolve(), pins[name])
         _write_pins(f, pins)
@@ -459,6 +461,78 @@ def cmd_gate(f: Codic, a) -> int:
             print(out[-2000:])
         B.run_board(f, H.get(f), quiet=True)
         return 0 if result["pass"] else 1
+    if a.action == "triage":
+        # #40: a red is evidence, not a verdict on the head ticket. In-scope
+        # reds bounce the ticket; out-of-scope reds get one rerun, then the
+        # human. Ledger kinds make flakiness greppable per gate (6.7).
+        name = a.path_or_name or a.name
+        pin = pins.get(name)
+        if pin is None:
+            sys.exit(f"gate '{name}' is not pinned; triage adjudicates frozen gates")
+        gp = Path(pin["path"])
+        if not gp.is_absolute():
+            gp = f.repo / gp
+        if not gp.exists() or S.sha256_file(gp) != pin["sha256"]:
+            sys.exit(f"gate '{name}' missing or does not match its pin; refusing to triage")
+
+        def _gate_run():
+            return subprocess.run([str(gp)], cwd=str(f.repo), capture_output=True,
+                                  text=True, timeout=3600)
+
+        r = _gate_run()
+        if r.returncode == 0:
+            print(f"gate '{name}': green at head, nothing to triage")
+            return 0
+        S.atomic_write(f.gates_dir / "results" / f"{name}.json",
+                       json.dumps({"pass": False, "rc": r.returncode, "ts": S.now_utc(),
+                                   "sha_ok": True, "provisional": False}) + "\n")
+        q = _merge_queue(f)
+        head = q[0] if q else None
+        scope = [str(s) for s in (pin.get("scope") or [])]
+        touched = [str(x) for x in (head.get("files") or [])] if head else []
+        import fnmatch
+        inscope = head is not None and any(
+            fnmatch.fnmatch(t, g) or fnmatch.fnmatch(g, t)
+            or t.startswith(g.rstrip("/*") + "/")
+            for t in touched for g in scope)
+        if inscope:
+            cmd_ticket(f, argparse.Namespace(action="move", id=head["id"],
+                                             state="review", note=""))
+            lid = S.ledger_append(
+                f, "maintainer", f"gate '{name}': bounce(scope) ticket {head['id']}",
+                "the red gate's declared scope intersects the head ticket's "
+                "files: the work returns to review; the queue is not the "
+                "gate's problem to carry (6.7).")
+            print(f"bounce(scope): gate '{name}' red in scope; ticket "
+                  f"{head['id']} -> review, ledger [{lid}]")
+            return 1
+        r2 = _gate_run()
+        if r2.returncode == 0:
+            lid = S.ledger_append(
+                f, "maintainer", f"gate '{name}': bounce(flaky, rerun-1) cleared",
+                "out-of-scope red cleared on one rerun at the same head; the "
+                "queue continues (6.7).")
+            print(f"gate '{name}': out-of-scope red, green on rerun; queue "
+                  f"continues, ledger [{lid}]")
+            return 0
+        detail = ("the head ticket's files do not intersect the gate's declared scope"
+                  if head else "no queued ticket to attribute")
+        if not scope:
+            detail += "; the gate declares no scope, so in-scope cannot be proven"
+        lid = S.ledger_append(f, "maintainer",
+                              f"gate '{name}': bounce(flaky, rerun-1) still red",
+                              detail + "; escalated as an ask (6.8)")
+        if head:
+            cmd_ask(f, argparse.Namespace(
+                ticket=head["id"],
+                question=(f"gate '{name}' is red twice at the same head, out of scope "
+                          f"of ticket {head['id']}: is the gate broken, the environment "
+                          "sick, or the ticket's diff guilty after all?"),
+                option=["rerun later", "fix the gate", f"blame ticket {head['id']}"],
+                recommend="fix the gate", topic="gate-red", as_agent="maintainer"))
+        print(f"gate '{name}': out-of-scope red twice at the same head; escalated, "
+              f"ledger [{lid}]")
+        return 1
     sys.exit(f"unknown gate action {a.action}")
 
 
@@ -512,6 +586,9 @@ def _write_pins(f: Codic, pins: dict) -> None:
              "# edited to change a threshold — new pin needs a maintainer decision + ledger entry"]
     for name, pin in sorted(pins.items()):
         lines.append(f"\n[{name}]\npath = \"{pin['path']}\"\nsha256 = \"{pin['sha256']}\"")
+        if pin.get("scope"):
+            joined = ", ".join(f"\"{s}\"" for s in pin["scope"])
+            lines.append(f"scope = [{joined}]")
         if pin.get("defect_sha256"):
             lines.append(f"defect = \"{pin['defect']}\"\n"
                          f"defect_sha256 = \"{pin['defect_sha256']}\"")
@@ -1320,13 +1397,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--body")
     s.add_argument("--note")
 
-    s = sub.add_parser("gate", help="frozen gates: pin, check, run")
-    s.add_argument("action", choices=("pin", "check", "run"))
+    s = sub.add_parser("gate", help="frozen gates: pin, check, run, triage")
+    s.add_argument("action", choices=("pin", "check", "run", "triage"))
     s.add_argument("path_or_name", nargs="?", default="")
     s.add_argument("--name")
     s.add_argument("--against", default="", metavar="DEFECT",
                    help="pin only after the gate is shown RED against this defect "
                         "patch on a throwaway copy (#38)")
+    s.add_argument("--scope", action="append", default=[], metavar="GLOB",
+                   help="files this gate watches (fnmatch glob, repeatable); "
+                        "triage uses it to tell in-scope reds from flaky ones (#40)")
     s.add_argument("--provisional", action="store_true")
 
     s = sub.add_parser("scenario", help="holdout scenarios")
@@ -1419,7 +1499,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_gate_dispatch(f: Codic, a) -> int:
-    a.name = a.path_or_name if a.action == "run" else a.name
+    a.name = a.path_or_name if a.action in ("run", "triage") else a.name
     a.path = a.path_or_name if a.action == "pin" else ""
     return cmd_gate(f, a)
 

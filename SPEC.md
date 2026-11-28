@@ -299,6 +299,10 @@ hash is in the pinfile. Frozen gates:
 - read only declared evidence paths and emit pass/fail; they never run the thing
   under test.
 
+A pin may declare `scope` globs — the files the gate watches. Triage (6.7)
+uses them to tell an in-scope red from an out-of-scope one; a gate without a
+declared scope can never prove a red in-scope.
+
 Changing a gate requires a maintainer decision, a new pin, and a ledger entry.
 Quoting a rate or pass from a run of an unpinned or hash-mismatched gate is a
 conformance failure.
@@ -536,6 +540,15 @@ inherits the first's breakage, so landing is serialized.
 - Merging does not move the ticket. Only the approver moves tickets to `done`
   (R1).
 - `codic merge status` shows the queue and the lock.
+- Gate reds are triaged, not blamed (Archon's CI-at-head doctrine):
+  `codic gate triage <name>` runs the frozen gate at head. A red whose
+  gate scope (declared at pin time, `--scope <glob>`) intersects the head
+  ticket's `files:` is `bounce(scope)` — the ticket returns to review. An
+  out-of-scope red gets exactly one rerun at the same head; if it clears
+  the queue continues, if it repeats it escalates as an ask (6.8): a red
+  nobody's diff explains is the fleet's problem, not the author's. The
+  ledger kinds `bounce(scope)` and `bounce(flaky, rerun-N)` make
+  flakiness greppable per gate.
 
 ### 6.8 The decision queue
 
