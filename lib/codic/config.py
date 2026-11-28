@@ -135,6 +135,9 @@ class Codic:
         self.runs_dir = self.state / "runs"
         self.watches_dir = self.state / "watches"
         self.reports_dir = self.state / "reports"
+        # the human's decision queue (SPEC 6.8): typed questions with options,
+        # answered out-of-band; open asks render on the board
+        self.asks_dir = self.state / "asks"
         # per-ticket ownership registrations written by dispatch --send (epoch
         # fencing): a zombie's late report is refused, a dead slot strands the
         # work visibly

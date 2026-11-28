@@ -255,6 +255,7 @@ worktree: work/wt/61-parity
 engine: cloud                # local | cloud, for budget accounting
 model: claude-opus-4-1       # stamped by dispatch --send from the roster; feeds I15
 attempts: 0                  # machine-managed: reject rounds (I19), reset by an accept
+reviews: 0                   # machine-managed: verdict count, orders verdict files
 files:                       # write scope; exceeding it is a review rejection
   - src/gpu/block.rs
 deferred_files:              # paths deliberately left to another ticket (I13);
@@ -536,6 +537,22 @@ inherits the first's breakage, so landing is serialized.
   (R1).
 - `codic merge status` shows the queue and the lock.
 
+### 6.8 The decision queue
+
+The scarce resource is human decisions, so they get a queue, not scrollback.
+`codic ask <ticket> "<question>" [--option a --option b --recommend a]`
+writes `state/asks/<ts>-<ticket>.md` (open, with topic, options,
+recommendation) and wakes the configured watcher the way a report does.
+`codic answer <ask> "<decision>"` marks it answered, appends a ledger line
+citing the ask file (and says so when the answer overrode the
+recommendation), and wakes the asking slot. The board renders open asks under
+*decisions pending*; one older than the watchdog interval is marked stale.
+`codic asks --since <ts>` counts asks per topic and how often the
+recommendation was overridden: a class recurring three times is a Law
+candidate — decide it once, write the line (4.3). An ask is the orchestrator
+handing the decision *to* the human; answering it is never the
+orchestrator's move.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.
@@ -623,11 +640,14 @@ Machine-checkable. `codic check` (8) enforces all of them.
       ticket re-rejected with byte-identical acceptance lines
       fails: the loop is spinning on the same misunderstanding, and only a
       changed contract (question, acceptance, or scope) can end it.
+- I20 Every ask in `state/asks/` references a ticket that exists. A decision
+      queued against a nonexistent ticket is a decision nobody can act on;
+      it fails check rather than aging quietly on the board.
 
 ## 8. `codic check`
 
 One command, run by CI and by `codic board` before publishing L0.
-It enforces I1 through I19 and exits nonzero on any violation. This is the
+It enforces I1 through I20 and exits nonzero on any violation. This is the
 Atelier lesson generalized: the seam between "what the generator assumes" and
 "what the files actually look like" is where fleets die, so make the seam a
 command. A schema mismatch that surfaces after a 25-minute exclusive-resource

@@ -989,6 +989,119 @@ def cmd_report(f: Codic, a) -> int:
     return 0
 
 
+# ------------------------------------------------------------- asks ----
+def _ask_wake(f: Codic, msg: str) -> str:
+    wake = (str(f.cfg["watchdog"].get("wake") or "")
+            or f.role_cfg("orchestrator")["prefix"])
+    backend = H.get(f)
+    if not backend.interactive:
+        return f"; backend '{backend.name}' cannot wake {wake} — ask file stands"
+    try:
+        backend.prompt(wake, msg, wait=False, timeout_ms=0)
+        return f", woke {wake}"
+    except SystemExit as e:
+        return f"; wake FAILED ({e}) — ask file stands"
+
+
+def cmd_ask(f: Codic, a) -> int:
+    """Queue a human decision (SPEC 6.8): the question, its options, and a
+    recommendation become a durable artifact instead of pane scrollback."""
+    p = _find_ticket(f, a.ticket)
+    t = T.load(p)
+    q = a.question.strip()
+    if not q:
+        sys.exit("codic ask needs a question")
+    if a.recommend and a.option and a.recommend not in a.option:
+        sys.exit(f"--recommend {a.recommend!r} is not one of the declared options")
+    asked_by = a.as_agent or "orchestrator"
+    topic = (a.topic or q.split(":")[0].split()[0]).lower().strip("?.")
+    d = f.asks_dir
+    d.mkdir(parents=True, exist_ok=True)
+    _ns = time.time_ns()  # one read: second and microsecond from one instant
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(_ns // 1_000_000_000)) + \
+        f"-{_ns % 1_000_000:06d}"
+    out = d / f"{ts}-{t['id']}.md"
+    if out.exists():
+        sys.exit(f"ask file already exists: {out} (two asks in the same microsecond "
+                 "on one ticket: answer or rename the first)")
+    lines = ["status: open", f"ticket: {t['id']}", f"asked-by: {asked_by}",
+             f"topic: {topic}", f"asked: {ts}"]
+    lines += [f"option: {o}" for o in a.option]
+    if a.recommend:
+        lines.append(f"recommend: {a.recommend}")
+    lines += ["", q, ""]
+    S.atomic_write(out, "\n".join(lines))
+    S.ledger_append(f, asked_by, f"ask on ticket {t['id']}: {q[:80]}",
+                    f"state/asks/{out.name}")
+    print(f"ask {out.name}" + _ask_wake(f, f"decision needed (ticket {t['id']}): {q}"))
+    return 0
+
+
+def cmd_answer(f: Codic, a) -> int:
+    d = f.asks_dir
+    cand = sorted(d.glob(f"*-{a.ask}.md")) + sorted(d.glob(f"{a.ask}.md")) \
+        if d.exists() else []
+    cand = sorted(set(cand))
+    if not cand:
+        sys.exit(f"no ask matches {a.ask!r} (state/asks/)")
+    if len(cand) > 1:
+        sys.exit(f"{a.ask!r} matches {len(cand)} asks: "
+                 + ", ".join(p.stem for p in cand) + " — name one exactly")
+    p = cand[0]
+    text = p.read_text()
+    if re.search(r"^status:\s*answered\s*$", text, re.M):
+        sys.exit(f"ask {p.stem} is already answered; a changed mind is a new ask")
+    dec = a.decision.strip()
+    if not dec:
+        sys.exit("codic answer needs the decision text")
+    rec = (re.search(r"^recommend:\s*(.*)$", text, re.M) or [None, ""])[1].strip()
+    overridden = bool(rec) and rec.lower() not in dec.lower()
+    text = re.sub(r"^status:\s*open\s*$", "status: answered", text, flags=re.M)
+    stamp = S.now_utc()
+    text += f"answered: {stamp}\nanswer: {dec}\n"
+    S.atomic_write(p, text)
+    lid = S.ledger_append(f, "maintainer", f"answer to {p.stem}: {dec[:80]}",
+                          f"state/asks/{p.name}"
+                          + (" (overrode the recommendation)" if overridden else ""))
+    asked_by = (re.search(r"^asked-by:\s*(.*)$", text, re.M) or [None, ""])[1].strip()
+    print(f"answered {p.stem}, ledger [{lid}]"
+          + (" [overrode recommendation]" if overridden else "")
+          + _ask_wake(f, f"ask {p.stem} answered: {dec}"))
+    return 0
+
+
+def cmd_asks(f: Codic, a) -> int:
+    since = a.since.strip()
+    rows = []
+    if f.asks_dir.exists():
+        for p in sorted(f.asks_dir.glob("*.md")):
+            text = p.read_text(errors="replace")
+            asked = (re.search(r"^asked:\s*(\S+)", text, re.M) or [None, ""])[1]
+            if since and asked < since:
+                continue
+            topic = (re.search(r"^topic:\s*(\S+)", text, re.M) or [None, "other"])[1]
+            rec = (re.search(r"^recommend:\s*(.*)$", text, re.M) or [None, ""])[1].strip()
+            ans = (re.search(r"^answer:\s*(.*)$", text, re.M) or [None, ""])[1].strip()
+            answered = bool(re.search(r"^status:\s*answered\s*$", text, re.M))
+            over = answered and bool(rec) and rec.lower() not in ans.lower()
+            rows.append((topic, answered, over))
+    if not rows:
+        print("asks: none" + (f" since {since}" if since else ""))
+        return 0
+    topics: dict[str, list] = {}
+    for topic, answered, over in rows:
+        t = topics.setdefault(topic, [0, 0, 0])
+        t[0] += 1
+        t[1] += answered
+        t[2] += over
+    print(f"asks{' since ' + since if since else ''} ({len(rows)} total):")
+    for topic, (n, ans_n, over_n) in sorted(topics.items(), key=lambda kv: -kv[1][0]):
+        flag = "  <- Law candidate: this class recurs; decide it once, write the line" \
+            if n >= 3 else ""
+        print(f"  {topic}: {n} ask(s), {ans_n} answered, {over_n} overridden{flag}")
+    return 0
+
+
 # ----------------------------------------------------- detached runs ----
 def _arm_watchdog(f: Codic, target: str, why: str, after: int, wake: str) -> str:
     """Register-then-sleep pattern (6.5): the wake registration exists before
@@ -1264,6 +1377,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--replaces", type=int, default=0, metavar="ROW",
                    help="supersede row N; the old row stays in the file")
 
+    s = sub.add_parser("ask", help="queue a human decision (6.8): question, options, recommendation")
+    s.add_argument("ticket")
+    s.add_argument("question")
+    s.add_argument("--option", action="append", default=[], metavar="OPTION")
+    s.add_argument("--recommend", default="", metavar="OPTION")
+    s.add_argument("--topic", default="", help="recurrence group (default: question prefix)")
+    s.add_argument("--as", dest="as_agent", default="", metavar="AGENT")
+
+    s = sub.add_parser("answer", help="answer an open ask; the decider is the human")
+    s.add_argument("ask", help="ask file stem (or its unique ticket suffix)")
+    s.add_argument("decision")
+
+    s = sub.add_parser("asks", help="decision-queue stats: recurrence and overrides per topic")
+    s.add_argument("--since", default="", help="ISO timestamp prefix, e.g. 2026-11")
+
     s = sub.add_parser("merge", help="serialized landing of reviewed worktrees (SPEC 6.7)")
     s.add_argument("action", choices=("next", "status"))
     s.add_argument("--force", action="store_true", help="take over a held merge lock")
@@ -1319,6 +1447,7 @@ def main(argv: list[str]) -> int:
         "ticket": cmd_ticket, "gate": cmd_gate_dispatch, "scenario": cmd_scenario,
         "dispatch": cmd_dispatch, "run": cmd_run, "watch": cmd_watch, "report": cmd_report,
         "verdict": cmd_verdict, "trail": cmd_trail,
+        "ask": cmd_ask, "answer": cmd_answer, "asks": cmd_asks,
         "merge": cmd_merge,
         "_watchfire": cmd_watchfire, "_wakeup": cmd_wakeup, "config": cmd_config,
     }

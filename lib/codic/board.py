@@ -6,6 +6,7 @@ ticket in an unknown directory; enforce budgets; write via tmp+rename.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -56,6 +57,39 @@ def build_board(f, tickets: list[dict], render_states: tuple | None = None) -> s
         lines.append("")
         lines.append("rows omitted by design: the board budgets the active fleet; "
                      "counts live in the STATE.md Census.")
+        lines.append("")
+    open_asks = []
+    if f.asks_dir.exists():
+        for ap in sorted(f.asks_dir.glob("*.md")):
+            atext = ap.read_text(errors="replace")
+            if not re.search(r"^status:\s*open\s*$", atext, re.M):
+                continue
+            aq = atext.split("\n\n", 1)[-1].strip().splitlines()
+            atk = (re.search(r"^ticket:\s*(\S+)", atext, re.M) or [None, "?"])[1]
+            ats = (re.search(r"^asked:\s*(\S+)", atext, re.M) or [None, ""])[1]
+            age_s = None
+            for fmt in ("%Y%m%dT%H%M%S-%f", "%Y%m%dT%H%M%SZ"):
+                try:
+                    age_s = datetime.now(timezone.utc).timestamp() - datetime.strptime(
+                        ats, fmt).replace(tzinfo=timezone.utc).timestamp()
+                    break
+                except ValueError:
+                    continue
+            open_asks.append((ap.stem, atk, (aq[0][:70] if aq else ""), age_s))
+    if open_asks:
+        try:
+            stale_after = float(f.cfg["watchdog"].get("after_secs") or 0)
+        except Exception:
+            stale_after = 0
+        lines.append(f"## decisions pending (6.8): {len(open_asks)}")
+        lines.append("")
+        for stem, atk, aq, age_s in open_asks:
+            stale = ("  STALE (older than the watchdog interval)"
+                     if stale_after and age_s is not None and age_s > stale_after else "")
+            lines.append(f"- `{stem}` ticket {atk}: {aq}{stale}")
+        lines.append("")
+        lines.append("`codic answer <ask> \"<decision>\"` closes one; the queue is the "
+                     "human's inbox, not the orchestrator's to answer.")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
