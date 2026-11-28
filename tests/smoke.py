@@ -1360,6 +1360,64 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the ask fixtures")
+
+        print("[30] gate-red triage (#40)")
+        # triage adjudicates the head of the queue: park earlier fixtures'
+        # leftovers so ticket 42 is unambiguously the head
+        for p in (st / "queue" / "reviewed").glob("*.md"):
+            p.unlink()
+        (repo / "src" / "main.py").write_text("print('BAD')\n")
+        g3 = repo / "gate_src.sh"
+        g3.write_text("#!/bin/sh\ngrep -q BAD src/main.py && exit 1\nexit 0\n")
+        g3.chmod(0o755)
+        codic(repo, "gate", "pin", str(g3), "--scope", "src/**")
+        codic(repo, "ticket", "new", "42", "--role", "implementer", "--title", "triage",
+              "--question", "Q42?", "--accept", "true", "--worktree", "wt-x",
+              "--file", "src/main.py")
+        codic(repo, "ticket", "move", "42", "reviewed")
+        r = codic(repo, "gate", "triage", "gate_src", expect=1)
+        expect_contains(r.stdout, "bounce(scope)", "an in-scope red bounces the ticket")
+        if list((st / "queue" / "review").glob("42-*.md")):
+            print("  ✓ the bounced ticket sits in review")
+        else:
+            FAILURES.append("bounce(scope) did not move ticket 42 to review")
+            print("  ✗ the bounced ticket sits in review")
+        expect_contains((st / "NOTES.md").read_text(), "bounce(scope) ticket 42",
+                        "the ledger kind is greppable")
+        codic(repo, "ticket", "move", "42", "reviewed")
+        g4 = repo / "gate_doc.sh"
+        g4.write_text("#!/bin/sh\ngrep -q BAD src/main.py && exit 1\nexit 0\n")
+        g4.chmod(0o755)
+        codic(repo, "gate", "pin", str(g4), "--scope", "docs/**")
+        r = codic(repo, "gate", "triage", "gate_doc", expect=1)
+        expect_contains(r.stdout, "escalated", "an out-of-scope red twice reaches the human")
+        expect_contains(r.stdout, "ask ", "the escalation is an ask")
+        if not list((st / "queue" / "review").glob("42-*.md")):
+            print("  ✓ an out-of-scope red does not bounce the ticket")
+        else:
+            FAILURES.append("out-of-scope triage bounced the ticket anyway")
+            print("  ✗ an out-of-scope red does not bounce the ticket")
+        expect_contains((st / "NOTES.md").read_text(), "bounce(flaky, rerun-1) still red",
+                        "the flaky ledger kind is greppable")
+        g5 = repo / "gate_flaky.sh"
+        g5.write_text("#!/bin/sh\nn=$(cat .flaky 2>/dev/null || echo 0); n=$((n+1)); "
+                      "echo $n > .flaky\n[ $n -ge 2 ] && exit 0\nexit 1\n")
+        g5.chmod(0o755)
+        codic(repo, "gate", "pin", str(g5), "--scope", "docs/**")
+        r = codic(repo, "gate", "triage", "gate_flaky")
+        expect_contains(r.stdout, "green on rerun", "one flaky red clears on rerun")
+        expect_contains((st / "NOTES.md").read_text(), "bounce(flaky, rerun-1) cleared",
+                        "the cleared kind is greppable")
+        r = codic(repo, "gate", "triage", "gate_flaky")
+        expect_contains(r.stdout, "green at head", "a green gate has nothing to triage")
+        for d in ("reviewed", "review", "ready"):
+            for p in (st / "queue" / d).glob("42-*.md"):
+                p.unlink()
+        shutil.rmtree(st / "asks", ignore_errors=True)
+        (repo / ".flaky").unlink(missing_ok=True)
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the triage fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
