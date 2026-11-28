@@ -43,6 +43,16 @@ agent typed into chat is invisible to you until a watchdog fires; sweep is
 how you see it early, and `codic report ... blocked` is how the worker should
 have said it.
 
+## Decision queue (6.8)
+Use when: you catch yourself about to decide something that belongs to the
+maintainer - irreversible actions, scope beyond the ticket, a rule you would
+have to invent.
+`codic ask <ticket> "question" --option a --option b --recommend a` puts the
+decision in the human's queue instead of your scrollback, and the board
+carries it until answered. Answering is never your move; `codic asks` shows
+which classes recur - three asks of one topic is a Law proposal, not another
+ask.
+
 ## Delegation budget
 Name the model class in every dispatch. An unnamed delegation takes the
 default slot; if the default is your own class, you just burned your slot.

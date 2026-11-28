@@ -595,6 +595,16 @@ def run_check(f, backend) -> int:
             warn("I19", f"ticket {t['id']} is in reject round {attempts}; the next "
                         "dispatch must carry a changed contract (6.6)")
 
+    # I20 asks reference real tickets (#35): a decision queued against a
+    # ticket that does not exist is a decision nobody can act on
+    if f.asks_dir.exists():
+        _ids = {t["id"] for t in tickets}
+        for ap in sorted(f.asks_dir.glob("*.md")):
+            m = re.search(r"^ticket:\s*(\S+)", ap.read_text(errors="replace"), re.M)
+            if not m or m.group(1) not in _ids:
+                fail("I20", f"ask {ap.name} references nonexistent ticket "
+                            f"{m.group(1) if m else '<missing key>'}")
+
     for w in warns:
         print(f"WARN {w}")
     for x in fails:

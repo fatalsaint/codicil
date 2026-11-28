@@ -1307,6 +1307,59 @@ def main() -> int:
             print("  ✗ the falsified pin loses the label")
         else:
             print("  ✓ the falsified pin loses the label")
+
+        print("[29] decision queue: ask/answer (#35)")
+        codic(repo, "ticket", "new", "41", "--role", "implementer", "--title", "decide",
+              "--question", "Q41?", "--accept", "true")
+        r = codic(repo, "ask", "41", "retry policy: exponential or fixed?",
+                  "--option", "exponential", "--option", "fixed",
+                  "--recommend", "exponential")
+        expect_contains(r.stdout, "ask ", "the ask lands in the queue")
+        codic(repo, "board")
+        expect_contains((st / "queue" / "BOARD.md").read_text(), "decisions pending",
+                        "the board carries the open ask")
+        expect_contains((st / "queue" / "BOARD.md").read_text(), "exponential or fixed",
+                        "the question renders")
+        r = codic(repo, "ask", "999", "ghost question", expect=1)
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "an open ask does not fail check")
+        ask_files = sorted((st / "asks").glob("*-41.md"))
+        expect_contains(str(len(ask_files)), "1", "one ask file on disk")
+        r = codic(repo, "answer", ask_files[0].stem, "use fixed backoff")
+        expect_contains(r.stdout, "overrode recommendation", "the override is recorded")
+        led = (st / "NOTES.md").read_text()
+        expect_contains(led, "answer to", "the ledger cites the answer")
+        r = codic(repo, "answer", ask_files[0].stem, "changed my mind", expect=1)
+        expect_contains(r.stderr, "already answered", "a changed mind is a new ask")
+        codic(repo, "board")
+        board_txt = (st / "queue" / "BOARD.md").read_text()
+        if "exponential or fixed" in board_txt:
+            FAILURES.append("an answered ask still renders as pending")
+            print("  ✗ answered asks leave the pending list")
+        else:
+            print("  ✓ answered asks leave the pending list")
+        for i, dec in ((2, "exponential"), (3, "fixed")):
+            r = codic(repo, "ask", "41", f"retry policy: round {i}?", "--option",
+                      "exponential", "--option", "fixed", "--recommend", "exponential",
+                      "--topic", "retry")
+            stem = r.stdout.split()[1].rstrip(";,").removesuffix(".md")
+            codic(repo, "answer", stem, dec)
+        r = codic(repo, "asks", "--since", "2026")
+        expect_contains(r.stdout, "retry: 3 ask(s), 3 answered, 2 overridden",
+                        "asks counts recurrence and overrides per topic")
+        expect_contains(r.stdout, "Law candidate", "a recurring class is flagged")
+        ghost = st / "asks" / "20990101T000000Z-999.md"
+        ghost.write_text("status: open\nticket: 999\nasked-by: orchestrator\n"
+                         "topic: ghost\nasked: 20990101T000000Z\n\nghost?\n")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "I20", "an ask on a nonexistent ticket fails check")
+        ghost.unlink()
+        for p in (st / "queue" / "ready").glob("41-*.md"):
+            p.unlink()
+        shutil.rmtree(st / "asks", ignore_errors=True)
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the ask fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
