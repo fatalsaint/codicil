@@ -678,9 +678,12 @@ def cmd_verdict(f: Codic, a) -> int:
     S.atomic_write(p, T.render(fm, tb))
     tsha = hashlib.sha256(p.read_bytes()).hexdigest()
     # microsecond stamp: two verdicts in the same second (reject then
-    # re-review, two reviewers at once) must not overwrite each other
-    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + \
-        f"-{time.time_ns() % 1_000_000:06d}Z"
+    # re-review, two reviewers at once) must not overwrite each other.
+    # ONE clock read: second and microsecond must come from the same
+    # instant, or a boundary-straddling pair sorts out of order.
+    _ns = time.time_ns()
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(_ns // 1_000_000_000)) + \
+        f"-{_ns % 1_000_000:06d}Z"
     out = ev / f"verdict-{stamp}.md"
     body = [a.status, "", f"commit: {a.commit}"]
     if a.model:
@@ -701,6 +704,40 @@ def cmd_verdict(f: Codic, a) -> int:
           f"contract {tsha[:12]} -> {out.relative_to(f.root)}"
           + (f" (reject round {fm['attempts']}; the contract must change before "
              "round three)" if a.status == "reject" and int(fm["attempts"]) >= 2 else ""))
+    return 0
+
+
+# ---------------------------------------------------------------- trail ----
+def cmd_trail(f: Codic, a) -> int:
+    """Per-ticket decision trail (SPEC 5.3): append-only rows beside the
+    artifact; supersede rows keep history. No check rule - an artifact,
+    not a gate."""
+    ev = f.evidence_dir / a.ticket
+    path = ev / "trail.tsv"
+    rows = []
+    if path.exists():
+        for line in path.read_text(errors="replace").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                rows.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
+    if a.decision:
+        if a.replaces and not (1 <= a.replaces <= len(rows)):
+            sys.exit(f"--replaces {a.replaces}: the trail has {len(rows)} row(s)")
+        ev.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with path.open("a") as fh:
+            fh.write(f"{ts}\t{a.decision}\t{a.replaces or ''}\n")
+        print(f"trail {a.ticket}: row {len(rows) + 1}"
+              + (f" supersedes {a.replaces}" if a.replaces else ""))
+        return 0
+    if not rows:
+        print(f"trail {a.ticket}: empty")
+        return 0
+    superseded = {int(r[2]) for r in rows if r[2].strip().isdigit()}
+    live = [(i, r) for i, r in enumerate(rows, 1) if i not in superseded]
+    print(f"trail {a.ticket} ({len(live)} live of {len(rows)}):")
+    for i, (ts, dec, rep) in live:
+        print(f"  {i}. {ts}  {dec}" + (f"  [supersedes {rep}]" if rep else ""))
     return 0
 
 
@@ -1166,6 +1203,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "reproduced (end to end)")
     s.add_argument("--as", dest="as_agent", default="", metavar="AGENT", help="reviewing slot")
 
+    s = sub.add_parser("trail", help="per-ticket decision trail: append a row, or print the live chain")
+    s.add_argument("ticket")
+    s.add_argument("decision", nargs="?", default="", help="the decision row to append (omit to print)")
+    s.add_argument("--replaces", type=int, default=0, metavar="ROW",
+                   help="supersede row N; the old row stays in the file")
+
     s = sub.add_parser("merge", help="serialized landing of reviewed worktrees (SPEC 6.7)")
     s.add_argument("action", choices=("next", "status"))
     s.add_argument("--force", action="store_true", help="take over a held merge lock")
@@ -1220,7 +1263,7 @@ def main(argv: list[str]) -> int:
         "prompt": cmd_prompt, "read": cmd_read, "ledger": cmd_ledger, "law": cmd_law,
         "ticket": cmd_ticket, "gate": cmd_gate_dispatch, "scenario": cmd_scenario,
         "dispatch": cmd_dispatch, "run": cmd_run, "watch": cmd_watch, "report": cmd_report,
-        "verdict": cmd_verdict,
+        "verdict": cmd_verdict, "trail": cmd_trail,
         "merge": cmd_merge,
         "_watchfire": cmd_watchfire, "_wakeup": cmd_wakeup, "config": cmd_config,
     }

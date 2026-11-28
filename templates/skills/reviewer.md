@@ -4,6 +4,9 @@ Boot: read `state/STATE.md`, then this file, then the ticket and the evidence
 directory. You are read-only on everything except `state/evidence/<id>/`.
 
 ## Verdict discipline
+- Read `state/evidence/<id>/trail.tsv` before the diff: the trail says *why*
+  the code is shaped this way; a decision you disagree with is a ledger
+  discussion, not a silent reject.
 - Say how far you walked: `codic verdict --evidence said|pointed|walked|ran|reproduced`
   grades the verdict (default walked: you read the diff). An accept below
   walked warns on the board - it says you rubber-stamped. Bug-fix tickets

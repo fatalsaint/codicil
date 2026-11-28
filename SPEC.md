@@ -477,6 +477,11 @@ the dispatches feeding it were re-pasted briefs.
 - Every dispatch records its exact bytes in `evidence/<id>/dispatches.log`
   (timestamp, slot or `file`, sha256): "what was this agent told" is evidence,
   not memory.
+- `codic trail <id> "<decision>" [--replaces <row>]` appends to
+  `evidence/<id>/trail.tsv` — the per-ticket *why*: choice, supersede
+  pointer, timestamp. `codic trail <id>` prints the live chain (superseded
+  rows stay in the file, out of the print). No check rule: an artifact, not
+  a gate. The reviewer reads the trail before the diff.
 - A dispatch never rewrites a ticket that a verdict has pinned (I14): the
   model stamp is skipped, the handoff says `render_skipped: verdict pinned at
   <sha>`, and the only way to restamp is a re-review. The pin is the security
