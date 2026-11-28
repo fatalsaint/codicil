@@ -590,11 +590,16 @@ Machine-checkable. `codic check` (8) enforces all of them.
       allows. The cap is the maintainer's config, not the orchestrator's
       judgment about parallelism: `codic launch` refuses at the cap (a human
       may `--force` once), and an over-cap roster fails the check either way.
+- I18 The managed codic block in `AGENTS.md`/`CLAUDE.md` matches the install
+      tree's template. A harness update (`git -C .codic pull`) that leaves
+      stale boot guidance in the repo warns — the block is guidance the human
+      may be editing, so it never fails, but boot rules must match the
+      harness that booted with them.
 
 ## 8. `codic check`
 
 One command, run by CI and by `codic board` before publishing L0.
-It enforces I1 through I17 and exits nonzero on any violation. This is the
+It enforces I1 through I18 and exits nonzero on any violation. This is the
 Atelier lesson generalized: the seam between "what the generator assumes" and
 "what the files actually look like" is where fleets die, so make the seam a
 command. A schema mismatch that surfaces after a 25-minute exclusive-resource

@@ -431,6 +431,14 @@ def main() -> int:
         else:
             print("  - tmux absent; I10 red fixture skipped (roster check is backend-gated)")
 
+        # I18: a stale managed block warns and never fails
+        agents = repo / "AGENTS.md"
+        keep = agents.read_text()
+        agents.write_text(keep.replace("Boot rule:", "Boot rule (stale):"))
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "[I18]", "a stale codic block in AGENTS.md warns")
+        agents.write_text(keep)
+
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "every fixture repaired; fleet green")
 
