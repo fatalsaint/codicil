@@ -39,6 +39,8 @@ DEFAULTS: dict = {
         "split_direction": "right",    # right | down, pane mode only
         "tmux_session": "codic",
         "herdr_session": "",           # empty -> inherited session
+        "workspace": "",               # herdr tab mode: pin the placement workspace
+                                       # (empty -> follows client focus)
     },
     "coding_agent": {
         "default": "omp",

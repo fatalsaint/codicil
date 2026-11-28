@@ -12,6 +12,8 @@ launch_mode = "pane"         # how `codic launch` places new agents: pane | tab 
 split_direction = "right"    # pane mode: right | down
 tmux_session = "codic"       # tmux backend: session to attach panes/windows to
 herdr_session = ""           # empty -> the session inherited from the calling pane
+workspace = ""               # herdr tab mode: pin the workspace new tabs land in
+                             # (empty -> follows the client's focused workspace)
 
 [coding_agent]
 default = "omp"              # omp | claude | codex | opencode | ... (see [coding_agents] below)
