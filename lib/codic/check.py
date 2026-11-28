@@ -1,4 +1,4 @@
-"""codic.check — enforce SPEC section 7 invariants I1..I17. Exit nonzero on any."""
+"""codic.check — enforce SPEC section 7 invariants I1..I18. Exit nonzero on any."""
 from __future__ import annotations
 
 import fnmatch
@@ -510,6 +510,33 @@ def run_check(f, backend) -> int:
             fail("I17", f"role {role} has {len(names)} roster slot(s) "
                         f"({', '.join(sorted(names))}) over [agents.{role}].count = {cap}; "
                         "stop or forget slots, or the maintainer raises the count")
+
+    # I18 the managed codic block in the repo's agent files matches the
+    # install tree template: `git -C .codic pull` updates the harness but
+    # silently leaves the old boot guidance behind. Warn, never fail: the
+    # human may be mid-edit, and the block is guidance, not fleet state.
+    try:
+        want = (f.templates / "AGENTS.snippet.md").read_text().replace("{dir}", f.root.name)
+    except OSError:
+        want = ""
+    if want:
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            p = f.repo / name
+            if not p.exists():
+                continue
+            txt = p.read_text(errors="replace")
+            if "<!-- BEGIN codic -->" not in txt:
+                warn("I18", f"{name} carries no codic block; run `codic init` to wire the boot rule")
+                continue
+            if "<!-- END codic -->" not in txt:
+                warn("I18", f"{name} codic block is unterminated (missing END marker)")
+                continue
+            got = txt[txt.index("<!-- BEGIN codic -->"):
+                      txt.index("<!-- END codic -->") + len("<!-- END codic -->")]
+            if got.strip() != want.strip():
+                warn("I18", f"{name} carries a stale codic block (it differs from the harness "
+                            "template); re-copy .codic/templates/AGENTS.snippet.md or re-run "
+                            "`codic init` — boot guidance must match the harness that booted")
 
     for w in warns:
         print(f"WARN {w}")
