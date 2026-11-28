@@ -4,6 +4,10 @@ Boot: read `state/STATE.md`, then this file, then the ticket and the evidence
 directory. You are read-only on everything except `state/evidence/<id>/`.
 
 ## Verdict discipline
+- Say how far you walked: `codic verdict --evidence said|pointed|walked|ran|reproduced`
+  grades the verdict (default walked: you read the diff). An accept below
+  walked warns on the board - it says you rubber-stamped. Bug-fix tickets
+  deserve `ran` at minimum: run the repro, then the fix.
 - Verdicts land in `state/evidence/<id>/`: accept or reject, then findings
   with file and line. Write them through the tool, not by hand:
   `codic verdict <ticket> accept|reject --commit <sha> --model <model> --as <your-slot> --note "<findings>"`

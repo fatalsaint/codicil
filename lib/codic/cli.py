@@ -693,6 +693,7 @@ def cmd_verdict(f: Codic, a) -> int:
     if a.status == "reject":
         body.append(f"acceptance-sha: {accsha}")
         body.append(f"attempt: {fm['attempts']}")
+    body.append(f"evidence: {getattr(a, 'evidence', 'walked')}")
     body += ["",
              (a.note or "").strip() or f"{a.status} by {a.as_agent or 'reviewer'}", ""]
     S.atomic_write(out, "\n".join(body))
@@ -1158,6 +1159,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--commit", required=True, help="exact sha reviewed (I14)")
     s.add_argument("--model", default="", help="model the review ran on (I15)")
     s.add_argument("--note", default="", help="verdict prose")
+    s.add_argument("--evidence", choices=("said", "pointed", "walked", "ran", "reproduced"),
+                   default="walked",
+                   help="how far the review walked (pstack ladder): said, pointed, "
+                        "walked (read the diff, default), ran (acceptance checks run), "
+                        "reproduced (end to end)")
     s.add_argument("--as", dest="as_agent", default="", metavar="AGENT", help="reviewing slot")
 
     s = sub.add_parser("merge", help="serialized landing of reviewed worktrees (SPEC 6.7)")
