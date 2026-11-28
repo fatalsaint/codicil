@@ -24,6 +24,9 @@ directory. You are read-only on everything except `state/evidence/<id>/`.
 
 ## What you check that others can't
 - Evidence reproducibility: could you re-run the commands from run.md alone?
+  When you do re-run, route output the same way (`cmd >
+  state/evidence/<id>/review-<name>.log 2>&1`, read the tail): your context
+  holds the verdict, the log holds the proof.
 - Scope creep: an edit outside `files:` is a reject even when it is good.
 - Frozen gates: any quoted pass must come from a pinned script (`codic gate
   check` green). An unpinned pass is a conformance failure, not a minor note.
