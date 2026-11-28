@@ -723,35 +723,44 @@ def cmd_merge(f: Codic, a) -> int:
         if alive and not a.force:
             sys.exit(f"merge lock held (pid {holder}); wait for it or use --force")
         print(f"[replacing {'stale' if not alive else 'forced'} merge lock: {holder}]")
-    t = q[0]
-    # exit-0-is-not-done (competitor take): re-read the ticket from disk at
-    # landing time — the snapshot may be stale; the state on disk is the truth
-    tp = _find_ticket(f, t["id"])
-    if tp.parent.name != "reviewed":
-        sys.exit(f"ticket {t['id']} left the merge queue between snapshot and "
-                 f"landing (now in {tp.parent.name}); re-run `codic merge status`")
-    wt = Path(str(t["worktree"]))
-    if not wt.is_absolute():
-        wt = f.repo / wt
-    if not wt.is_dir():
-        sys.exit(f"ticket {t['id']}: worktree {wt} does not exist")
-    branch = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wt).stdout.strip()
-    if branch == git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip():
-        sys.exit(f"ticket {t['id']}: worktree is on the current branch {branch}; nothing to merge")
-    if git(["merge-base", "--is-ancestor", branch, "HEAD"], check=False).returncode == 0:
-        # crash reconciliation (competitor take): git is the truth; if a
-        # previous merge landed but died before the ledger line, repair the
-        # ledger instead of silently skipping the audit trail
-        sha = git(["rev-parse", "--short", "HEAD"]).stdout.strip()
-        led = f.ledger_path.read_text() if f.ledger_path.exists() else ""
-        if f"merge ticket {t['id']} branch {branch}" not in led:
-            S.ledger_append(f, "orchestrator",
-                            f"merge ticket {t['id']} branch {branch} at {sha} (reconciled)")
-            print(f"ticket {t['id']}: branch {branch} was already merged; ledger "
-                  f"reconciled at {sha} — approver still moves the ticket (R1)")
-        else:
-            print(f"ticket {t['id']}: branch {branch} is already merged; "
-                  "only the approver moves tickets to done (R1)")
+    for t in q:
+        # #48: a reviewed ticket whose branch is already merged awaits the
+        # approver's close-out, not a merge - skip it and take the next
+        # mergeable ticket, or the whole queue stalls behind close-out latency
+        # exit-0-is-not-done (competitor take): re-read the ticket from disk at
+        # landing time — the snapshot may be stale; the state on disk is the truth
+        tp = _find_ticket(f, t["id"])
+        if tp.parent.name != "reviewed":
+            print(f"[skip {t['id']}: left the queue between snapshot and landing "
+                  f"(now in {tp.parent.name})]")
+            continue
+        wt = Path(str(t["worktree"]))
+        if not wt.is_absolute():
+            wt = f.repo / wt
+        if not wt.is_dir():
+            sys.exit(f"ticket {t['id']}: worktree {wt} does not exist")
+        branch = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wt).stdout.strip()
+        if branch == git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip():
+            sys.exit(f"ticket {t['id']}: worktree is on the current branch {branch}; nothing to merge")
+        if git(["merge-base", "--is-ancestor", branch, "HEAD"], check=False).returncode == 0:
+            # crash reconciliation (competitor take): git is the truth; if a
+            # previous merge landed but died before the ledger line, repair the
+            # ledger instead of silently skipping the audit trail
+            sha = git(["rev-parse", "--short", "HEAD"]).stdout.strip()
+            led = f.ledger_path.read_text() if f.ledger_path.exists() else ""
+            if f"merge ticket {t['id']} branch {branch}" not in led:
+                S.ledger_append(f, "orchestrator",
+                                f"merge ticket {t['id']} branch {branch} at {sha} (reconciled)")
+                print(f"ticket {t['id']}: branch {branch} was already merged; ledger "
+                      f"reconciled at {sha} — approver still moves the ticket (R1)")
+            else:
+                print(f"[skip {t['id']}: branch {branch} already merged, awaiting "
+                      "close-out by the approver (R1)]")
+            continue
+        break
+    else:
+        print(f"merge queue: {len(q)} ticket(s), none mergeable "
+              "(already merged, awaiting close-out); approver moves them to done")
         return 0
     pre = git(["rev-parse", "HEAD"]).stdout.strip()
     S.atomic_write(lock, f"{os.getpid()} ticket {t['id']} pre {pre} {S.now_utc()}\n")

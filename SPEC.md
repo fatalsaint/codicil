@@ -492,18 +492,21 @@ inherits the first's breakage, so landing is serialized.
 
 - The queue is tickets in `reviewed` that declare `worktree:`, ordered by
   ticket id.
-- `codic merge next` takes the head: it takes `state/merge.lock` (holder pid
+- `codic merge next` walks the queue in id order and lands the first
+  mergeable ticket: it takes `state/merge.lock` (holder pid
   and ticket inside; a lock whose pid is dead is stale and is replaced with a
   warning), resolves the worktree's branch, merges it into the current branch
   with `--no-ff`, and appends a ledger line naming ticket, branch, and result
-  commit.
+  commit. A ticket whose branch is already merged is awaiting close-out, not
+  a merge: it is skipped with a line, never a stall — merge throughput must
+  not depend on close-out latency.
 - On conflict the merge is aborted, the lock released, and the command exits
   with a diagnostic: resolution happens in the worktree, then `next` runs
   again. If HEAD moved anyway — an anomaly, not a conflict — the repo is
   rewound to the pre-merge commit recorded in the lock before exiting.
 - Landing re-reads the ticket from disk: a ticket that left `reviewed`
-  between the queue snapshot and the landing step aborts the merge. A green
-  snapshot is not a green landing.
+  between the queue snapshot and the landing step is skipped with a line and
+  the walk continues. A green snapshot is not a green landing.
 - Git is the truth: if a previous merge landed but died before its ledger
   line, `next` detects the already-merged branch and appends the missing
   ledger line marked `(reconciled)` instead of silently skipping the audit

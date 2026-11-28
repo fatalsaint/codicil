@@ -315,6 +315,27 @@ def main() -> int:
                         "none", "the ticket did not reach done on its own")
         r = codic(repo, "merge", "next")
         expect_contains(r.stdout, "already merged", "a landed branch is not merged twice")
+        # #48: an already-merged head awaiting close-out must not stall the queue
+        git("worktree", "add", "-q", "-b", "ticket-35", "work/wt/35")
+        subprocess.run(["git", "-c", "user.name=smoke", "-c", "user.email=smoke@local",
+                        "-C", str(repo / "work" / "wt" / "35"),
+                        "commit", "-q", "--allow-empty", "-m", "ticket 35 work"], check=True)
+        codic(repo, "ticket", "new", "35", "--role", "implementer", "--title", "behind the parked one",
+              "--question", "Q35?", "--accept", "true")
+        t35 = next((st / "queue" / "ready").glob("35-*.md"))
+        t35.write_text(t35.read_text().replace("role: implementer",
+                                               "role: implementer\nworktree: work/wt/35"))
+        codic(repo, "ticket", "move", "35", "reviewed")
+        r = codic(repo, "merge", "next")
+        expect_contains(r.stdout, "[skip 16:", "merge next skips a parked close-out ticket")
+        expect_contains(r.stdout, "merged ticket 35", "merge next reaches the ticket behind it")
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "-f", "work/wt/35"],
+                       capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "branch", "-q", "-D", "ticket-35"],
+                       capture_output=True)
+        for p in (st / "queue" / "reviewed").glob("35-*.md"):
+            p.unlink()
+        codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the merge")
 
