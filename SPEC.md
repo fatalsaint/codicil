@@ -302,6 +302,14 @@ Changing a gate requires a maintainer decision, a new pin, and a ledger entry.
 Quoting a rate or pass from a run of an unpinned or hash-mismatched gate is a
 conformance failure.
 
+A pin may be *falsified*: `gate pin <script> --against <defect.patch>` applies
+the defect to a throwaway copy of the tree, runs the gate there, and refuses
+the pin unless the gate goes red. A defect that will not apply is
+`NOT_INJECTED` (a broken anchor is a report, not a pass); a gate that passes
+against the defect escaped and must be fixed before it is pinned. Pins
+without a demonstration stay valid but the board's census labels them
+`unfalsified` — an honesty label, not a failure.
+
 ### 5.6 Holdout scenarios
 
 Borrowed directly from StrongDM's scenario testing, adapted for a small fleet.
