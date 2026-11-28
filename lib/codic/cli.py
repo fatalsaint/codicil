@@ -406,16 +406,24 @@ def cmd_ticket(f: Codic, a) -> int:
 def cmd_gate(f: Codic, a) -> int:
     pins = S.pins_load(f)
     if a.action == "pin":
-        gp = Path(a.path).resolve()
+        gp = Path(a.path_or_name).resolve()
         if not gp.exists():
             sys.exit(f"{gp} does not exist")
         name = a.name or gp.stem
         pins[name] = {"path": _rel(f, gp), "sha256": S.sha256_file(gp)}
+        if a.against:
+            _falsify(f, gp, Path(a.against).resolve(), pins[name])
         _write_pins(f, pins)
         lid = S.ledger_append(f, "maintainer", f"gate '{name}' pinned",
                               f"sha256 {pins[name]['sha256']} of {pins[name]['path']}. "
-                              "Frozen: never edited to change a threshold.")
-        print(f"pinned gate '{name}' ({pins[name]['sha256'][:12]}…), ledger [{lid}]")
+                              + (f"Falsified against {pins[name]['defect']} "
+                                 f"({pins[name]['defect_sha256'][:12]}…). "
+                                 if pins[name].get("defect_sha256")
+                                 else "NOT falsified: never shown red against a defect. ")
+                              + "Frozen: never edited to change a threshold.")
+        print(f"pinned gate '{name}' ({pins[name]['sha256'][:12]}…)"
+              + (" falsified" if pins[name].get("defect_sha256") else " [unfalsified]")
+              + f", ledger [{lid}]")
         return 0
     if a.action == "check":
         bad = 0
@@ -454,6 +462,44 @@ def cmd_gate(f: Codic, a) -> int:
     sys.exit(f"unknown gate action {a.action}")
 
 
+def _falsify(f: Codic, gp: Path, defect: Path, pin: dict) -> None:
+    """Show the gate RED against a defect patch before it may be pinned (#38).
+    Throwaway copy of the tracked tree; the defect MUST apply (anchor break is
+    NOT_INJECTED, not a pass) and MUST turn the gate red (escape refuses)."""
+    if not defect.exists():
+        sys.exit(f"defect file missing: {defect}")
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="codic-falsify-"))
+    try:
+        r = subprocess.run(["git", "-C", str(f.repo), "archive", "HEAD"],
+                           capture_output=True)
+        if r.returncode == 0 and r.stdout:
+            t = subprocess.run(["tar", "-x", "-C", str(tmp)], input=r.stdout,
+                               capture_output=True)
+            if t.returncode != 0:
+                sys.exit("falsification: could not unpack the tree copy")
+        else:
+            shutil.copytree(f.repo, tmp, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".git"))
+        ap = subprocess.run(["git", "apply", "--whitespace=nowarn", str(defect)],
+                            cwd=str(tmp), capture_output=True, text=True)
+        if ap.returncode != 0:
+            sys.exit("NOT_INJECTED: the defect does not apply to the tree - the "
+                     f"anchor is broken: {(ap.stderr or ap.stdout).strip()[:200]}")
+        gpath = tmp / _rel(f, gp)
+        gpath.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(gp, gpath)  # the script being pinned, even if untracked
+        rr = subprocess.run([str(gpath)], cwd=str(tmp), capture_output=True,
+                            text=True, timeout=3600)
+        if rr.returncode == 0:
+            sys.exit("ESCAPED: the gate PASSED against the defect - this class of "
+                     "bug can merge with nobody reading the diff; fix the gate first")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    pin["defect"] = _rel(f, defect)
+    pin["defect_sha256"] = S.sha256_file(defect)
+
+
 def _rel(f: Codic, p: Path) -> str:
     try:
         return str(p.relative_to(f.repo))
@@ -466,6 +512,9 @@ def _write_pins(f: Codic, pins: dict) -> None:
              "# edited to change a threshold — new pin needs a maintainer decision + ledger entry"]
     for name, pin in sorted(pins.items()):
         lines.append(f"\n[{name}]\npath = \"{pin['path']}\"\nsha256 = \"{pin['sha256']}\"")
+        if pin.get("defect_sha256"):
+            lines.append(f"defect = \"{pin['defect']}\"\n"
+                         f"defect_sha256 = \"{pin['defect_sha256']}\"")
     S.atomic_write(f.pins_path, "\n".join(lines) + "\n")
 
 
@@ -675,16 +724,19 @@ def cmd_verdict(f: Codic, a) -> int:
         fm["attempts"] = int(str(fm.get("attempts") or 0)) + 1
     elif fm.get("attempts"):
         fm["attempts"] = 0
+    fm["reviews"] = int(str(fm.get("reviews") or 0)) + 1
     S.atomic_write(p, T.render(fm, tb))
     tsha = hashlib.sha256(p.read_bytes()).hexdigest()
-    # microsecond stamp: two verdicts in the same second (reject then
-    # re-review, two reviewers at once) must not overwrite each other.
-    # ONE clock read: second and microsecond must come from the same
-    # instant, or a boundary-straddling pair sorts out of order.
+    # verdict-<seq>-<stamp>: the per-ticket review sequence leads the name so
+    # sort order IS creation order. A wall-clock stamp alone cannot order
+    # verdicts - NTP slew stepped the clock backwards ~0.8s mid-run and made a
+    # later verdict sort first (the smoke [26] flake). The microsecond stamp
+    # stays for uniqueness (reject then re-review, two reviewers at once),
+    # read from ONE clock instant so second and microsecond cannot disagree.
     _ns = time.time_ns()
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(_ns // 1_000_000_000)) + \
         f"-{_ns % 1_000_000:06d}Z"
-    out = ev / f"verdict-{stamp}.md"
+    out = ev / f"verdict-{int(fm['reviews']):04d}-{stamp}.md"
     body = [a.status, "", f"commit: {a.commit}"]
     if a.model:
         body.append(f"model: {a.model}")
@@ -1159,6 +1211,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=("pin", "check", "run"))
     s.add_argument("path_or_name", nargs="?", default="")
     s.add_argument("--name")
+    s.add_argument("--against", default="", metavar="DEFECT",
+                   help="pin only after the gate is shown RED against this defect "
+                        "patch on a throwaway copy (#38)")
     s.add_argument("--provisional", action="store_true")
 
     s = sub.add_parser("scenario", help="holdout scenarios")
