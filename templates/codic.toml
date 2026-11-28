@@ -24,6 +24,10 @@ env = {}                     # extra env for launched agent processes, e.g. prov
 cross_family = false         # true: I15 fails when a verdict's model family matches the
                              # dispatched implementer's; one-family fleets keep fresh-session review
 
+[check]
+satellite_roots = ["state", "tools"]   # extra I14 sha sources, by explicit name only,
+                             # relative to the install tree; never a directory scan
+
 # Launchers. model_flag "" means the model is not passed on the command line
 # (the agent reads its own config). herdr_kind "" means herdr cannot recognize
 # the agent: it is launched as a plain pane command, without lifecycle states.

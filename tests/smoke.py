@@ -988,6 +988,34 @@ def main() -> int:
                   f"ticket-sha: {tsha}\n\nnone.\n")
         r = codic(repo, "check", expect=1)
         expect_contains(r.stdout, "[I14]", "a planted repo under the install tree is no sha source")
+        # #45: [check] satellite_roots replaces the hardcoded pair
+        tools = repo / ".codic" / "tools"
+        tools.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(tools), check=True)
+        (tools / "nx-window.py").write_text("print('window')\n")
+        subprocess.run(["git", "add", "-A"], cwd=str(tools), check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-qm", "tool"], cwd=str(tools), check=True)
+        tools_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(tools),
+                                   capture_output=True, text=True).stdout.strip()
+        cfg_txt = (repo / ".codic" / "codic.toml").read_text()
+        verdict30(f"accept\n\ncommit: {tools_sha}\nmodel: gpt-5.2\n\n"
+                  f"ticket-sha: {tsha}\n\nnone.\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "a tools-satellite commit passes by default")
+        (repo / ".codic" / "codic.toml").write_text(
+            cfg_txt.replace('satellite_roots = ["state", "tools"]',
+                            'satellite_roots = ["state"]'))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "[I14]", "dropping tools from satellite_roots drops its shas")
+        (repo / ".codic" / "codic.toml").write_text(
+            cfg_txt.replace('satellite_roots = ["state", "tools"]',
+                            'satellite_roots = ["../outside"]'))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "escapes the install tree",
+                        "a satellite root outside the install tree is refused")
+        (repo / ".codic" / "codic.toml").write_text(cfg_txt)
+        shutil.rmtree(tools)
         # leave the fleet green: restore the satellite verdict, retire fixtures
         verdict30(f"accept\n\ncommit: {sat_sha}\nmodel: gpt-5.2\n\n"
                   f"ticket-sha: {tsha}\n\nnone.\n")

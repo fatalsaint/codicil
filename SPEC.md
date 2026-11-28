@@ -571,7 +571,11 @@ Machine-checkable. `codic check` (8) enforces all of them.
       also pins the contract it answered (`ticket-sha: <sha256 of the ticket
       file>`, written by `codic verdict`): a ticket edited after review
       invalidates the verdict that answered it. A verdict without the
-      contract pin warns until re-reviewed through the command.
+      contract pin warns until re-reviewed through the command. Sha sources
+      are the fleet repo, the install tree, and the explicitly named
+      `[check] satellite_roots` (relative paths under the install tree —
+      never a directory scan, so a planted repo cannot legitimize a
+      fabricated pin).
 - I15 When `[review] cross_family` is enabled, the verdict's `model:` family
       must differ from the ticket's dispatched `model:` family. Fleets with
       access to one model family opt out and keep same-family review from a

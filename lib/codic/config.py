@@ -67,6 +67,13 @@ DEFAULTS: dict = {
     # which model, extra native args ({model} placeholder is substituted),
     # name prefix for slots, and the role skill budget in tokens.
     "review": {"cross_family": False},
+    "check": {
+        # I14 sha sources beyond the fleet repo and the install tree, by
+        # explicit name only - never a directory scan (a planted repo must
+        # not become a valid source for fabricated pins). Relative to the
+        # install tree; paths escaping it are refused by check.
+        "satellite_roots": ["state", "tools"],
+    },
     "agents": {
         "orchestrator": {"count": 1, "agent": "", "model": "", "args": [], "prefix": "orchestrator", "skill_budget": 1500},
         "architect":    {"count": 1, "agent": "", "model": "", "args": [], "prefix": "arch",         "skill_budget": 1500},

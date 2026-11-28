@@ -383,13 +383,18 @@ def run_check(f, backend) -> int:
     commit_re = re.compile(r"^commit:\s*([0-9a-f]{7,40})\s*$", re.M)
     tsha_re = re.compile(r"^ticket-sha:\s*([0-9a-f]{64})\s*$", re.M)
     git_roots = [root for root in (f.repo, f.root) if (root / ".git").exists()]
-    # Explicitly registered satellite repos: the state tree carries
-    # evidence commits and fleet tooling ships in .codic/tools; verdicts
-    # legitimately pin commits that exist only there. Registration is by
-    # explicit list, never by directory scan - a planted repo must not
-    # become a valid sha source.
-    for _sat_name in ("state", "tools"):
-        _sat = f.root / _sat_name
+    # Explicitly registered satellite repos (#45): the state tree carries
+    # evidence commits and fleet tooling may ship in a satellite; verdicts
+    # legitimately pin commits that exist only there. Registration is by the
+    # explicit [check] satellite_roots list, never by directory scan - a
+    # planted repo must not become a valid sha source.
+    _root_dir = f.root.resolve()
+    for _sat_name in f.cfg["check"]["satellite_roots"]:
+        _sat = (f.root / str(_sat_name)).resolve()
+        if _root_dir not in _sat.parents and _sat != _root_dir:
+            fail("I14", f"[check] satellite_roots entry {_sat_name!r} escapes the "
+                        "install tree; satellite roots are relative paths under it")
+            continue
         if (_sat / ".git").exists() and _sat not in git_roots:
             git_roots.append(_sat)
 
