@@ -564,6 +564,9 @@ Machine-checkable. `codic check` (8) enforces all of them.
       condition>)`, and a path listed in both `files` and `deferred_files` is
       a contradiction. Both warn. Two working tickets (`doing` or `gpu`) must
       not declare the same `resource:` — an exclusive window takes one writer.
+      And a working ticket must not scope onto the fleet's own exam: gates or
+      scenarios under `files:` fail — a builder that can edit its own defect
+      set can pass it; those paths change only via maintainer PRs.
 - I14 Every `done` ticket's verdict records the exact commit it reviewed
       (`commit: <sha>`), and that commit exists in the fleet repository or the
       codic install tree (harness tickets commit to the clone). A verdict

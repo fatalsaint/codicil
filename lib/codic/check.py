@@ -290,6 +290,22 @@ def run_check(f, backend) -> int:
                 fail("I13", f"tickets {inflight[i]['id']} and {inflight[j]['id']} have intersecting "
                             f"write scopes ({hit[0]!r} vs {hit[1]!r}); one writer per path (6.7)")
 
+    # I13 exam protection: a working ticket must not scope onto the fleet's
+    # own exam - gates or scenarios. "A builder that can edit its own defect
+    # set can pass it" (aisf defects.json). Those paths change only via
+    # maintainer PRs; a ticket that has left work (review, done) is judged by
+    # the reviewer, not blocked here.
+    exam_roots = [f.gates_dir.resolve(), f.scenarios.resolve()]
+    for t in [t for t in tickets if t.get("_state") in ("doing", "gpu")]:
+        for x in t.get("files") or []:
+            xp = (f.repo / _norm_path(x)).resolve()
+            for root in exam_roots:
+                if xp == root or xp.is_relative_to(root):
+                    fail("I13", f"ticket {t['id']} scopes onto the fleet's own exam "
+                                f"({x!r} under {root}); gates and scenarios change only via "
+                                "maintainer PRs - a builder that can edit its own defect "
+                                "set can pass it")
+
     # I13 exclusive resources: a window takes one working writer (law made
     # mechanical — GPU windows used to be enforced by prose)
     res: dict[str, list] = {}
