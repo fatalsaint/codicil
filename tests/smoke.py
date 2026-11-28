@@ -1238,6 +1238,33 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the ladder fixtures")
+
+        print("[27] codic trail (#43)")
+        codic(repo, "ticket", "new", "40", "--role", "implementer", "--title", "trail",
+              "--question", "Q40?", "--accept", "true")
+        r = codic(repo, "trail", "40", "use sqlite for the ledger")
+        expect_contains(r.stdout, "row 1", "trail appends row 1")
+        codic(repo, "trail", "40", "use jsonl for the ledger", "--replaces", "1")
+        r = codic(repo, "trail", "40")
+        expect_contains(r.stdout, "1 live of 2", "supersede keeps history, prints the live chain")
+        expect_contains(r.stdout, "jsonl", "the live row is the replacement")
+        if "sqlite" in r.stdout:
+            FAILURES.append("a superseded row leaked into the live chain print")
+            print("  ✗ superseded rows stay out of the print")
+        else:
+            print("  ✓ superseded rows stay out of the print")
+        r = codic(repo, "trail", "40", "bad supersede", "--replaces", "9", expect=1)
+        expect_contains(r.stderr, "the trail has 2 row", "--replaces validates the row number")
+        trail_file = st / "evidence" / "40" / "trail.tsv"
+        if trail_file.exists() and len(trail_file.read_text().splitlines()) == 2:
+            print("  ✓ the rejected append wrote nothing")
+        else:
+            FAILURES.append("--replaces failure still wrote a row")
+            print("  ✗ the rejected append wrote nothing")
+        for p in (st / "queue" / "ready").glob("40-*.md"):
+            p.unlink()
+        shutil.rmtree(st / "evidence" / "40", ignore_errors=True)
+        codic(repo, "board")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
