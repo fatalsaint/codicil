@@ -110,8 +110,11 @@ editors and different budgets:
 
 - `## Law`: curated, edited in place. Current rulings only, each citing the
   ledger entry that created it (`[L187]`). When a ruling changes, the line is
-  edited here and the superseded text is appended to the ledger (6.3). A law
-  line is a self-contained imperative addressed to a role, **including the
+  edited here and the superseded text is appended to the ledger (6.3). Before
+  proposing a new law line or invariant, grep the ledger's supersede chain:
+  the rule may have been tried, kept, and retired already, and re-proposing
+  it re-litigates a scar someone paid for. A
+  law line is a self-contained imperative addressed to a role, **including the
   clause that names its own misreading**. Compressed law that can be followed
   in the letter and violated in the purpose is worse than no law: the agent
   satisfies the check and burns the resource anyway. The delegation rule is
@@ -615,6 +618,13 @@ Atelier lesson generalized: the seam between "what the generator assumes" and
 command. A schema mismatch that surfaces after a 25-minute exclusive-resource
 blackout costs the scarcest thing the fleet has; the same mismatch caught by
 `codic check` costs nothing.
+
+Guard minimalism applies to invariants: a check is added when a violation is
+mechanically detectable AND has happened or is cheap to exploit; an invariant
+that merely restates something another check already establishes is a
+sentence in the invariant it depends on, not a new check. Every check is a
+future false positive with a name — propose the smallest one that would have
+caught the incident.
 
 ## 9. Portability
 

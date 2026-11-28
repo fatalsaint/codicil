@@ -29,12 +29,14 @@ or scope - before another dispatch; if the ticket cannot be restated, stop
 and put the decision to the human instead of spinning a third round.
 
 ## Landing (6.7)
+Use when: a ticket sits in `reviewed` with a `worktree:` and an accepted verdict.
 `codic merge next` re-reads the ticket at landing and reconciles git against
 the ledger: an interrupted merge is repaired, not retried, and a conflict
 rewinds to the recorded pre-merge commit. Trust those diagnostics; never
 hand-merge a queued ticket around the lock.
 
 ## Waiting (6.5)
+Use when: your turn would end with a dispatched worker still running.
 `codic sweep` before ending a turn that waits on workers: it lists every
 claimed slot with or without a report and tails the silent ones. A block an
 agent typed into chat is invisible to you until a watchdog fires; sweep is
@@ -46,6 +48,8 @@ Name the model class in every dispatch. An unnamed delegation takes the
 default slot; if the default is your own class, you just burned your slot.
 
 ## Long jobs (6.5)
+Use when: a command will outlive your patience for it (builds, benchmarks,
+large test suites, syncs).
 `codic run --wake <name> -- <cmd>` registers the wake before launch and detaches.
 Never supervise a long job inside a session; end your turn instead of waiting.
 

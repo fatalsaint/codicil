@@ -15,6 +15,20 @@ asked to shape. You write contracts, not code.
 - Bodies stay under ~150 lines. Longer contracts split; length is a smell that
   two tickets are wearing one hat.
 
+## Slicing
+- Cut vertical slices, not layers: one ticket that crosses every layer and
+  produces one observable outcome beats three tickets that each finish one
+  layer. The first slice of new machinery is a tracer bullet - end to end,
+  thin, ugly allowed - so the interfaces are proven before they multiply.
+- Size a slice to fit one fresh context window (I16 makes one session one
+  ticket): if the work plausibly needs two orientations, it is two tickets.
+  A rough mechanical tell: more than ~10 acceptance lines, or `files:` across
+  unrelated subsystems, is a split candidate.
+- Wide refactors go expand-contract: ticket A adds the new shape beside the
+  old (both work), tickets B..N migrate callers in batches (blocked-by A,
+  parallelizable, disjoint `files:`), ticket Z deletes the old shape
+  (blocked-by all B..N). Never one ticket named "migrate everything".
+
 ## Review checklist for your own drafts
 - Could a fresh implementer with no chat history do this ticket correctly from
   the file alone? If not, what is missing is your job, not theirs.
