@@ -662,8 +662,25 @@ def cmd_verdict(f: Codic, a) -> int:
     if other:
         sys.exit(f"one ticket per session: slot {slot!r} booted {boot} already carries "
                  f"ticket {other}'s evidence; relaunch before reviewing {t['id']} (6.1)")
+    acc = "\n".join(str(x) for x in (t.get("acceptance") or []))
+    accsha = hashlib.sha256(acc.encode()).hexdigest()
+    # #36: reject rounds are counted on the ticket itself; an accept resets.
+    # The reject also pins the acceptance text it rejected, so check can tell
+    # "reworked" from "re-rejected with the same contract" (I19). The
+    # bookkeeping write happens BEFORE the contract pin is taken: the pin
+    # must match the bytes that stand on disk afterwards, or the reset itself
+    # would void the pin (the #29 class).
+    fm, tb = T.split(p)
+    if a.status == "reject":
+        fm["attempts"] = int(str(fm.get("attempts") or 0)) + 1
+    elif fm.get("attempts"):
+        fm["attempts"] = 0
+    S.atomic_write(p, T.render(fm, tb))
     tsha = hashlib.sha256(p.read_bytes()).hexdigest()
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    # microsecond stamp: two verdicts in the same second (reject then
+    # re-review, two reviewers at once) must not overwrite each other
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + \
+        f"-{time.time_ns() % 1_000_000:06d}Z"
     out = ev / f"verdict-{stamp}.md"
     body = [a.status, "", f"commit: {a.commit}"]
     if a.model:
@@ -672,11 +689,17 @@ def cmd_verdict(f: Codic, a) -> int:
         body.append(f"slot: {slot}")
     if boot:
         body.append(f"boot: {boot}")
-    body += [f"ticket-sha: {tsha}", "",
+    body += [f"ticket-sha: {tsha}"]
+    if a.status == "reject":
+        body.append(f"acceptance-sha: {accsha}")
+        body.append(f"attempt: {fm['attempts']}")
+    body += ["",
              (a.note or "").strip() or f"{a.status} by {a.as_agent or 'reviewer'}", ""]
     S.atomic_write(out, "\n".join(body))
     print(f"verdict {a.status}: ticket {t['id']} at commit {a.commit}, "
-          f"contract {tsha[:12]} -> {out.relative_to(f.root)}")
+          f"contract {tsha[:12]} -> {out.relative_to(f.root)}"
+          + (f" (reject round {fm['attempts']}; the contract must change before "
+             "round three)" if a.status == "reject" and int(fm["attempts"]) >= 2 else ""))
     return 0
 
 

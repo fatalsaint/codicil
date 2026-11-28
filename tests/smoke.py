@@ -1175,6 +1175,46 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green with the cap enforced")
+
+        print("[25] bounded reject loops (#36, I19)")
+        codic(repo, "ticket", "new", "38", "--role", "implementer", "--title", "loop",
+              "--question", "Q38?", "--accept", "true")
+        head38 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo),
+                                capture_output=True, text=True).stdout.strip()
+        codic(repo, "verdict", "38", "reject", "--commit", head38, "--note", "r1")
+        r = codic(repo, "check")
+        if "[I19]" in r.stdout:
+            FAILURES.append("first reject must not raise I19")
+            print("  ✗ first reject stays quiet")
+        else:
+            print("  ✓ first reject stays quiet")
+        codic(repo, "verdict", "38", "reject", "--commit", head38, "--note", "r2")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "[I19]", "re-reject with byte-identical acceptance fails")
+        t38 = next((st / "queue" / "ready").glob("38-*.md"))
+        t38.write_text(t38.read_text().replace("acceptance:\n  - true",
+                                               "acceptance:\n  - true\n  - restated gate passes"))
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "a changed contract lifts the failure")
+        expect_contains(r.stdout, "[I19]", "the second round still warns while it spins")
+        codic(repo, "verdict", "38", "accept", "--commit", head38)
+        if "attempts: 0" in t38.read_text():
+            print("  ✓ accept resets the round counter")
+        else:
+            FAILURES.append("accept did not reset attempts")
+            print("  ✗ accept resets the round counter")
+        r = codic(repo, "check")
+        if "[I19]" in r.stdout:
+            FAILURES.append("I19 fired after accept reset")
+            print("  ✗ reset clears the loop warning")
+        else:
+            print("  ✓ reset clears the loop warning")
+        for p in (st / "queue" / "ready").glob("38-*.md"):
+            p.unlink()
+        shutil.rmtree(st / "evidence" / "38", ignore_errors=True)
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the loop fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

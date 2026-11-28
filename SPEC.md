@@ -251,6 +251,7 @@ role: implementer            # who may work it
 worktree: work/wt/61-parity
 engine: cloud                # local | cloud, for budget accounting
 model: claude-opus-4-1       # stamped by dispatch --send from the roster; feeds I15
+attempts: 0                  # machine-managed: reject rounds (I19), reset by an accept
 files:                       # write scope; exceeding it is a review rejection
   - src/gpu/block.rs
 deferred_files:              # paths deliberately left to another ticket (I13);
@@ -598,11 +599,17 @@ Machine-checkable. `codic check` (8) enforces all of them.
       stale boot guidance in the repo warns — the block is guidance the human
       may be editing, so it never fails, but boot rules must match the
       harness that booted with them.
+- I19 Reject loops are bounded. `codic verdict reject` counts rounds on the
+      ticket (`attempts:`, reset by an accept) and pins the acceptance text it
+      rejected. Two rounds warn — the third must change the contract. A
+      ticket re-rejected with byte-identical acceptance lines
+      fails: the loop is spinning on the same misunderstanding, and only a
+      changed contract (question, acceptance, or scope) can end it.
 
 ## 8. `codic check`
 
 One command, run by CI and by `codic board` before publishing L0.
-It enforces I1 through I18 and exits nonzero on any violation. This is the
+It enforces I1 through I19 and exits nonzero on any violation. This is the
 Atelier lesson generalized: the seam between "what the generator assumes" and
 "what the files actually look like" is where fleets die, so make the seam a
 command. A schema mismatch that surfaces after a 25-minute exclusive-resource
