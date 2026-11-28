@@ -265,6 +265,19 @@ def main() -> int:
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "disjoint write scopes pass")
 
+        # I13 exam protection: a working ticket cannot scope onto the exam
+        codic(repo, "ticket", "new", "37", "--role", "implementer", "--title", "gate fix",
+              "--question", "Q37?", "--file", ".codic/state/gates/run.sh", "--accept", "true")
+        codic(repo, "ticket", "move", "37", "doing")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout + r.stderr, "own exam", "a working ticket scoped onto gates fails")
+        codic(repo, "ticket", "move", "37", "blocked")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "the same scope is inert once the ticket is not working")
+        for p in (st / "queue" / "blocked").glob("37-*.md"):
+            p.unlink()
+        codic(repo, "board")
+
         # I14: done verdict must pin the exact commit reviewed
         codic(repo, "ticket", "move", "14", "done")
         ev14 = st / "evidence" / "14"
