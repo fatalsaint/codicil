@@ -335,6 +335,32 @@ def main() -> int:
                        capture_output=True)
         for p in (st / "queue" / "reviewed").glob("35-*.md"):
             p.unlink()
+        # #39: staged changes against the new HEAD after landing must be loud
+        git("worktree", "add", "-q", "-b", "ticket-36", "work/wt/36")
+        subprocess.run(["git", "-c", "user.name=smoke", "-c", "user.email=smoke@local",
+                        "-C", str(repo / "work" / "wt" / "36"),
+                        "commit", "-q", "--allow-empty", "-m", "ticket 36 work"], check=True)
+        codic(repo, "ticket", "new", "36", "--role", "implementer", "--title", "desync land",
+              "--question", "Q36?", "--accept", "true")
+        t36 = next((st / "queue" / "ready").glob("36-*.md"))
+        t36.write_text(t36.read_text().replace("role: implementer",
+                                               "role: implementer\nworktree: work/wt/36"))
+        codic(repo, "ticket", "move", "36", "reviewed")
+        (repo / "staged-note.txt").write_text("staged before landing\n")
+        subprocess.run(["git", "-C", str(repo), "add", "staged-note.txt"], check=True)
+        r = codic(repo, "merge", "next", expect=1)
+        expect_contains(r.stdout + r.stderr, "refusing to land on a dirty index",
+                        "landing on a desynced index is refused, not misread as a conflict")
+        subprocess.run(["git", "-C", str(repo), "reset", "-q"], capture_output=True)
+        r = codic(repo, "merge", "next")
+        expect_contains(r.stdout, "merged ticket 36", "landing proceeds once the index matches HEAD")
+        (repo / "staged-note.txt").unlink()
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "-f", "work/wt/36"],
+                       capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "branch", "-q", "-D", "ticket-36"],
+                       capture_output=True)
+        for p in (st / "queue" / "reviewed").glob("36-*.md"):
+            p.unlink()
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the merge")

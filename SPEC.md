@@ -504,6 +504,10 @@ inherits the first's breakage, so landing is serialized.
   with a diagnostic: resolution happens in the worktree, then `next` runs
   again. If HEAD moved anyway — an anomaly, not a conflict — the repo is
   rewound to the pre-merge commit recorded in the lock before exiting.
+- Landing refuses a dirty index: staged changes that disagree with HEAD are
+  the silent-revert incident class — the next `git add -A && git commit`
+  commits a revert of landed work with no error anywhere — so `next` exits
+  before touching the lock and names the repair (`git reset`).
 - Landing re-reads the ticket from disk: a ticket that left `reviewed`
   between the queue snapshot and the landing step is skipped with a line and
   the walk continues. A green snapshot is not a green landing.
