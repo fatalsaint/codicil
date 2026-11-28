@@ -112,7 +112,13 @@ class HerdrBackend(Backend):
             data = _json_out(cp) or {}
             return data.get("result", {}).get("pane", {}).get("pane_id", "")
         if mode == "tab":
-            cp = self._call(["tab", "create", "--cwd", cwd, "--label", label, "--no-focus"] + envargs)
+            # tab mode otherwise lands wherever the herdr client has focus;
+            # [harness] workspace pins it (#63). A stale id errors loudly at
+            # tab create - better than silent misplacement.
+            ws = str(self.f.cfg["harness"].get("workspace", "") or "")
+            wsargs = ["--workspace", ws] if ws else []
+            cp = self._call(["tab", "create", "--cwd", cwd, "--label", label,
+                             "--no-focus"] + wsargs + envargs)
             data = _json_out(cp) or {}
             return data.get("result", {}).get("root_pane", {}).get("pane_id", "")
         # workspace
