@@ -431,11 +431,23 @@ def run_check(f, backend) -> int:
         ev = f.evidence_dir / t["id"]
         shas = []
         pinned = []
+        evd_grade = ""
         if ev.exists():
             for vp in sorted(ev.glob("verdict*.md")):
                 text = vp.read_text(errors="replace")
                 shas += commit_re.findall(text)
                 pinned += tsha_re.findall(text)
+                # #42 evidence ladder: an accept that never walked the diff
+                # (said/pointed) is a rubber stamp; the LATEST accept verdict
+                # grades - a re-review supersedes the old stamp
+                first = text.split("\n", 1)[0].strip()
+                evd = re.search(r"^evidence:\s*(\S+)\s*$", text, re.M)
+                if first == "accept":
+                    evd_grade = evd.group(1) if evd else ""
+        if evd_grade in ("said", "pointed"):
+            warn("I14", f"done ticket {t['id']} accepted on evidence "
+                        f"'{evd_grade}' - the review did not walk the diff "
+                        "(ladder: said, pointed, walked, ran, reproduced)")
         if not shas:
             fail("I14", f"done ticket {t['id']} verdict records no 'commit: <sha>' — "
                         "a verdict must name the exact commit it reviewed (I14)")

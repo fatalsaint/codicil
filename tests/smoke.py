@@ -1215,6 +1215,29 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the loop fixtures")
+
+        print("[26] verdict evidence ladder (#42)")
+        codic(repo, "ticket", "new", "39", "--role", "implementer", "--title", "stamp",
+              "--question", "Q39?", "--accept", "true")
+        head39 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo),
+                                capture_output=True, text=True).stdout.strip()
+        codic(repo, "verdict", "39", "accept", "--commit", head39, "--evidence", "said")
+        codic(repo, "ticket", "move", "39", "done")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "did not walk the diff", "an accept graded said warns")
+        codic(repo, "verdict", "39", "accept", "--commit", head39, "--evidence", "ran")
+        r = codic(repo, "check")
+        if "did not walk the diff" in r.stdout:
+            FAILURES.append("a later ran verdict is still haunted by the old said stamp")
+            print("  ✗ the latest accept grades the ticket")
+        else:
+            print("  ✓ the latest accept grades the ticket")
+        for p in (st / "queue" / "done").glob("39-*.md"):
+            p.unlink()
+        shutil.rmtree(st / "evidence" / "39", ignore_errors=True)
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the ladder fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

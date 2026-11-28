@@ -582,7 +582,9 @@ Machine-checkable. `codic check` (8) enforces all of them.
       are the fleet repo, the install tree, and the explicitly named
       `[check] satellite_roots` (relative paths under the install tree —
       never a directory scan, so a planted repo cannot legitimize a
-      fabricated pin).
+      fabricated pin). A verdict may grade itself on the evidence ladder
+      (`evidence: said|pointed|walked|ran|reproduced` — how far the review
+      walked); an accept graded below `walked` warns: the diff was never read.
 - I15 When `[review] cross_family` is enabled, the verdict's `model:` family
       must differ from the ticket's dispatched `model:` family. Fleets with
       access to one model family opt out and keep same-family review from a
