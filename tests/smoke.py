@@ -1265,6 +1265,48 @@ def main() -> int:
             p.unlink()
         shutil.rmtree(st / "evidence" / "40", ignore_errors=True)
         codic(repo, "board")
+
+        print("[28] falsifiable gate pins (#38)")
+        (repo / "app.py").write_text("def f():\n    return 1\n")
+        subprocess.run(["git", "-C", str(repo), "add", "app.py"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-qm", "app"], capture_output=True)
+        gate2 = repo / "gate_bug.sh"
+        gate2.write_text("#!/bin/sh\ngrep -q BUG app.py && exit 1\nexit 0\n")
+        gate2.chmod(0o755)
+        (repo / "defect_good.patch").write_text(
+            "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def f():\n"
+            "-    return 1\n+    return 1  # BUG\n")
+        (repo / "defect_harmless.patch").write_text(
+            "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,3 @@\n def f():\n     return 1\n"
+            "+# harmless\n")
+        (repo / "defect_broken.patch").write_text(
+            "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,2 @@\n-def nonexistent():\n"
+            "-def nonexistent2():\n+def nonexistent2():  # anchor gone\n")
+        r = codic(repo, "gate", "pin", str(gate2))
+        expect_contains(r.stdout, "unfalsified", "a pin without a demonstration says so")
+        codic(repo, "board")
+        expect_contains((st / "STATE.md").read_text(), "unfalsified",
+                        "the census labels the unfalsified pin")
+        r = codic(repo, "gate", "pin", str(gate2), "--against",
+                  str(repo / "defect_harmless.patch"), expect=1)
+        expect_contains(r.stderr, "ESCAPED", "a gate that misses the defect is refused")
+        r = codic(repo, "gate", "pin", str(gate2), "--against",
+                  str(repo / "defect_broken.patch"), expect=1)
+        expect_contains(r.stderr, "NOT_INJECTED", "a broken anchor reports, not passes")
+        r = codic(repo, "gate", "pin", str(gate2), "--against",
+                  str(repo / "defect_good.patch"))
+        expect_contains(r.stdout, "falsified", "the pin lands only after the gate went red")
+        pins_txt = (st / "gates" / "pins.toml").read_text()
+        expect_contains(pins_txt, "defect_sha256", "the pin records the defect demonstration")
+        codic(repo, "board")
+        board_txt = (st / "STATE.md").read_text()
+        gb_line = [l for l in board_txt.splitlines() if l.startswith("- gate_bug")]
+        if gb_line and "unfalsified" in gb_line[0]:
+            FAILURES.append(f"a falsified pin still labeled unfalsified: {gb_line[0]}")
+            print("  ✗ the falsified pin loses the label")
+        else:
+            print("  ✓ the falsified pin loses the label")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

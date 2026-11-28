@@ -92,6 +92,8 @@ def build_census(f, tickets: list[dict], roster: dict, backend) -> str:
         lines.append("gates:")
         for name in sorted(set(pins) | set(results)):
             pinned = "pinned" if name in pins else "UNPINNED"
+            if name in pins and not pins[name].get("defect_sha256"):
+                pinned += ", unfalsified"
             r = results.get(name)
             verdict = "unrun"
             if r:
