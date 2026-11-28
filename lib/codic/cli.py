@@ -710,6 +710,18 @@ def cmd_merge(f: Codic, a) -> int:
     if not q:
         print("merge queue empty (tickets in reviewed with worktree: enter it)")
         return 0
+    # #39: the silent-revert incident class (aisf docs/incidents.md) - HEAD
+    # advanced while the index kept an older tree, and the next
+    # `git add -A && git commit` committed a revert of landed work with no
+    # error anywhere. Never land a merge on an index that disagrees with HEAD;
+    # git's own refusal reads like a conflict and sends operators hunting the
+    # wrong worktree.
+    staged = [ln for ln in git(["status", "--porcelain"], check=False).stdout.splitlines()
+              if ln[:1] not in (" ", "?", "")]
+    if staged:
+        sys.exit(f"refusing to land on a dirty index: {len(staged)} staged change(s) in "
+                 f"{f.repo} do not match HEAD; commit them or `git reset` first "
+                 "(landing on a desynced index is the silent-revert class)")
     if lock.exists():
         holder = lock.read_text().strip()
         pid = int(holder.split()[0]) if holder.split() and holder.split()[0].isdigit() else 0
@@ -778,6 +790,21 @@ def cmd_merge(f: Codic, a) -> int:
         sha = git(["rev-parse", "--short", "HEAD"]).stdout.strip()
         S.ledger_append(f, "orchestrator", f"merge ticket {t['id']} branch {branch} at {sha}")
         print(f"merged ticket {t['id']}: {branch} -> {sha}; ledger line appended")
+        # #39: the silent-revert incident class (aisf docs/incidents.md): HEAD
+        # advanced but the index kept an older tree; the next
+        # `git add -A && git commit` - by anyone, for any reason - commits a
+        # revert of what just landed, and nothing errors. Catch it at landing.
+        staged = [ln for ln in git(["status", "--porcelain"], check=False).stdout.splitlines()
+                  if ln[:1] not in (" ", "?", "")]
+        if staged:
+            S.ledger_append(f, "orchestrator",
+                            f"merge ticket {t['id']} landed with index desync "
+                            f"({len(staged)} staged path(s)) at {sha}")
+            print(f"[WARN] index does not match the new HEAD: {len(staged)} staged "
+                  "change(s) after landing (silent-revert class). Repair before any "
+                  f"commit: `git -C {f.repo} reset` (worktree files stay; the index "
+                  "follows HEAD) — `git add -A && git commit` right now would "
+                  "commit a revert of landed work")
     finally:
         lock.unlink(missing_ok=True)
     return 0
