@@ -18,7 +18,12 @@ of guessing — an incomplete contract found at admission costs nothing.
 ## Evidence format
 `state/evidence/<id>/run.md`: commands run, with settings and versions, exact
 output of the ticket's acceptance checks, and anything surprising. A reviewer
-must be able to re-run your steps from the file alone.
+must be able to re-run your steps from the file alone. Verbose commands
+(`pytest -v`, `cargo test`, builds) run as
+`cmd > state/evidence/<id>/<name>.log 2>&1` (or via `codic run --wake
+<your-slot> -- <cmd>`) and you read the tail: full output enters your context
+once and stays a pointer the reviewer greps. Reports cite paths, never paste
+logs.
 
 ## Reporting: done or blocked
 Your turn does not end until the orchestrator knows. Before your final
