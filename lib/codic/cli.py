@@ -259,7 +259,30 @@ def _start_slot(f: Codic, backend, role: str, name: str, mode: str = "", cwd: st
     ecfg = f.cfg.get("epoch") or {}
     if ecfg.get("enabled") and role in [str(r) for r in (ecfg.get("roles") or [])]:
         roster[name]["epoch"] = {"booted_rev": S.state_rev(f), "wakes": 0}
+        # #68 split-brain guard: one epoch per role holds authority. A
+        # second launch fences the first EXPLICITLY - the old slot's
+        # consequential mutations start failing with a named successor.
+        for other, oe in roster.items():
+            if (other != name and oe.get("role") == role
+                    and isinstance(oe.get("epoch"), dict)
+                    and not oe["epoch"].get("superseded_by")):
+                oe["epoch"]["superseded_by"] = name
+                print(f"[fence] {other} superseded by {name}: one epoch per role "
+                      f"holds authority; {other}'s mutations are refused until "
+                      "it retires (6.9)")
     S.roster_save(f, roster)
+    # #68 boot receipt: codic's own record of which revisions the session
+    # was presented at boot - the epoch's identity, auditable after the fact.
+    rev = S.state_rev(f)
+    f.runs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = roster[name]["started"].replace("-", "").replace(":", "")
+    S.atomic_write(f.runs_dir / f"boot-{name}-{stamp}.md", "\n".join([
+        f"# boot receipt — {name} ({role})",
+        f"epoch: {name}@{roster[name]['started']}",
+        f"law: {rev['law']}  ledger: {rev['ledger']}",
+        f"agent: {rc['agent']}  mode: {mode}",
+        "",
+    ]))
     return info, roster[name]
 
 
@@ -356,6 +379,8 @@ def _find_ticket(f: Codic, tid: str) -> Path:
 
 
 def cmd_ticket(f: Codic, a) -> int:
+    if a.action in ("new", "move"):
+        _fence(f, getattr(a, "as_agent", ""), f"change tickets ({a.action})")
     if a.action == "new":
         f.role_cfg(a.role)  # any role configured in codic.toml; raises with the known list
         slug = re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", a.title.lower())).strip("-")[:48]
@@ -669,6 +694,7 @@ def _boot_conflict(f: Codic, slot: str, boot: str, tid: str) -> str:
 
 
 def cmd_dispatch(f: Codic, a) -> int:
+    _fence(f, getattr(a, "as_agent", ""), "dispatch work")
     p = _find_ticket(f, a.id)
     t = T.load(p)
     t["_state"] = p.parent.name
@@ -798,6 +824,7 @@ def cmd_verdict(f: Codic, a) -> int:
     ev = f.evidence_dir / t["id"]
     ev.mkdir(parents=True, exist_ok=True)
     slot = (a.as_agent or "").strip()
+    _fence(f, slot, "file a verdict")
     boot = S.roster_load(f).get(slot, {}).get("started", "") if slot else ""
     other = _boot_conflict(f, slot, boot, t["id"])
     if other:
@@ -894,6 +921,8 @@ def _merge_queue(f: Codic) -> list[dict]:
 
 def cmd_merge(f: Codic, a) -> int:
     """Serialized landing of reviewed worktrees (SPEC 6.7). Does not move tickets."""
+    if a.action == "next":
+        _fence(f, getattr(a, "as_agent", ""), "land a merge")
     lock = f.state / "merge.lock"
 
     def git(args, cwd=None, check=True):
@@ -1155,8 +1184,25 @@ def _epoch_state(f: Codic, name: str):
     boot = ep.get("booted_rev") or {}
     if boot and boot.get("law") and boot.get("law") != cur["law"]:
         reasons.append(f"law {boot['law']} superseded by {cur['law']}")
+    if ep.get("superseded_by"):
+        reasons.append(f"superseded by {ep['superseded_by']}")
     return {"entry": entry, "reasons": reasons, "age": age, "wakes": wakes,
             "boot": boot, "rev": cur}
+
+
+def _fence(f: Codic, slot: str, action: str) -> None:
+    """#68: a retired epoch does not get to change state. Consequential
+    mutations name their slot; if that slot's epoch is expired (age, wakes,
+    superseded Law, or a named successor), the mutation is refused with the
+    way back: re-read the authoritative files, or rotate."""
+    if not slot:
+        return
+    st = _epoch_state(f, slot)
+    if st and st["reasons"]:
+        sys.exit(f"{slot} cannot {action}: epoch retired ({'; '.join(st['reasons'])}). "
+                 "Re-read STATE.md and the board — or rotate: codic epoch rotate "
+                 f"{slot}. A session booted against superseded state does not get "
+                 "to change state (6.9).")
 
 
 def deliver_wake(f: Codic, backend, name: str, msg: str) -> str:
@@ -1353,6 +1399,7 @@ def cmd_ask(f: Codic, a) -> int:
 
 
 def cmd_answer(f: Codic, a) -> int:
+    _fence(f, getattr(a, "as_agent", ""), "answer an ask")
     d = f.asks_dir
     cand = sorted(d.glob(f"*-{a.ask}.md")) + sorted(d.glob(f"{a.ask}.md")) \
         if d.exists() else []
@@ -1635,6 +1682,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("ticket", help="ticket lifecycle helpers")
     s.add_argument("action", choices=("new", "move", "show"))
+    s.add_argument("--as", dest="as_agent", default="", metavar="AGENT",
+                   help="acting slot; a retired epoch is fenced from new/move (6.9)")
     s.add_argument("id", nargs="?", default="")
     s.add_argument("state", nargs="?", default="")
     s.add_argument("--role")
@@ -1676,6 +1725,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("dispatch", help="generate a dispatch from ticket frontmatter (6.6)")
     s.add_argument("id")
+    s.add_argument("--as", dest="as_agent", default="", metavar="AGENT",
+                   help="dispatching slot; a retired epoch is fenced (6.9)")
     s.add_argument("--delta", default="first dispatch")
     s.add_argument("--budget", default="default model, no extra slots")
     s.add_argument("--send", help="also prompt this agent name")
@@ -1724,12 +1775,16 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("answer", help="answer an open ask; the decider is the human")
     s.add_argument("ask", help="ask file stem (or its unique ticket suffix)")
     s.add_argument("decision")
+    s.add_argument("--as", dest="as_agent", default="", metavar="AGENT",
+                   help="answering slot; a retired epoch is fenced (6.9)")
 
     s = sub.add_parser("asks", help="decision-queue stats: recurrence and overrides per topic")
     s.add_argument("--since", default="", help="ISO timestamp prefix, e.g. 2026-11")
 
     s = sub.add_parser("merge", help="serialized landing of reviewed worktrees (SPEC 6.7)")
     s.add_argument("action", choices=("next", "status"))
+    s.add_argument("--as", dest="as_agent", default="", metavar="AGENT",
+                   help="merging slot; a retired epoch is fenced (6.9)")
     s.add_argument("--force", action="store_true", help="take over a held merge lock")
 
     s = sub.add_parser("run", help="detached job with wake registration (6.5)")

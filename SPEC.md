@@ -605,6 +605,18 @@ from any shell — the swap runs detached because it may stop the very pane
 that requested it. The handoff is state: a fresh epoch recovers assignments,
 jobs, and pending asks from disk, not from a human-written handoff prompt.
 
+A retired epoch must also be unable to *act*. Every launch writes a boot
+receipt (`state/runs/boot-<slot>-<stamp>.md`): the epoch identity and the
+Law/ledger revisions the session was presented — auditable after the fact.
+Consequential mutations (`dispatch`, `merge next`, `answer`, `ticket
+new/move`, `verdict`) accept `--as <slot>` and are fenced: if that slot's
+epoch is expired — age, wakes, superseded Law, or a named successor — the
+mutation is refused with the way back (re-read the files, or rotate). The
+split-brain guard is explicit: one epoch per role holds authority, so a
+second launch marks the first `superseded_by` and the old slot's mutations
+fail by name, never silently. A directive the session can ignore is a
+suggestion; a mutation it cannot perform is a Law.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.
