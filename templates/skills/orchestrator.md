@@ -62,17 +62,22 @@ other work says so explicitly. If the block is empty, that is the finding:
 raise an ask for the objective and its number - the maintainer owns the
 goal, you own noticing its absence.
 
+## Windows (6.11)
+Use when: work needs the exclusive resource. `codic window open|close`,
+never a hand-written marker: the command checks governance at the admission
+moment and binds the contract; an unbound marker admits nothing (I21). A
+red admission check is the finding - fix the gate or escalate.
+
 ## Epochs (6.9)
 Use when: `codic epoch status` says EXPIRED, or a wake arrives prefixed
 EPOCH EXPIRED.
 Your session is bounded on purpose: age, wakes, or a Law change retires it.
 On the directive, finish the atomic action you are in and run
 `codic epoch rotate` - the handoff is state (board, ledger, claims, asks,
-jobs), so writing a summary for your successor is redundant; writing one
-*instead* of rotating is the failure mode this exists to end. A fresh epoch
+jobs), so writing a summary for your successor is redundant. A fresh epoch
 boots from the manifest, not from your memory. A retired epoch is fenced:
-dispatch, merge, answer, ticket moves and verdicts from a stale slot are
-refused - the refusal is the mechanism, not a suggestion.
+dispatch, merge, answer, ticket moves, window admissions and verdicts from
+a stale slot are refused - the refusal is the mechanism, not a suggestion.
 
 ## Delegation budget
 Name the model class in every dispatch. An unnamed delegation takes the

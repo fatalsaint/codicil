@@ -1047,12 +1047,7 @@ def cmd_merge(f: Codic, a) -> int:
 
 # ---------------------------------------------------------------- report ----
 def _contract_sha(fm: dict) -> str:
-    """Byte-stable hash of the ticket's contract (question + acceptance +
-    files): what a rework must change to prove the wall moved (#65)."""
-    parts = [str(fm.get("question") or "")]
-    parts += [str(x) for x in (fm.get("acceptance") or [])]
-    parts += [str(x) for x in (fm.get("files") or [])]
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+    return T.contract_sha(fm)
 
 
 def _verdict_pins(f: Codic, tid: str, cur_bytes: bytes) -> bool:
@@ -1733,6 +1728,64 @@ def cmd_jobs(f: Codic, a) -> int:
     return 0
 
 
+# ------------------------------------------------------------- window ----
+def cmd_window(f: Codic, a) -> int:
+    """#79: admission to an exclusive resource is a command, not an echo.
+    The governance check runs INSIDE admission (no check-to-use gap: the
+    transiently-clean check followed by a red-pin execution is the
+    incident), the slot is fenced (a retired epoch has no admission
+    authority), and the marker binds holder + ticket + exact contract +
+    governance revisions - the state the admission was granted against."""
+    res = a.resource
+    if a.action == "open":
+        _fence(f, a.as_agent, "admit work to a device window")
+        if not a.ticket:
+            sys.exit("codic window open needs --ticket <id>: admission without a "
+                     "bound contract is the heuristic this command replaces")
+        p = _find_ticket(f, a.ticket)
+        t = T.load(p)
+        declared = str(t.get("resource") or "")
+        if declared != res:
+            sys.exit(f"ticket {t['id']} declares resource {declared!r}, not {res!r}: "
+                     "admission binds the ticket's declared device")
+        if p.parent.name not in ("doing", "gpu"):
+            sys.exit(f"ticket {t['id']} is in {p.parent.name}; a window admits work in "
+                     "flight (doing/gpu), not queued or finished contracts")
+        r = subprocess.run([sys.executable, str(f.root / "bin" / "codic"), "check"],
+                           capture_output=True, text=True, cwd=str(f.repo))
+        if r.returncode != 0:
+            reds = [ln for ln in (r.stdout + r.stderr).splitlines() if "FAIL" in ln]
+            sys.exit("admission refused: the governance check is RED at the admission "
+                     "moment (6.11):\n  " + "\n  ".join(reds)[:600])
+        fm, _ = T.split(p)
+        rev = S.state_rev(f)
+        f.resources_dir.mkdir(parents=True, exist_ok=True)
+        marker = f.resources_dir / f"{res}.open"
+        bound = {"holder": a.holder or a.as_agent or "unknown", "ticket": str(t["id"]),
+                 "contract-sha": T.contract_sha(fm), "opened": S.now_utc(),
+                 "law": rev["law"], "ledger": rev["ledger"]}
+        try:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            sys.exit(f"{res}.open already exists ({marker.read_text().strip()[:80]}): "
+                     "the device is held; close the window before admitting")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(bound) + "\n")
+        print(f"window {res}: admitted ticket {t['id']} for {bound['holder']}; bound "
+              f"contract {bound['contract-sha'][:12]} at law {rev['law']}")
+        return 0
+    if a.action == "close":
+        _fence(f, a.as_agent, "close a device window")
+        marker = f.resources_dir / f"{res}.open"
+        if not marker.exists():
+            print(f"window {res}: already closed")
+            return 0
+        print(f"window {res}: closed (was {marker.read_text().strip()[:100]})")
+        marker.unlink()
+        return 0
+    sys.exit(f"unknown window action {a.action}")
+
+
 # ------------------------------------------------------------ config ----
 def cmd_config(f: Codic, a) -> int:
     print(json.dumps(f.cfg, indent=1))
@@ -1932,7 +1985,15 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("_epochswap", help=argparse.SUPPRESS)
     s.add_argument("slot")
 
-    sub.add_parser("config", help="print resolved config")
+    s = sub.add_parser("window", help="exclusive-resource admission bound to contract and governance (6.11)")
+    s.add_argument("action", choices=("open", "close"))
+    s.add_argument("resource")
+    s.add_argument("--ticket", default="", metavar="ID")
+    s.add_argument("--holder", default="", metavar="WHO")
+    s.add_argument("--as", dest="as_agent", default="", metavar="AGENT",
+                   help="admitting slot; a retired epoch is fenced (6.9)")
+
+    s = sub.add_parser("config", help="print resolved config")
     return p
 
 
@@ -1967,6 +2028,7 @@ def main(argv: list[str]) -> int:
         "verdict": cmd_verdict, "trail": cmd_trail,
         "ask": cmd_ask, "answer": cmd_answer, "asks": cmd_asks,
         "epoch": cmd_epoch, "_epochswap": cmd_epochswap, "jobs": cmd_jobs,
+        "window": cmd_window,
         "merge": cmd_merge,
         "_watchfire": cmd_watchfire, "_wakeup": cmd_wakeup, "config": cmd_config,
     }

@@ -145,6 +145,17 @@ def split(path: Path) -> tuple[dict, str]:
     return fm, "".join(lines[end + 1:])
 
 
+def contract_sha(fm: dict) -> str:
+    """Byte-stable hash of the ticket's contract (question + acceptance +
+    files): what a rework must change to prove the wall moved (#65), and
+    what a window admission binds (#79)."""
+    parts = [str(fm.get("question") or "")]
+    parts += [str(x) for x in (fm.get("acceptance") or [])]
+    parts += [str(x) for x in (fm.get("files") or [])]
+    import hashlib
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
 def ticket_id_from_name(path: Path) -> str:
     if not NAME_RE.match(path.name):
         raise TicketError(f"{path}: ticket file name must be '<digits>-<slug>.md'")
