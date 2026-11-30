@@ -55,6 +55,16 @@ ask. A ticket blocked twice at the same contract refuses re-dispatch (6.6):
 the ask released it or the contract changed - until then, re-rolling the same
 wall is not an option you have.
 
+## Epochs (6.9)
+Use when: `codic epoch status` says EXPIRED, or a wake arrives prefixed
+EPOCH EXPIRED.
+Your session is bounded on purpose: age, wakes, or a Law change retires it.
+On the directive, finish the atomic action you are in and run
+`codic epoch rotate` - the handoff is state (board, ledger, claims, asks,
+jobs), so writing a summary for your successor is redundant; writing one
+*instead* of rotating is the failure mode this exists to end. A fresh epoch
+boots from the manifest, not from your memory.
+
 ## Delegation budget
 Name the model class in every dispatch. An unnamed delegation takes the
 default slot; if the default is your own class, you just burned your slot.

@@ -28,6 +28,28 @@ def now_utc() -> str:
     return datetime.now(timezone.utc).strftime(UTC)
 
 
+def law_section(f) -> str:
+    """The `## Law` block of STATE.md, verbatim."""
+    if not f.law_path.exists():
+        return ""
+    txt = f.law_path.read_text(errors="replace")
+    m = re.search(r"^## Law\s*\n(.*?)(?=^## |\Z)", txt, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+def state_rev(f) -> dict:
+    """Revision identity of authoritative state (#67): what a session booted
+    against, checkable mechanically instead of by memory. Law drift is the
+    policy-relevant signal; the ledger head rides along for receipts but is
+    too chatty to trigger rotation."""
+    head = 0
+    if f.ledger_path.exists():
+        for m in re.finditer(r"^## \[L(\d+)\]", f.ledger_path.read_text(errors="replace"), re.M):
+            head = max(head, int(m.group(1)))
+    return {"law": hashlib.sha256(law_section(f).encode()).hexdigest()[:12],
+            "ledger": f"L{head}"}
+
+
 def today() -> str:
     return now_utc()[:10]
 

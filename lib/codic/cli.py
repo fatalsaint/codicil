@@ -6,6 +6,7 @@ Every command works from anywhere; paths derive from the clone location.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -253,6 +254,11 @@ def _start_slot(f: Codic, backend, role: str, name: str, mode: str = "", cwd: st
     roster[name] = {"role": role, "agent": rc["agent"], "model": rc["model"],
                     "mode": mode, "target": info["target"], "kind": info["kind"],
                     "started": S.now_utc()}
+    # #67: epoch-managed roles boot bound to a state revision; wakes count
+    # against the budget and the Law hash is the freshness signal
+    ecfg = f.cfg.get("epoch") or {}
+    if ecfg.get("enabled") and role in [str(r) for r in (ecfg.get("roles") or [])]:
+        roster[name]["epoch"] = {"booted_rev": S.state_rev(f), "wakes": 0}
     S.roster_save(f, roster)
     return info, roster[name]
 
@@ -743,7 +749,7 @@ def cmd_dispatch(f: Codic, a) -> int:
             if released:
                 print(f"[released claim(s) {', '.join(released)}: the slot was relaunched; "
                       "re-dispatch those tickets to a live slot]")
-        backend.prompt(a.send, text, wait=False, timeout_ms=0)
+        deliver_wake(f, backend, a.send, text)
         print(f"[dispatched to {a.send}]")
         epoch = _claim_ticket(f, a.id, a.send)
         print(f"[ticket {a.id} claimed by {a.send} epoch {epoch}; "
@@ -1104,9 +1110,9 @@ def cmd_report(f: Codic, a) -> int:
     msg = f"report {out.name}"
     if backend.interactive:
         try:
-            backend.prompt(wake, f"{a.as_agent}: ticket {t['id']} {a.status} — {line}",
-                           wait=False, timeout_ms=0)
-            msg += f", woke {wake}"
+            sfx = deliver_wake(f, backend, wake,
+                               f"{a.as_agent}: ticket {t['id']} {a.status} — {line}")
+            msg += f", woke {wake}" + sfx
         except SystemExit as e:
             msg += f"; wake FAILED ({e}) — report file stands, read it on boot (6.5)"
     else:
@@ -1114,6 +1120,187 @@ def cmd_report(f: Codic, a) -> int:
     if disarmed:
         msg += ", disarmed " + " ".join(disarmed)
     print(msg + extra)
+    return 0
+
+
+# ------------------------------------------------------------- epoch ----
+def _epoch_state(f: Codic, name: str):
+    """Epoch verdict for a roster slot (#67), or None if not managed.
+    Expiry is mechanical: age, wake count, Law-revision drift. It never
+    asks the session whether IT feels degraded - a corrupted context is
+    not a reliable judge of its own corruption."""
+    cfg = f.cfg.get("epoch") or {}
+    if not cfg.get("enabled"):
+        return None
+    roster = S.roster_load(f)
+    entry = roster.get(name)
+    if not entry or entry.get("role") not in [str(r) for r in (cfg.get("roles") or [])]:
+        return None
+    ep = entry.get("epoch") or {}
+    reasons = []
+    try:
+        age = int(time.time() - datetime.datetime.strptime(
+            entry.get("started", ""), "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=datetime.timezone.utc).timestamp())
+    except ValueError:
+        age = 0
+    mx = int(cfg.get("max_age_secs") or 0)
+    if mx and age > mx:
+        reasons.append(f"age {age}s > {mx}s")
+    wakes = int(ep.get("wakes") or 0)
+    mxw = int(cfg.get("max_wakes") or 0)
+    if mxw and wakes >= mxw:
+        reasons.append(f"wakes {wakes} >= {mxw}")
+    cur = S.state_rev(f)
+    boot = ep.get("booted_rev") or {}
+    if boot and boot.get("law") and boot.get("law") != cur["law"]:
+        reasons.append(f"law {boot['law']} superseded by {cur['law']}")
+    return {"entry": entry, "reasons": reasons, "age": age, "wakes": wakes,
+            "boot": boot, "rev": cur}
+
+
+def deliver_wake(f: Codic, backend, name: str, msg: str) -> str:
+    """The single wake-delivery path (#67): every wake to an epoch-managed
+    slot passes here, so rotation is enforced by the mechanism that already
+    reaches the session - not by a prompt asking it to self-assess. Returns
+    a status suffix for the caller's print."""
+    st = _epoch_state(f, name)
+    if st is None:
+        backend.prompt(name, msg, wait=False, timeout_ms=0)
+        return ""
+    cfg = f.cfg.get("epoch") or {}
+    if st["reasons"]:
+        if str(cfg.get("mode", "rotate")) == "directive":
+            backend.prompt(name,
+                           f"EPOCH EXPIRED ({'; '.join(st['reasons'])}): run "
+                           f"`codic epoch rotate {name}` before further consequential "
+                           f"work; the handoff is state, not memory.\n\n{msg}",
+                           wait=False, timeout_ms=0)
+            return f" [epoch directive: {'; '.join(st['reasons'])}]"
+        try:
+            _epoch_swap(f, backend, name, extra=msg)
+            return f" [epoch rotated: {'; '.join(st['reasons'])}]"
+        except SystemExit as e:
+            backend.prompt(name, msg, wait=False, timeout_ms=0)
+            return f" [epoch swap FAILED ({e}); woke the stale epoch instead]"
+    roster = S.roster_load(f)
+    if name in roster and isinstance(roster[name].get("epoch"), dict):
+        roster[name]["epoch"]["wakes"] = st["wakes"] + 1
+        S.roster_save(f, roster)
+    backend.prompt(name, msg, wait=False, timeout_ms=0)
+    return ""
+
+
+def _epoch_manifest(f: Codic, role: str, name: str) -> str:
+    """Compact role boot: current Law + board + outstanding mechanical work
+    and asks. Pointers and L1-budgeted renders, never the full history."""
+    cur = S.state_rev(f)
+    parts = [f"EPOCH BOOT — {name} ({role}); law {cur['law']} ledger {cur['ledger']}.",
+             "You are a fresh epoch: what you know is below or in the files named.", ""]
+    law = S.law_section(f).rstrip()
+    if law:
+        parts += ["## Law (current)", law, ""]
+    if f.board_path.exists():
+        parts += [f.board_path.read_text(errors="replace").rstrip(), ""]
+    jobs = [rf.stem for rf in sorted(f.runs_dir.glob("*.wake"))
+            if not (f.runs_dir / f"{rf.stem}.result").exists()] if f.runs_dir.exists() else []
+    parts.append("running jobs: " + (", ".join(jobs) if jobs else "none"))
+    asks = [p.name for p in sorted(f.asks_dir.glob("*.md"))
+            if "status: open" in p.read_text(errors="replace")] if f.asks_dir.exists() else []
+    parts.append("open asks: " + (", ".join(asks) if asks else "none"))
+    return "\n".join(parts)
+
+
+def _epoch_swap(f: Codic, backend, name: str, extra: str = "") -> Path:
+    """Retire the epoch and boot a fresh one in its slot, at a wake boundary.
+    Handoff first (pointers, not copies), then stop, launch, manifest. The
+    original wake rides along so no signal is lost."""
+    roster = S.roster_load(f)
+    entry = roster.get(name)
+    if not entry:
+        sys.exit(f"{name} is not in the roster; nothing to rotate")
+    role = entry.get("role", "")
+    ep = entry.get("epoch") or {}
+    st = _epoch_state(f, name)
+    f.epoch_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    handoff = f.epoch_dir / f"{name}-{ts}.md"
+    jobs = [rf.stem for rf in sorted(f.runs_dir.glob("*.wake"))
+            if not (f.runs_dir / f"{rf.stem}.result").exists()] if f.runs_dir.exists() else []
+    S.atomic_write(handoff, "\n".join([
+        f"# epoch handoff — {name} ({role}) retired {S.now_utc()}",
+        f"booted_rev: law {ep.get('booted_rev', {}).get('law', '?')} "
+        f"ledger {ep.get('booted_rev', {}).get('ledger', '?')}",
+        f"current_rev: {json.dumps(S.state_rev(f))}",
+        f"wakes_used: {ep.get('wakes', 0)}",
+        f"age_secs: {st['age'] if st else 'unmanaged'}",
+        "",
+        "outstanding jobs: " + (", ".join(jobs) if jobs else "none"),
+        f"board: {f.board_path}",
+        f"ledger: {f.ledger_path}",
+        f"claims: {f.claims_dir}",
+        f"asks: {f.asks_dir}",
+        "",
+    ]))
+    backend.stop(name, entry)
+    del roster[name]
+    S.roster_save(f, roster)
+    _start_slot(f, backend, role, name)
+    backend.prompt(name, _epoch_manifest(f, role, name)
+                   + (f"\n\nwake: {extra}" if extra else ""), wait=False, timeout_ms=0)
+    return handoff
+
+
+def cmd_epoch(f: Codic, a) -> int:
+    cfg = f.cfg.get("epoch") or {}
+    if a.action == "status":
+        if not cfg.get("enabled"):
+            print("epoch: disabled ([epoch] enabled = false); sessions run unbounded")
+            return 0
+        roster = S.roster_load(f)
+        shown = 0
+        for name in sorted(roster):
+            st = _epoch_state(f, name)
+            if st is None:
+                continue
+            shown += 1
+            verdict = ("fresh" if not st["reasons"]
+                       else "EXPIRED: " + "; ".join(st["reasons"]))
+            boot = st["boot"]
+            print(f"{name} ({st['entry'].get('role')}): age {st['age']}s, "
+                  f"wakes {st['wakes']}, booted law {boot.get('law', '?')} "
+                  f"now {st['rev']['law']} -> {verdict}")
+        if not shown:
+            print("epoch: enabled, no managed slots in the roster "
+                  f"(roles: {', '.join(str(r) for r in cfg.get('roles') or [])})")
+        return 0
+    if a.action == "rotate":
+        backend = H.get(f)
+        if not backend.interactive:
+            sys.exit(f"backend '{backend.name}' cannot stop or launch agents; "
+                     "rotation needs herdr or tmux")
+        name = a.slot or "orchestrator"
+        if name not in S.roster_load(f):
+            sys.exit(f"{name} is not in the roster; nothing to rotate")
+        # detached: the swap stops the pane, which may be the pane running
+        # this command - the swap must outlive it (same primitive as run)
+        codic = f.root / "bin" / "codic"
+        subprocess.Popen(["setsid", "sh", "-c",
+                          f"{H._shq(str(codic))} _epochswap {H._shq(name)}"],
+                         start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"epoch rotation for {name} spawned detached; handoff lands in "
+              f"{f.epoch_dir.name}/; the fresh slot gets the boot manifest")
+        return 0
+    sys.exit(f"unknown epoch action {a.action}")
+
+
+def cmd_epochswap(f: Codic, a) -> int:
+    backend = H.get(f)
+    if not backend.interactive:
+        sys.exit(f"backend '{backend.name}' cannot swap sessions")
+    h = _epoch_swap(f, backend, a.slot)
+    print(f"rotated {a.slot}; handoff {h.relative_to(f.root)}")
     return 0
 
 
@@ -1125,8 +1312,8 @@ def _ask_wake(f: Codic, msg: str) -> str:
     if not backend.interactive:
         return f"; backend '{backend.name}' cannot wake {wake} — ask file stands"
     try:
-        backend.prompt(wake, msg, wait=False, timeout_ms=0)
-        return f", woke {wake}"
+        sfx = deliver_wake(f, backend, wake, msg)
+        return f", woke {wake}" + sfx
     except SystemExit as e:
         return f"; wake FAILED ({e}) — ask file stands"
 
@@ -1332,8 +1519,8 @@ def cmd_watchfire(f: Codic, a) -> int:
     line = (f"watchdog {a.id}: {reg['target']} state={state} {reg['after']}s after "
             f"{reg['why'] or 'dispatch'} — no report landed; check it")
     try:
-        H.get(f).prompt(reg["wake"], line, wait=False, timeout_ms=0)
-        print(f"woke {reg['wake']}: {line}")
+        sfx = deliver_wake(f, H.get(f), reg["wake"], line)
+        print(f"woke {reg['wake']}: {line}" + sfx)
     except SystemExit as e:
         print(f"wake failed ({e}); result file stands — the watcher reads it on boot (6.5)")
     return 0
@@ -1378,8 +1565,8 @@ def cmd_wakeup(f: Codic, a) -> int:
     line = (f"job {a.job} {reg.get('label') or reg['cmd'][:60]} finished exit={code}; "
             f"evidence {f.runs_dir.name}/{a.job}.log")
     try:
-        H.get(f).prompt(reg["wake"], line, wait=False, timeout_ms=0)
-        print(f"woke {reg['wake']}: {line}")
+        sfx = deliver_wake(f, H.get(f), reg["wake"], line)
+        print(f"woke {reg['wake']}: {line}" + sfx)
     except SystemExit as e:
         print(f"wake failed ({e}); result file stands — the agent reads it on boot (6.5)")
     return 0
@@ -1563,6 +1750,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("_wakeup", help=argparse.SUPPRESS)
     s.add_argument("job")
 
+    s = sub.add_parser("epoch", help="bounded orchestration epochs: status, rotate (6.9)")
+    s.add_argument("action", choices=("status", "rotate"))
+    s.add_argument("slot", nargs="?", default="", help="slot to rotate (default: orchestrator)")
+
+    s = sub.add_parser("_epochswap", help=argparse.SUPPRESS)
+    s.add_argument("slot")
+
     sub.add_parser("config", help="print resolved config")
     return p
 
@@ -1597,6 +1791,7 @@ def main(argv: list[str]) -> int:
         "dispatch": cmd_dispatch, "run": cmd_run, "watch": cmd_watch, "report": cmd_report,
         "verdict": cmd_verdict, "trail": cmd_trail,
         "ask": cmd_ask, "answer": cmd_answer, "asks": cmd_asks,
+        "epoch": cmd_epoch, "_epochswap": cmd_epochswap,
         "merge": cmd_merge,
         "_watchfire": cmd_watchfire, "_wakeup": cmd_wakeup, "config": cmd_config,
     }
