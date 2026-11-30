@@ -164,6 +164,10 @@ codic watch cancel wd1763000000          # only for agents that report some othe
 codic gate pin scripts/e2e.sh     # freeze a gate you trust
 codic gate run e2e                # hash-verified before it may be quoted
 codic run --wake orchestrator -- make -j8 bench   # detached job, wakes by name
+codic run --wake orchestrator --ticket 7 --deadline 3600 -- make -j8 bench  # attributable, overdue wakes with the log tail
+codic jobs                        # running/finished jobs: exit, age, ticket, deadline
+codic epoch status                # bounded orchestrator sessions (6.9); [epoch] config, off by default
+codic epoch rotate                # force a rotation: handoff is state, not memory
 codic ledger --title "window policy" --supersedes L4 --body "..."
 codic board && codic check        # publish + enforce; CI runs check on every push
 ```
