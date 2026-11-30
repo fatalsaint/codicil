@@ -461,6 +461,12 @@ scarce exclusive resource (GPU, staging environment, paid API quota, license sea
 - A wake is a nudge, not a state store. The job also writes its result to a
   file the agent reads on boot, so a dropped wake delays orientation instead
   of destroying it.
+- Job records carry identity (`--ticket`) and an optional deadline
+  (`--deadline SECS`). `codic jobs` lists running and finished jobs with
+  exit, age, wake target, and ticket, so a fresh epoch reconciles the
+  machine's work without the previous conversation. A running job past its
+  deadline wakes its watcher once, with the log tail: a stalled job is
+  attributable, not merely late.
 - An agent that must wait for a detached job ends its turn. Waiting in-session is
   forbidden; it burns context and dies with the session.
 - A block is a report, not a paragraph. An agent that types its block into chat

@@ -217,7 +217,8 @@ def cmd_status(f: Codic, a) -> int:
             print("\ndetached jobs running:")
             for w in running:
                 j = json.loads(w.read_text())
-                print(f"  {w.stem}: wakes {j['wake']} — {j.get('label') or j['cmd']}")
+                print(f"  {w.stem}: wakes {j['wake']} — {j.get('label') or j['cmd']}"
+                      + (f" (ticket {j['ticket']})" if j.get("ticket") else ""))
     return 0
 
 
@@ -1586,7 +1587,12 @@ def cmd_run(f: Codic, a) -> int:
         sys.exit(f"wake target {a.wake!r} does not resolve in the harness; refusing to launch "
                  "a job nobody will hear from (I10)")
     job = f"j{int(time.time())}"
-    reg = {"wake": a.wake, "cmd": " ".join(a.cmd_args), "label": a.label or "", "started": S.now_utc()}
+    reg = {"wake": a.wake, "cmd": " ".join(a.cmd_args), "label": a.label or "",
+           "started": S.now_utc(),
+           # #71: identity a fresh epoch can reconcile without the previous
+           # conversation: which ticket this serves, when it is overdue
+           "ticket": a.ticket or "",
+           "deadline": int(time.time()) + int(a.deadline) if a.deadline else 0}
     S.atomic_write(f.runs_dir / f"{job}.wake", json.dumps(reg) + "\n")
     log = f.runs_dir / f"{job}.log"
     exitf = f.runs_dir / f"{job}.exit"
@@ -1619,6 +1625,56 @@ def cmd_wakeup(f: Codic, a) -> int:
         print(f"woke {reg['wake']}: {line}" + sfx)
     except SystemExit as e:
         print(f"wake failed ({e}); result file stands — the agent reads it on boot (6.5)")
+    return 0
+
+
+def cmd_jobs(f: Codic, a) -> int:
+    """#71: job records a fresh epoch can reconcile without the previous
+    conversation: identity, ticket, age, exit, deadline. Completion already
+    lands durable (6.5); this makes it attributable. A running job past its
+    deadline wakes its watcher ONCE with the log tail."""
+    if not f.runs_dir.exists():
+        print("(no jobs)")
+        return 0
+    now = time.time()
+    for wf in sorted(f.runs_dir.glob("*.wake")):
+        job = wf.stem
+        try:
+            reg = json.loads(wf.read_text() or "{}")
+        except Exception:
+            reg = {}
+        tick = f" ticket={reg['ticket']}" if reg.get("ticket") else ""
+        rf = f.runs_dir / f"{job}.result"
+        if rf.exists():
+            try:
+                res = json.loads(rf.read_text())
+            except Exception:
+                res = {}
+            print(f"{job} finished exit={res.get('exit', '?')} "
+                  f"at {res.get('finished', '?')} wake={reg.get('wake', '?')}{tick}")
+            continue
+        line = (f"{job} running age {int(now - wf.stat().st_mtime)}s "
+                f"wake={reg.get('wake', '?')} "
+                f"{reg.get('label') or str(reg.get('cmd', ''))[:60]}{tick}")
+        dl = int(reg.get("deadline") or 0)
+        if dl and now > dl and reg.get("wake"):
+            tail = ""
+            logf = f.runs_dir / f"{job}.log"
+            if logf.exists():
+                tail = "; log: " + " / ".join(
+                    logf.read_text(errors="replace").splitlines()[-5:])
+            line += f" OVERDUE by {int(now - dl)}s{tail}"
+            marker = f.runs_dir / f"{job}.deadline-woken"
+            if not marker.exists():
+                try:
+                    sfx = deliver_wake(f, H.get(f), reg["wake"],
+                                       f"job {job} overdue by {int(now - dl)}s, "
+                                       f"no result yet{tail}")
+                    marker.write_text(S.now_utc() + "\n")
+                    line += f"; watcher woken{sfx}"
+                except SystemExit as e:
+                    line += f"; wake FAILED ({e})"
+        print(line)
     return 0
 
 
@@ -1793,7 +1849,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("run", help="detached job with wake registration (6.5)")
     s.add_argument("--wake", required=True)
     s.add_argument("--label")
+    s.add_argument("--ticket", default="", metavar="ID",
+                   help="ticket this job serves; recorded on the job for cross-epoch reconciliation (6.5)")
+    s.add_argument("--deadline", type=int, default=0, metavar="SECS",
+                   help="wake the watcher with a log tail if the job has no result after SECS (6.5)")
     s.add_argument("cmd_args", nargs=argparse.REMAINDER)
+
+    s = sub.add_parser("jobs", help="detached job records: exit, age, ticket, deadline (6.5)")
 
     s = sub.add_parser("watch", help="watchdog: wake the watcher if an agent goes silent")
     s.add_argument("action", choices=("arm", "cancel", "list"))
@@ -1849,7 +1911,7 @@ def main(argv: list[str]) -> int:
         "dispatch": cmd_dispatch, "run": cmd_run, "watch": cmd_watch, "report": cmd_report,
         "verdict": cmd_verdict, "trail": cmd_trail,
         "ask": cmd_ask, "answer": cmd_answer, "asks": cmd_asks,
-        "epoch": cmd_epoch, "_epochswap": cmd_epochswap,
+        "epoch": cmd_epoch, "_epochswap": cmd_epochswap, "jobs": cmd_jobs,
         "merge": cmd_merge,
         "_watchfire": cmd_watchfire, "_wakeup": cmd_wakeup, "config": cmd_config,
     }
