@@ -1512,10 +1512,66 @@ def main() -> int:
         codic(repo, "forget", "orchestrator")
         for p in (st / "epoch").glob("*.md"):
             p.unlink()
+        for p in (st / "runs").glob("boot-*.md"):
+            p.unlink()
         law.write_text(law.read_text().replace(drift, ""))
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the epoch fixtures")
+
+        print("[33] boot receipts and stale-epoch fencing (#68)")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli as C\n"
+            "class Fake:\n"
+            "    name = 'fake'; interactive = True\n"
+            "    def prompt(self, n, t, wait, timeout_ms): return ''\n"
+            "    def stop(self, n, e): pass\n"
+            "    def start(self, name, cmd, mode, cwd, kind='', env=None):\n"
+            "        return {'target': 'fp', 'kind': ''}\n"
+            "    def resolve(self, n): return True\n"
+            "    def list_agents(self): return {}\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "fake = Fake()\n"
+            "C._start_slot(f, fake, 'orchestrator', 'orchestrator')\n"
+            "C._start_slot(f, fake, 'orchestrator', 'orchestrator-b')\n"
+            "receipts = sorted((Path(sys.argv[2]) / '.codic/state/runs')\n"
+            "                  .glob('boot-orchestrator-*.md'))\n"
+            "assert len(receipts) == 2, f'one receipt per boot: {receipts}'\n"
+            "text = receipts[0].read_text()\n"
+            "assert 'epoch: orchestrator@' in text and 'law: ' in text, text\n"
+            "try:\n"
+            "    C._fence(f, 'orchestrator', 'dispatch work')\n"
+            "    raise AssertionError('superseded epoch must be fenced')\n"
+            "except SystemExit as e:\n"
+            "    assert 'superseded by orchestrator-b' in str(e), e\n"
+            "C._fence(f, 'orchestrator-b', 'dispatch work')\n"
+            "print('fence ok')",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "fence ok", "receipts land; superseded epoch is fenced")
+        if r.returncode != 0:
+            FAILURES.append(f"fence python test: {r.stderr[-400:]}")
+        r = codic(repo, "merge", "next", "--as", "orchestrator-b")
+        if r.returncode != 0:
+            FAILURES.append(f"fresh epoch must merge: {r.stderr[-200:]}")
+        law = st / "STATE.md"
+        drift = "- [L9] fence law line (orchestrator, today)\n"
+        law.write_text(law.read_text().replace("## Law\n", "## Law\n" + drift, 1))
+        codic(repo, "board")
+        r = codic(repo, "merge", "next", "--as", "orchestrator-b", expect=1)
+        expect_contains(r.stderr, "epoch retired", "superseded Law fences a merge")
+        r = codic(repo, "ticket", "move", "999", "done", "--as", "orchestrator-b", expect=1)
+        expect_contains(r.stderr, "epoch retired", "superseded Law fences ticket moves")
+        law.write_text(law.read_text().replace(drift, ""))
+        codic(repo, "forget", "orchestrator")
+        codic(repo, "forget", "orchestrator-b")
+        for p in (st / "runs").glob("boot-orchestrator-*.md"):
+            p.unlink()
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the fencing fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

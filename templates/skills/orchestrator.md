@@ -63,7 +63,9 @@ On the directive, finish the atomic action you are in and run
 `codic epoch rotate` - the handoff is state (board, ledger, claims, asks,
 jobs), so writing a summary for your successor is redundant; writing one
 *instead* of rotating is the failure mode this exists to end. A fresh epoch
-boots from the manifest, not from your memory.
+boots from the manifest, not from your memory. A retired epoch is fenced:
+dispatch, merge, answer, ticket moves and verdicts from a stale slot are
+refused - the refusal is the mechanism, not a suggestion.
 
 ## Delegation budget
 Name the model class in every dispatch. An unnamed delegation takes the
