@@ -617,6 +617,20 @@ second launch marks the first `superseded_by` and the old slot's mutations
 fail by name, never silently. A directive the session can ignore is a
 suggestion; a mutation it cannot perform is a Law.
 
+### 6.10 Objectives
+
+The board shows what is happening; objectives say what it is for. STATE.md
+carries a project-authored `## Objectives` section — objective, current
+measured outcome, gap, next evidence-producing candidate, a few lines each.
+Codicil stores the section, renders its bullets atop the board and into
+every epoch boot manifest, and never hardcodes metrics: the shared failure
+of long fleets is drifting onto the visible proxy — infrastructure churn
+while the measured goal stalls, the newest ticket becoming the de facto
+objective — and only the project knows its number. The orchestrator skill
+requires every dispatch to name the objective it advances; work that only
+unblocks other work says so. An empty block is rendered as empty on
+purpose: an unstated objective is a finding, not a default.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.

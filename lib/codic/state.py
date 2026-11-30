@@ -166,9 +166,14 @@ def law_add(f, owner: str, cite: str, text: str, force: bool = False) -> str:
     c = cite if cite.startswith("L") else f"L{cite}"
     line = f"- [{c}] {text} ({owner}, {today()})"
     cur = f.law_path.read_text()
-    m = re.search(r"^## Census\b", cur, re.M)
+    # append at the END OF THE LAW SECTION, not before Census: any section
+    # between Law and Census (#69 Objectives) would otherwise collect law
+    # lines that no parser reads
+    m = re.search(r"^## Law\b.*?(?=^## |\Z)", cur, re.M | re.S)
     if m:
-        new = cur[: m.start()].rstrip() + "\n" + line + "\n\n" + cur[m.start():]
+        new = cur[: m.end()].rstrip() + "\n" + line + "\n\n" + cur[m.end():]
+    elif (mc := re.search(r"^## Census\b", cur, re.M)):
+        new = cur[: mc.start()].rstrip() + "\n" + line + "\n\n" + cur[mc.start():]
     else:
         new = cur.rstrip() + "\n" + line + "\n"
     atomic_write(f.law_path, new)

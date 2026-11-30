@@ -386,16 +386,16 @@ def main() -> int:
 
         # I1: law over token budget
         state_md.write_text(orig_state.replace(
-            "\n## Census", "\n" + "filler law padding. " * 1200 + "\n## Census"))
+            "\n## Objectives", "\n" + "filler law padding. " * 1200 + "\n## Objectives"))
         r = codic(repo, "check", expect=1)
         expect_contains(r.stdout + r.stderr, "[I1]", "law over budget fails")
         state_md.write_text(orig_state)
 
         # I2: law line citing a ledger id that does not exist
         state_md.write_text(orig_state.replace(
-            "\n## Census",
+            "\n## Objectives",
             "\n- [L999] phantom ruling unless the repo is archived (maintainer, 2026-11-14)\n"
-            "## Census"))
+            "## Objectives"))
         r = codic(repo, "check", expect=1)
         expect_contains(r.stdout + r.stderr, "[I2]", "law citing a dead ledger id fails")
         state_md.write_text(orig_state)
@@ -1572,6 +1572,37 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the fencing fixtures")
+
+        print("[34] objectives on the board (#69)")
+        r = codic(repo, "board")
+        board_text = (st / "queue" / "BOARD.md").read_text()
+        expect_contains(board_text, "## objectives", "board carries the objectives block")
+        expect_contains(board_text, "none declared", "an empty block is rendered as empty")
+        law = st / "STATE.md"
+        obj = "- ship measured p99 latency under 120ms; now 340ms; next: profile the hot path\n"
+        law.write_text(law.read_text().replace(
+            "Codicil stores them and never invents metrics.\n",
+            "Codicil stores them and never invents metrics.\n" + obj))
+        codic(repo, "board")
+        expect_contains((st / "queue" / "BOARD.md").read_text(), "p99 latency",
+                        "project bullets render on the board")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli as C\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "m = C._epoch_manifest(f, 'orchestrator', 'orchestrator')\n"
+            "assert '## Objectives' in m and 'p99 latency' in m, m[:300]\n"
+            "print('manifest ok')",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "manifest ok", "epoch boot carries the objectives")
+        if r.returncode != 0:
+            FAILURES.append(f"manifest python test: {r.stderr[-400:]}")
+        law.write_text(law.read_text().replace(obj, ""))
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the objectives fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

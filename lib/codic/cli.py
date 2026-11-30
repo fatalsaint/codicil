@@ -1246,6 +1246,9 @@ def _epoch_manifest(f: Codic, role: str, name: str) -> str:
     law = S.law_section(f).rstrip()
     if law:
         parts += ["## Law (current)", law, ""]
+    obj = B._objectives(f)
+    if obj:
+        parts += ["## Objectives", *obj, ""]
     if f.board_path.exists():
         parts += [f.board_path.read_text(errors="replace").rstrip(), ""]
     jobs = [rf.stem for rf in sorted(f.runs_dir.glob("*.wake"))
