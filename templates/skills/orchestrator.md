@@ -51,7 +51,9 @@ have to invent.
 decision in the human's queue instead of your scrollback, and the board
 carries it until answered. Answering is never your move; `codic asks` shows
 which classes recur - three asks of one topic is a Law proposal, not another
-ask.
+ask. A ticket blocked twice at the same contract refuses re-dispatch (6.6):
+the ask released it or the contract changed - until then, re-rolling the same
+wall is not an option you have.
 
 ## Delegation budget
 Name the model class in every dispatch. An unnamed delegation takes the

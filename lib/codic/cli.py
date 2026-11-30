@@ -666,6 +666,15 @@ def cmd_dispatch(f: Codic, a) -> int:
     p = _find_ticket(f, a.id)
     t = T.load(p)
     t["_state"] = p.parent.name
+    # #65: a ticket blocked twice at the same contract is stuck at a wall a
+    # fresh session will hit too. Refuse the relaunch; the ask raised at the
+    # second block (or a changed contract) is the only way through.
+    if (int(str(t.get("blocks") or 0)) >= 2
+            and t.get("block-contract") == _contract_sha(t)):
+        sys.exit(f"ticket {t['id']} is blocked twice at an unchanged contract: "
+                 "re-dispatch would pay for another session to hit the same wall. "
+                 "Change the contract (question/acceptance/files) or answer the "
+                 "blocked-loop ask to release the gate (6.6).")
     if a.send:
         H.validate_name(a.send)
         if not a.fresh:
@@ -1001,6 +1010,15 @@ def cmd_merge(f: Codic, a) -> int:
 
 
 # ---------------------------------------------------------------- report ----
+def _contract_sha(fm: dict) -> str:
+    """Byte-stable hash of the ticket's contract (question + acceptance +
+    files): what a rework must change to prove the wall moved (#65)."""
+    parts = [str(fm.get("question") or "")]
+    parts += [str(x) for x in (fm.get("acceptance") or [])]
+    parts += [str(x) for x in (fm.get("files") or [])]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
 def cmd_report(f: Codic, a) -> int:
     """The worker's completion signal: durable report file, watchdog disarm,
     orchestrator wake. A finish without a report is indistinguishable from a
@@ -1037,6 +1055,39 @@ def cmd_report(f: Codic, a) -> int:
                            f"-{t['id']}-{a.status}.md")
     S.atomic_write(out, f"{stamp}  {a.as_agent}  ticket {t['id']}  {a.status}"
                         f"{f'  boot={boot}' if boot else ''}\n{line}\n")
+    # #65: blocked loops are bounded like reject loops (I19's sibling, the
+    # hop cap Munder Difflin converged on). A re-block at a byte-identical
+    # contract is the same wall, so a second one raises an ask and dispatch
+    # refuses until the contract changes or the human answers.
+    extra = ""
+    fm, tb = T.split(p)
+    if a.status == "blocked":
+        csha = _contract_sha(fm)
+        if fm.get("block-contract") and str(fm["block-contract"]) != csha:
+            n = 1  # the contract moved: new wall, fresh count
+        else:
+            n = int(str(fm.get("blocks") or 0)) + 1
+        fm["blocks"] = n
+        fm["block-contract"] = csha
+        S.atomic_write(p, T.render(fm, tb))
+        if n >= 2:
+            cmd_ask(f, argparse.Namespace(
+                ticket=t["id"],
+                question=(f"ticket {t['id']} blocked twice at the same contract "
+                          f"(unchanged question/acceptance/files): {line}"),
+                option=["change the contract", "fix the environment and retry",
+                        "abandon the ticket"],
+                recommend="change the contract", topic="blocked-loop",
+                as_agent=a.as_agent))
+            extra = (f"; block round {n} at an unchanged contract - escalated "
+                     "as an ask, re-dispatch is refused until the contract "
+                     "changes or the ask is answered (6.6)")
+        elif n == 1:
+            extra = f"; block round {n} (a second block at the same contract escalates)"
+    elif fm.get("blocks"):
+        fm["blocks"] = 0
+        fm.pop("block-contract", None)
+        S.atomic_write(p, T.render(fm, tb))
     disarmed = []
     wd = f.watches_dir
     for w in sorted(wd.glob("*.watch")) if wd.exists() else []:
@@ -1062,7 +1113,7 @@ def cmd_report(f: Codic, a) -> int:
         msg += f"; backend '{backend.name}' cannot wake {wake} — report file stands"
     if disarmed:
         msg += ", disarmed " + " ".join(disarmed)
-    print(msg)
+    print(msg + extra)
     return 0
 
 
@@ -1141,8 +1192,26 @@ def cmd_answer(f: Codic, a) -> int:
                           f"state/asks/{p.name}"
                           + (" (overrode the recommendation)" if overridden else ""))
     asked_by = (re.search(r"^asked-by:\s*(.*)$", text, re.M) or [None, ""])[1].strip()
+    # #65: answering a blocked-loop ask is the human releasing the gate -
+    # the orchestrator may re-dispatch without a contract change
+    released = ""
+    topic_v = (re.search(r"^topic:\s*(\S+)", text, re.M) or [None, ""])[1]
+    ticket_v = (re.search(r"^ticket:\s*(\S+)", text, re.M) or [None, ""])[1]
+    if topic_v == "blocked-loop" and ticket_v:
+        try:
+            tp = _find_ticket(f, ticket_v)
+        except SystemExit:
+            tp = None
+        if tp:
+            tfm, ttb = T.split(tp)
+            if tfm.get("blocks"):
+                tfm["blocks"] = 0
+                tfm.pop("block-contract", None)
+                S.atomic_write(tp, T.render(tfm, ttb))
+                released = f"; ticket {ticket_v} released from the blocked-loop gate"
     print(f"answered {p.stem}, ledger [{lid}]"
           + (" [overrode recommendation]" if overridden else "")
+          + released
           + _ask_wake(f, f"ask {p.stem} answered: {dec}"))
     return 0
 

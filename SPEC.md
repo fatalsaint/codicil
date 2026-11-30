@@ -256,6 +256,7 @@ engine: cloud                # local | cloud, for budget accounting
 model: claude-opus-4-1       # stamped by dispatch --send from the roster; feeds I15
 attempts: 0                  # machine-managed: reject rounds (I19), reset by an accept
 reviews: 0                   # machine-managed: verdict count, orders verdict files
+blocks: 0                    # machine-managed: blocked rounds (6.6), reset by done or an answered escalation
 files:                       # write scope; exceeding it is a review rejection
   - src/gpu/block.rs
 deferred_files:              # paths deliberately left to another ticket (I13);
@@ -462,6 +463,15 @@ scarce exclusive resource (GPU, staging environment, paid API quota, license sea
   instead of tab-hopping.
 
 ### 6.6 Budget the writes
+
+Blocked loops are bounded too — I19's sibling, the hop cap Munder Difflin
+converged on from the messaging side. `codic report blocked` counts rounds on
+the ticket (`blocks:`, machine-managed); a rework that changes the contract
+(question + acceptance + files) restarts the count, a `done` report clears it.
+A second block at a byte-identical contract raises an ask (6.8) and
+`codic dispatch` refuses the ticket: a fresh session would pay full price to
+hit the same wall. The human's answer releases the gate; so does reworking the
+contract.
 
 The largest live context sink is not the state files, it is what agents write to
 each other. One implementer session compacted at 207K tokens on 2026-11-12, and

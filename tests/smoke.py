@@ -1418,6 +1418,39 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the triage fixtures")
+
+        print("[31] blocked-loop hop cap (#65)")
+        codic(repo, "ticket", "new", "43", "--role", "implementer", "--title", "stuck",
+              "--question", "Q43?", "--accept", "true", "--file", "src/util.py")
+        r = codic(repo, "report", "43", "blocked", "gpu held by another fleet",
+                  "--as", "impl-9")
+        expect_contains(r.stdout, "block round 1", "the first block counts the round")
+        r = codic(repo, "report", "43", "blocked", "still held", "--as", "impl-9")
+        expect_contains(r.stdout, "block round 2", "the second block sees the unchanged contract")
+        expect_contains(r.stdout, "escalated as an ask", "the second identical block escalates")
+        r = codic(repo, "dispatch", "43", expect=1)
+        expect_contains(r.stderr, "blocked twice", "re-dispatch is refused at the wall")
+        bl_ask = sorted((st / "asks").glob("*-43.md"))[-1]
+        r = codic(repo, "answer", bl_ask.stem, "fix the environment and retry")
+        expect_contains(r.stdout, "released from the blocked-loop gate",
+                        "the human answer releases the gate")
+        codic(repo, "dispatch", "43")
+        codic(repo, "report", "43", "blocked", "held again", "--as", "impl-9")
+        t43 = next((st / "queue" / "ready").glob("43-*.md"))
+        t43.write_text(t43.read_text().replace("Q43?", "Q43 reworked: use CPU"))
+        r = codic(repo, "report", "43", "blocked", "different wall now", "--as", "impl-9")
+        expect_contains(r.stdout, "block round 1", "a changed contract restarts the count")
+        codic(repo, "dispatch", "43")
+        codic(repo, "report", "43", "done", "landed on CPU", "--as", "impl-9")
+        expect_contains(t43.read_text(), "blocks: 0", "a done report clears the rounds")
+        for p in (st / "queue" / "ready").glob("43-*.md"):
+            p.unlink()
+        for p in (st / "dispatch").glob("43-*.md"):
+            p.unlink()
+        shutil.rmtree(st / "asks", ignore_errors=True)
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the blocked-loop fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
