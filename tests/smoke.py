@@ -1665,6 +1665,53 @@ def main() -> int:
             (st / "runs" / f"j901.{suf}").unlink(missing_ok=True)
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the job fixtures")
+
+        print("[37] typed counters, idempotent reports, pin safety (#77, #78)")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from codic import ticket as T\n"
+            "base = '---\\nid: 1\\ntitle: t\\nrole: implementer\\nquestion: Q?\\n%s\\n---\\n\\nbody\\n'\n"
+            "for v, k in (('blocks: 0', 'blocks'), ('blocks: 3', 'blocks'),\n"
+            "              ('attempts: 2', 'attempts'), ('reviews: 7', 'reviews')):\n"
+            "    fm = T.parse_frontmatter(base % v, 't.md')\n"
+            "    assert isinstance(fm[k], int), v\n"
+            "for v in ('blocks: \"0\"', 'blocks: -1', 'blocks: 1.5', 'blocks: abc',\n"
+            "          'blocks: false', 'blocks: [0]'):\n"
+            "    try:\n"
+            "        T.parse_frontmatter(base % v, 't.md')\n"
+            "        raise AssertionError(f'{v} must fail the schema')\n"
+            "    except T.TicketError:\n"
+            "        pass\n"
+            "fm = T.parse_frontmatter(base % '', 't.md')\n"
+            "assert int(fm.get('blocks') or 0) == 0 and not fm.get('blocks')\n"
+            "print('schema ok')",
+            libdir], capture_output=True, text=True)
+        expect_contains(r.stdout, "schema ok",
+                        "counters are typed ints; quoted/negative/float/junk fail the schema")
+        if r.returncode != 0:
+            FAILURES.append(f"schema python test: {r.stderr[-400:]}")
+        codic(repo, "ticket", "new", "770", "--role", "implementer", "--title", "pin safety",
+              "--question", "Q770?", "--accept", "true")
+        codic(repo, "report", "770", "blocked", "--as", "impl77", "wall one")
+        codic(repo, "report", "770", "blocked", "--as", "impl77", "wall two")
+        r = codic(repo, "report", "770", "blocked", "--as", "impl77", "wall two")
+        expect_contains(r.stdout, "already reported", "identical re-report is a no-op")
+        r = codic(repo, "report", "770", "blocked", "--as", "impl77", "different wall same contract")
+        expect_contains(r.stdout, "already open", "the blocked-loop ask dedupes")
+        codic(repo, "ticket", "move", "770", "review")
+        codic(repo, "verdict", "770", "accept", "--commit", harness_sha,
+              "--model", "gpt-5.2", "--as", "rev77")
+        codic(repo, "ticket", "move", "770", "done")
+        codic(repo, "board")
+        r = codic(repo, "report", "770", "done", "--as", "impl77", "final: shipped")
+        expect_contains(r.stdout, "verdict pins",
+                        "a done report never rewrites verdict-bound bytes")
+        p770 = next((st / "queue" / "done").glob("770-*.md")).read_text()
+        expect_contains(p770, "blocks: 3", "the pinned ticket keeps its recorded bytes")
+        r = codic(repo, "report", "770", "done", "--as", "impl77", "final: shipped")
+        expect_contains(r.stdout, "already reported", "the done re-report is a no-op too")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "report cycles leave the pin valid")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
