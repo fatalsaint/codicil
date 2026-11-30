@@ -356,6 +356,14 @@ the resource marker. It:
 - refuses to run if a ticket file sits in an unknown directory;
 - writes via tmp+rename.
 
+The board also reports liveness (#70): ready work whose `blocked-by` is
+empty, free role capacity, and no dispatch within `[watchdog].after_secs`
+produce an `idle capacity` block naming the exact blocker per ticket —
+resource held (with holder), open ask pending, or "no blocker named".
+Nominal lanes quietly run serially when nothing complains. The block is
+surfacing, never auto-dispatch: utilization is not a goal the harness may
+pursue on its own.
+
 ## 6. Protocols
 
 ### 6.1 Agent boot and recovery
