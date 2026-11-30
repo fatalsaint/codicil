@@ -1055,6 +1055,21 @@ def _contract_sha(fm: dict) -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
+def _verdict_pins(f: Codic, tid: str, cur_bytes: bytes) -> bool:
+    """#78: True when a verdict in the ticket's evidence pins the ticket's
+    CURRENT bytes. Those bytes are the historical record a review answered;
+    mutable bookkeeping must never rewrite them (the I14 incident class)."""
+    ev = f.evidence_dir / tid
+    if not ev.exists():
+        return False
+    cur = hashlib.sha256(cur_bytes).hexdigest()
+    for vp in ev.glob("verdict*.md"):
+        if cur in re.findall(r"^ticket-sha:\s*([0-9a-f]{64})\s*$",
+                             vp.read_text(errors="replace"), re.M):
+            return True
+    return False
+
+
 def cmd_report(f: Codic, a) -> int:
     """The worker's completion signal: durable report file, watchdog disarm,
     orchestrator wake. A finish without a report is indistinguishable from a
@@ -1087,43 +1102,83 @@ def cmd_report(f: Codic, a) -> int:
                  f"reported ticket {other}; stop and relaunch the slot before "
                  f"reporting {t['id']} (6.1)")
     f.reports_dir.mkdir(parents=True, exist_ok=True)
-    out = f.reports_dir / (f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
-                           f"-{t['id']}-{a.status}.md")
-    S.atomic_write(out, f"{stamp}  {a.as_agent}  ticket {t['id']}  {a.status}"
-                        f"{f'  boot={boot}' if boot else ''}\n{line}\n")
+    # #78: an identical re-report (same slot, status, line as the ticket's
+    # latest report) is a no-op: no second file, no second wake, no second
+    # pass over the bookkeeping. Reporting is a claim about the world, and
+    # repeating the claim does not change the world.
+    for rp in sorted(f.reports_dir.glob(f"*-{t['id']}-*.md"))[-1:]:
+        head = rp.read_text(errors="replace").splitlines()
+        parts = head[0].split("  ") if head else []
+        if (len(head) >= 2 and len(parts) >= 4
+                and parts[1] == a.as_agent and parts[2] == f"ticket {t['id']}"
+                and parts[3].split()[0] == a.status and head[1].strip() == line):
+            print(f"already reported: {rp.name}; identical re-report is a no-op (6.6)")
+            return 0
+    # #78: bookkeeping lands BEFORE the report file. A crash between the two
+    # replays cleanly: the writes below are conditional, so the replay fixes
+    # the missing artifact without double-counting.
     # #65: blocked loops are bounded like reject loops (I19's sibling, the
     # hop cap Munder Difflin converged on). A re-block at a byte-identical
     # contract is the same wall, so a second one raises an ask and dispatch
     # refuses until the contract changes or the human answers.
     extra = ""
     fm, tb = T.split(p)
+    pinned = _verdict_pins(f, str(t["id"]), p.read_bytes())
     if a.status == "blocked":
         csha = _contract_sha(fm)
         if fm.get("block-contract") and str(fm["block-contract"]) != csha:
             n = 1  # the contract moved: new wall, fresh count
         else:
-            n = int(str(fm.get("blocks") or 0)) + 1
-        fm["blocks"] = n
-        fm["block-contract"] = csha
-        S.atomic_write(p, T.render(fm, tb))
+            n = int(fm.get("blocks") or 0) + 1
+        if (int(fm.get("blocks") or 0) != n
+                or str(fm.get("block-contract") or "") != csha) and not pinned:
+            fm["blocks"] = n
+            fm["block-contract"] = csha
+            S.atomic_write(p, T.render(fm, tb))
+        elif pinned:
+            extra = ("; counter NOT written: a verdict pins the ticket's current "
+                     "bytes - the report file is the record (I14)")
         if n >= 2:
-            cmd_ask(f, argparse.Namespace(
-                ticket=t["id"],
-                question=(f"ticket {t['id']} blocked twice at the same contract "
-                          f"(unchanged question/acceptance/files): {line}"),
-                option=["change the contract", "fix the environment and retry",
-                        "abandon the ticket"],
-                recommend="change the contract", topic="blocked-loop",
-                as_agent=a.as_agent))
-            extra = (f"; block round {n} at an unchanged contract - escalated "
-                     "as an ask, re-dispatch is refused until the contract "
-                     "changes or the ask is answered (6.6)")
+            already = False
+            if f.asks_dir.exists():
+                for ap in f.asks_dir.glob("*.md"):
+                    atext = ap.read_text(errors="replace")
+                    if ("status: open" in atext and "topic: blocked-loop" in atext
+                            and f"ticket: {t['id']}" in atext):
+                        already = True
+                        break
+            if already:
+                extra += f"; blocked-loop ask already open for {t['id']}"
+            else:
+                cmd_ask(f, argparse.Namespace(
+                    ticket=t["id"],
+                    question=(f"ticket {t['id']} blocked twice at the same contract "
+                              f"(unchanged question/acceptance/files): {line}"),
+                    option=["change the contract", "fix the environment and retry",
+                            "abandon the ticket"],
+                    recommend="change the contract", topic="blocked-loop",
+                    as_agent=a.as_agent))
+                extra += (f"; block round {n} at an unchanged contract - escalated "
+                          "as an ask, re-dispatch is refused until the contract "
+                          "changes or the ask is answered (6.6)")
         elif n == 1:
             extra = f"; block round {n} (a second block at the same contract escalates)"
-    elif fm.get("blocks"):
-        fm["blocks"] = 0
-        fm.pop("block-contract", None)
-        S.atomic_write(p, T.render(fm, tb))
+    elif int(fm.get("blocks") or 0) > 0 or fm.get("block-contract"):
+        # #77/#78: the reset fires only on a real counter (typed ints made
+        # "0" falsy at the source), and never over verdict-pinned bytes:
+        # rewriting a pinned ticket voids the pin - the four I14 incidents.
+        if pinned:
+            extra = ("; block counter left in place: a verdict pins the ticket's "
+                     "current bytes - rewriting them would void the pin (I14)")
+        else:
+            fm["blocks"] = 0
+            fm.pop("block-contract", None)
+            S.atomic_write(p, T.render(fm, tb))
+    stamp = S.now_utc()
+    out = f.reports_dir / (f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+                           f"-{t['id']}-{a.status}.md")
+    S.atomic_write(out, f"{stamp}  {a.as_agent}  ticket {t['id']}  {a.status}"
+                        f"{f'  boot={boot}' if boot else ''}\n{line}\n")
     disarmed = []
     wd = f.watches_dir
     for w in sorted(wd.glob("*.watch")) if wd.exists() else []:

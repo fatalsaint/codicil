@@ -12,6 +12,11 @@ from pathlib import Path
 REQUIRED = ("id", "title", "role", "question")
 OPTIONAL = ("worktree", "engine", "model", "resource", "files", "acceptance", "blocked-by", "scenarios", "deferred_files", "attempts", "reviews", "blocks", "block-contract")
 LIST_KEYS = ("files", "acceptance", "blocked-by", "scenarios", "deferred_files")
+# #77: machine-managed counters are typed. The parser returned every scalar
+# as a string, so `blocks: 0` was the truthy "0" and a done report took the
+# reset branch, re-rendered a verdict-pinned ticket, and voided the pin (the
+# four I14 incidents). Bare non-negative digits only; absence is the zero.
+INT_KEYS = ("attempts", "reviews", "blocks")
 SCALAR_KEYS = tuple(k for k in REQUIRED + OPTIONAL if k not in LIST_KEYS)
 NAME_RE = re.compile(r"^\d+-[a-z0-9][a-z0-9-]*\.md$")
 
@@ -78,6 +83,14 @@ def parse_frontmatter(text: str, src: str = "<ticket>") -> dict:
             _set(fm, key, items, src, scalar=False)
             i += 1
             continue
+        if key in INT_KEYS:
+            if rest.startswith(("\"", "'")) or not re.fullmatch(r"\d+", rest):
+                raise TicketError(
+                    f"{src}: '{key}' is a counter: bare non-negative digits only "
+                    f"(no quotes, no sign, no decimals), got {rest!r}; absence means 0")
+            _set(fm, key, int(rest), src, scalar=True)
+            i += 1
+            continue
         _set(fm, key, _strip_quote(rest), src, scalar=True)
         i += 1
     for req in REQUIRED:
@@ -93,6 +106,17 @@ def parse_frontmatter(text: str, src: str = "<ticket>") -> dict:
 def _set(fm: dict, key: str, value, src: str, scalar: bool) -> None:
     if key in fm:
         raise TicketError(f"{src}: duplicate frontmatter key '{key}'")
+    if key in INT_KEYS:
+        if not scalar:
+            raise TicketError(f"{src}: '{key}' is a counter, not a list")
+        if not isinstance(value, int):
+            if re.fullmatch(r"\d+", str(value)):
+                value = int(value)
+            else:
+                raise TicketError(f"{src}: '{key}' is a counter: bare non-negative "
+                                  f"digits only; absence means 0, got {value!r}")
+        fm[key] = value
+        return
     if key in LIST_KEYS and scalar:
         value = [str(value)]
     fm[key] = value
