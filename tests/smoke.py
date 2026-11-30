@@ -1712,6 +1712,39 @@ def main() -> int:
         expect_contains(r.stdout, "already reported", "the done re-report is a no-op too")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "report cycles leave the pin valid")
+
+        print("[38] window admission (#79)")
+        codic(repo, "ticket", "new", "790", "--role", "implementer", "--title", "device work",
+              "--question", "Q790?", "--accept", "true", "--resource", "gpu0")
+        r = codic(repo, "window", "open", "gpu0", "--ticket", "790", "--as", "orchestrator",
+                  expect=1)
+        expect_contains(r.stderr, "doing/gpu", "queued work cannot hold a window")
+        codic(repo, "ticket", "move", "790", "doing")
+        r = codic(repo, "window", "open", "gpu7", "--ticket", "790", expect=1)
+        expect_contains(r.stderr, "declares resource 'gpu0'",
+                        "admission binds the ticket's declared device")
+        r = codic(repo, "window", "open", "gpu0", "--ticket", "790", "--as", "orchestrator")
+        expect_contains(r.stdout, "admitted ticket 790", "admission binds contract and revisions")
+        marker = json.loads((st / "resources" / "gpu0.open").read_text())
+        if not (marker.get("ticket") == "790" and len(marker.get("contract-sha", "")) == 64
+                and marker.get("law")):
+            FAILURES.append(f"marker binding incomplete: {marker}")
+        r = codic(repo, "window", "open", "gpu0", "--ticket", "790", expect=1)
+        expect_contains(r.stderr, "already exists", "double admission to a held device fails")
+        p790 = next((st / "queue" / "doing").glob("790-*.md"))
+        p790.write_text(p790.read_text().replace("Q790?", "Q790 changed mid-window?"))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "I21", "contract drift inside a window fails check")
+        expect_contains(r.stdout, "nobody admitted", "the failure names the incident")
+        codic(repo, "window", "close", "gpu0")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "closing the window clears the drift failure")
+        (st / "resources" / "gpu0.open").write_text("999\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "unbound marker", "legacy markers warn, not fail")
+        (st / "resources" / "gpu0.open").unlink()
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the window fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

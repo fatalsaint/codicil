@@ -605,6 +605,41 @@ def run_check(f, backend) -> int:
                 fail("I20", f"ask {ap.name} references nonexistent ticket "
                             f"{m.group(1) if m else '<missing key>'}")
 
+    # I21 (#79): a window marker is a bound admission. Legacy free-text
+    # markers warn (migration nudge); a bound marker whose ticket's contract
+    # changed after admission FAILS - the authorized contract is gone and the
+    # device is running work nobody admitted. Law drift since open warns:
+    # the governance the admission was granted against has moved.
+    if f.resources_dir.exists():
+        _rev_now = S.state_rev(f)
+        _by_id = {str(t["id"]): t for t in tickets}
+        for marker in sorted(f.resources_dir.glob("*.open")):
+            raw = marker.read_text(errors="replace").strip()
+            try:
+                bound = json.loads(raw)
+                assert isinstance(bound, dict) and "ticket" in bound
+            except Exception:
+                warn("I21", f"resource {marker.stem}: unbound marker {raw[:40]!r}; "
+                            "`codic window open` binds holder, contract, and "
+                            "revisions (6.11)")
+                continue
+            tid = str(bound.get("ticket"))
+            t21 = _by_id.get(tid)
+            if t21 is None:
+                fail("I21", f"resource {marker.stem}: admitted ticket {tid} does not "
+                            "exist; close the window")
+                continue
+            cur = T.contract_sha(t21)
+            if bound.get("contract-sha") and str(bound["contract-sha"]) != cur:
+                fail("I21", f"resource {marker.stem}: ticket {tid}'s contract changed "
+                            f"after admission (admitted {str(bound['contract-sha'])[:12]}, "
+                            f"now {cur[:12]}); the device runs work nobody admitted - "
+                            "close and re-admit the changed contract (6.11)")
+            if bound.get("law") and str(bound["law"]) != _rev_now["law"]:
+                warn("I21", f"resource {marker.stem}: Law changed since admission "
+                            f"({str(bound['law'])[:12]} -> {_rev_now['law'][:12]}); "
+                            "re-check the window against the new Law")
+
     for w in warns:
         print(f"WARN {w}")
     for x in fails:

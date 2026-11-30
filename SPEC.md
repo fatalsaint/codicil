@@ -645,6 +645,23 @@ requires every dispatch to name the objective it advances; work that only
 unblocks other work says so. An empty block is rendered as empty on
 purpose: an unstated objective is a finding, not a default.
 
+### 6.11 Window admission
+
+Admission to an exclusive resource (a device window) is a command, not a
+hand-written marker. `codic window open <res> --ticket <id> --as <slot>`
+does three things in one step: it fences the slot (a retired epoch has no
+admission authority, 6.9); it verifies the ticket declares that resource
+and sits in flight (`doing`/`gpu`); and it runs the governance check *at
+the admission moment* — a check performed "earlier, probably still true"
+is the check-to-use race that admitted a window into renewed pin failures.
+The marker binds holder, ticket, contract sha, and the Law/ledger
+revisions: the exact state the admission was granted against. `codic
+window close` removes it. I21 keeps the binding honest: a bound marker
+whose ticket's contract changed mid-window fails — the device is running
+work nobody admitted — and Law drift since open warns. Legacy free-text
+markers warn until migrated. Admission is never granted to satisfy
+utilization; it is granted to a contract.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.
@@ -735,6 +752,10 @@ Machine-checkable. `codic check` (8) enforces all of them.
 - I20 Every ask in `state/asks/` references a ticket that exists. A decision
       queued against a nonexistent ticket is a decision nobody can act on;
       it fails check rather than aging quietly on the board.
+- I21 A resource window marker is a bound admission (6.11): a bound marker
+      whose ticket's contract changed after admission fails — the device is
+      running work nobody admitted; Law drift since open warns, and a
+      legacy free-text marker warns until migrated to `codic window open`.
 
 ## 8. `codic check`
 

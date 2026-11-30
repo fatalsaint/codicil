@@ -218,11 +218,17 @@ def roster_save(f, roster: dict) -> None:
 
 # -- resources (SPEC 6.4) ---------------------------------------------------------
 def resource_state(f) -> dict:
-    """Marker directory presence is the window state; holder lives in the marker."""
+    """Marker directory presence is the window state; holder lives in the
+    marker - JSON for bound admissions (#79), bare text for legacy ones."""
     out = {}
     if f.resources_dir.exists():
         for marker in sorted(f.resources_dir.glob("*.open")):
-            holder = marker.read_text().strip() or "unknown"
+            raw = marker.read_text(errors="replace").strip()
+            holder = raw or "unknown"
+            try:
+                holder = json.loads(raw).get("holder", raw)
+            except Exception:
+                pass
             out[marker.name[: -len(".open")]] = {"open": True, "holder": holder}
     return out
 
