@@ -28,13 +28,31 @@ def _age_days(path: Path) -> int:
     return max(0, int((datetime.now(timezone.utc).timestamp() - mtime) // 86400))
 
 
+def _objectives(f) -> list[str]:
+    """#69: the project-authored Objectives bullets of STATE.md, rendered on
+    the board so every boot sees what the fleet is for before any ticket."""
+    if not f.law_path.exists():
+        return []
+    m = re.search(r"^## Objectives\s*\n(.*?)(?=^## |\Z)",
+                  f.law_path.read_text(errors="replace"), re.M | re.S)
+    if not m:
+        return []
+    return [l.rstrip() for l in m.group(1).splitlines() if l.strip().startswith("- ")]
+
+
 def build_board(f, tickets: list[dict], render_states: tuple | None = None) -> str:
     if render_states is None:
         # late binding: a def-time default would freeze the global and
         # silently ignore callers who swap it (issue #13)
         render_states = RENDER_STATES
     lines = [f"# BOARD — {f.repo.name} fleet",
-             f"generated {S.now_utc()} by `codic board`; do not edit", ""]
+             f"generated {S.now_utc()} by `codic board`; do not edit", "",
+             "## objectives", ""]
+    obj = _objectives(f)
+    lines += obj if obj else [
+        "- none declared: until this block names the goal and its number, "
+        "the newest ticket is the de facto objective (6.10)"]
+    lines.append("")
     by_state: dict[str, list[dict]] = {d: [] for d in STATE_ORDER}
     for t in tickets:
         by_state.setdefault(t["_state"], []).append(t)

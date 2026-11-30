@@ -55,6 +55,13 @@ ask. A ticket blocked twice at the same contract refuses re-dispatch (6.6):
 the ask released it or the contract changed - until then, re-rolling the same
 wall is not an option you have.
 
+## Objectives (6.10)
+Use when: you dispatch anything, or the board's objectives block is empty.
+Every dispatch names the objective it advances; work that only unblocks
+other work says so explicitly. If the block is empty, that is the finding:
+raise an ask for the objective and its number - the maintainer owns the
+goal, you own noticing its absence.
+
 ## Epochs (6.9)
 Use when: `codic epoch status` says EXPIRED, or a wake arrives prefixed
 EPOCH EXPIRED.
