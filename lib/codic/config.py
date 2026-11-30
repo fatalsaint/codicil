@@ -45,6 +45,19 @@ DEFAULTS: dict = {
     "coding_agent": {
         "default": "omp",
     },
+    # #67: bounded orchestration epochs. A long-lived orchestrator session is
+    # the context-rot failure: it externalizes state but nothing forces it to
+    # operate from the externalized state. When enabled, wakes to a managed
+    # role's slot check the epoch (age, wake count, Law revision drift) and
+    # either command a rotation (directive) or swap the session at the wake
+    # boundary (rotate). Default off: rollout behind config per the brief.
+    "epoch": {
+        "enabled": False,
+        "roles": ["orchestrator"],
+        "max_age_secs": 86400,         # 0 = no age limit
+        "max_wakes": 60,               # 0 = no wake limit
+        "mode": "rotate",              # directive | rotate
+    },
     "watchdog": {
         "after_secs": 1800,              # 30 min: wake the watcher if no report landed
         "wake": "",                      # who the watchdog wakes; empty -> orchestrator slot
@@ -140,6 +153,8 @@ class Codic:
         # the human's decision queue (SPEC 6.8): typed questions with options,
         # answered out-of-band; open asks render on the board
         self.asks_dir = self.state / "asks"
+        # epoch handoff checkpoints land here (#67): pointers, not copies
+        self.epoch_dir = self.state / "epoch"
         # per-ticket ownership registrations written by dispatch --send (epoch
         # fencing): a zombie's late report is refused, a dead slot strands the
         # work visibly

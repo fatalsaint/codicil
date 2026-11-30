@@ -1451,6 +1451,71 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the blocked-loop fixtures")
+
+        print("[32] bounded orchestration epochs (#67)")
+        r = codic(repo, "epoch", "status")
+        expect_contains(r.stdout, "disabled", "epochs are off until a fleet enables them")
+        toml = repo / ".codic" / "codic.toml"
+        txt = toml.read_text()
+        assert "[epoch]" in txt, "template ships the epoch section"
+        toml.write_text(txt.replace("enabled = false", "enabled = true", 1)
+                        .replace("max_wakes = 60", "max_wakes = 1", 1))
+        r = codic(repo, "epoch", "status")
+        expect_contains(r.stdout, "enabled, no managed slots", "status sees the empty roster")
+        r = codic(repo, "epoch", "rotate", "orchestrator", expect=1)
+        expect_contains(r.stderr, "cannot stop or launch", "rotation needs an interactive backend")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli as C, state as S\n"
+            "class Fake:\n"
+            "    name = 'fake'; interactive = True\n"
+            "    def __init__(self): self.calls = []\n"
+            "    def prompt(self, n, t, wait, timeout_ms): self.calls.append(('prompt', n)); return ''\n"
+            "    def stop(self, n, e): self.calls.append(('stop', n))\n"
+            "    def start(self, name, cmd, mode, cwd, kind='', env=None):\n"
+            "        self.calls.append(('start', name)); return {'target': 'fp', 'kind': ''}\n"
+            "    def resolve(self, n): return True\n"
+            "    def list_agents(self): return {}\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "fake = Fake()\n"
+            "info, entry = C._start_slot(f, fake, 'orchestrator', 'orchestrator')\n"
+            "assert 'epoch' in entry, 'epoch entry recorded at boot'\n"
+            "sfx = C.deliver_wake(f, fake, 'orchestrator', 'wake one')\n"
+            "assert sfx == '', f'fresh wake passes through: {sfx}'\n"
+            "sfx = C.deliver_wake(f, fake, 'orchestrator', 'wake two')\n"
+            "assert 'rotated' in sfx, f'expired wake rotates instead: {sfx}'\n"
+            "kinds = [c[0] for c in fake.calls]\n"
+            "assert 'stop' in kinds and 'start' in kinds, kinds\n"
+            "assert kinds == ['start', 'prompt', 'stop', 'start', 'prompt'], kinds\n"
+            "import glob\n"
+            "h = glob.glob(str(Path(sys.argv[2]) / '.codic/state/epoch/orchestrator-*.md'))\n"
+            "assert h, 'handoff checkpoint written'\n"
+            "text = Path(h[0]).read_text()\n"
+            "assert 'booted_rev' in text and 'board:' in text, text[:200]\n"
+            "roster = S.roster_load(f)\n"
+            "assert roster['orchestrator']['epoch']['wakes'] == 0, 'fresh epoch budget'\n"
+            "print('epoch swap ok')",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "epoch swap ok", "expired wake swaps the session at the boundary")
+        if r.returncode != 0:
+            FAILURES.append(f"epoch python test: {r.stderr[-400:]}")
+        r = codic(repo, "epoch", "status")
+        expect_contains(r.stdout, "orchestrator (orchestrator)", "status sees the booted epoch")
+        law = st / "STATE.md"
+        drift = "- [L9] test law line for epoch drift (orchestrator, today)\n"
+        law.write_text(law.read_text().replace("## Law\n", "## Law\n" + drift, 1))
+        codic(repo, "board")
+        r = codic(repo, "epoch", "status")
+        expect_contains(r.stdout, "EXPIRED: law", "a Law change expires the epoch")
+        codic(repo, "forget", "orchestrator")
+        for p in (st / "epoch").glob("*.md"):
+            p.unlink()
+        law.write_text(law.read_text().replace(drift, ""))
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the epoch fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

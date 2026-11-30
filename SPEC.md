@@ -576,6 +576,35 @@ candidate — decide it once, write the line (4.3). An ask is the orchestrator
 handing the decision *to* the human; answering it is never the
 orchestrator's move.
 
+### 6.9 Bounded orchestration epochs
+
+A persistent role must not require a persistent conversation. The orchestrator
+is the long-lived session par excellence: rosters show it running for days
+while workers rotate per ticket, and a degraded session reasons from its
+conversation instead of from the state Codicil externalized. Epochs bound
+that lifetime mechanically — rotation never asks the session whether it
+feels degraded, because a corrupted context cannot judge its own corruption.
+
+`[epoch]` config (off by default; enable per fleet and measure): managed
+`roles`, `max_age_secs`, `max_wakes`, and `mode`. Every wake delivered to a
+managed slot passes one chokepoint that checks the epoch: session age, wakes
+delivered, and drift between the Law revision at boot and the current Law
+hash (the ledger head rides along in receipts but is too chatty to trigger).
+On expiry, `directive` mode prefixes the wake with a mandatory
+`codic epoch rotate` command; `rotate` mode swaps the session at the wake
+boundary: a handoff checkpoint (pointers to board, ledger, claims, asks,
+outstanding jobs — never copies) lands in `state/epoch/`, the slot is
+stopped and relaunched, and the fresh epoch is booted with a compact manifest
+(current Law, board, running jobs, open asks) followed by the original wake,
+so no signal is lost. If the swap fails, the wake still lands: a degraded
+orchestrator beats none, and the expiry is reported.
+
+`codic epoch status` prints each managed slot's age, wakes, boot revision
+versus current, and verdict; `codic epoch rotate [slot]` forces a rotation
+from any shell — the swap runs detached because it may stop the very pane
+that requested it. The handoff is state: a fresh epoch recovers assignments,
+jobs, and pending asks from disk, not from a human-written handoff prompt.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.
