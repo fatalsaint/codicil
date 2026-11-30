@@ -1635,6 +1635,36 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the liveness fixtures")
+
+        print("[36] job records (#71)")
+        (st / "runs" / "j900.wake").write_text(json.dumps(
+            {"wake": "orchestrator", "cmd": "sleep 999", "label": "bench",
+             "started": "2026-11-30T00:00:00Z", "ticket": "701",
+             "deadline": int(time.time()) - 60}) + "\n")
+        (st / "runs" / "j900.log").write_text("warmup\nstep 1/9\nstep 2/9\n")
+        (st / "runs" / "j901.wake").write_text(json.dumps(
+            {"wake": "orchestrator", "cmd": "true", "ticket": "701",
+             "started": "2026-11-30T00:00:00Z"}) + "\n")
+        (st / "runs" / "j901.result").write_text(json.dumps(
+            {"exit": 0, "finished": "2026-11-30T00:00:05Z", "wake": "orchestrator"}) + "\n")
+        r = codic(repo, "jobs")
+        expect_contains(r.stdout, "j901 finished exit=0", "finished jobs are attributable")
+        expect_contains(r.stdout, "ticket=701", "job records name their ticket")
+        expect_contains(r.stdout, "j900 running", "running jobs list with age and wake")
+        expect_contains(r.stdout, "OVERDUE", "a passed deadline is named")
+        expect_contains(r.stdout, "wake FAILED", "backend none states the wake gap")
+        expect_contains(r.stdout, "step 2/9", "the overdue wake carries the log tail")
+        if (st / "runs" / "j900.deadline-woken").exists():
+            FAILURES.append("failed wake must not mark the job as woken")
+        r = codic(repo, "status")
+        expect_contains(r.stdout, "j900: wakes orchestrator — bench (ticket 701)",
+                        "status names the ticket a job serves")
+        for suf in ("wake", "log", "result"):
+            p = st / "runs" / f"j900.{suf}"
+            p.unlink(missing_ok=True)
+            (st / "runs" / f"j901.{suf}").unlink(missing_ok=True)
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the job fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
