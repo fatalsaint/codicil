@@ -40,6 +40,58 @@ def _objectives(f) -> list[str]:
     return [l.rstrip() for l in m.group(1).splitlines() if l.strip().startswith("- ")]
 
 
+def _liveness(f, tickets: list[dict]) -> list[str]:
+    """#70: ready work + free capacity + no recent dispatch = named reason.
+    Nominal lanes quietly run serially when nothing complains; this surfaces
+    the stall with its exact blocker. Surface only - the board never
+    auto-dispatches to satisfy utilization."""
+    ready = [t for t in tickets if t["_state"] == "ready"
+             and not (t.get("blocked-by") or [])]
+    if not ready:
+        return []
+    roster = S.roster_load(f)
+    free: dict[str, int] = {}
+    for role in sorted({str(t.get("role")) for t in ready}):
+        try:
+            cap = int(f.role_cfg(role)["count"])
+        except Exception:
+            continue
+        held = sum(1 for e in roster.values() if e.get("role") == role)
+        if cap > held:
+            free[role] = cap - held
+    if not free:
+        return []
+    after = int((f.cfg.get("watchdog") or {}).get("after_secs") or 0)
+    disp = sorted(f.dispatch_dir.glob("*.md"), key=lambda p: p.stat().st_mtime) \
+        if f.dispatch_dir.exists() else []
+    if disp and datetime.now(timezone.utc).timestamp() - disp[-1].stat().st_mtime < after:
+        return []
+    res = S.resource_state(f)
+    open_asks = set()
+    if f.asks_dir.exists():
+        for ap in f.asks_dir.glob("*.md"):
+            atext = ap.read_text(errors="replace")
+            if re.search(r"^status:\s*open\s*$", atext, re.M):
+                m = re.search(r"^ticket:\s*(\S+)", atext, re.M)
+                if m:
+                    open_asks.add(m.group(1))
+    lines = []
+    for t in sorted(ready, key=lambda x: int(x["id"])):
+        if str(t.get("role")) not in free:
+            continue
+        blockers = []
+        r = t.get("resource")
+        if r and str(r) in res:
+            blockers.append(f"resource {r} held by {res[str(r)]['holder']}")
+        if str(t["id"]) in open_asks:
+            blockers.append("open ask pending")
+        lines.append(f"- {t['id']} ({t['role']}, free {free[str(t.get('role'))]}): "
+                     + ("; ".join(blockers) if blockers else
+                        "no blocker named: ready work waits while a slot is free "
+                        "— dispatch it or record why"))
+    return lines
+
+
 def build_board(f, tickets: list[dict], render_states: tuple | None = None) -> str:
     if render_states is None:
         # late binding: a def-time default would freeze the global and
@@ -53,6 +105,9 @@ def build_board(f, tickets: list[dict], render_states: tuple | None = None) -> s
         "- none declared: until this block names the goal and its number, "
         "the newest ticket is the de facto objective (6.10)"]
     lines.append("")
+    live = _liveness(f, tickets)
+    if live:
+        lines += ["## idle capacity", ""] + live + [""]
     by_state: dict[str, list[dict]] = {d: [] for d in STATE_ORDER}
     for t in tickets:
         by_state.setdefault(t["_state"], []).append(t)

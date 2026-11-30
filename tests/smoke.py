@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -1603,6 +1604,37 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the objectives fixtures")
+
+        print("[35] ready-work liveness (#70)")
+        codic(repo, "ticket", "new", "701", "--role", "implementer", "--title", "sitting idle",
+              "--question", "Q701?", "--resource", "gpu0")
+        (st / "resources").mkdir(exist_ok=True)
+        (st / "resources" / "gpu0.open").write_text("999\n")
+        newest = max((p for p in (st / "dispatch").glob("*.md")),
+                     key=lambda p: p.stat().st_mtime, default=None)
+        old = 1600000000
+        if newest:
+            os.utime(newest, (old, old))
+        codic(repo, "board")
+        board_text = (st / "queue" / "BOARD.md").read_text()
+        expect_contains(board_text, "## idle capacity", "stalled ready work is named")
+        expect_contains(board_text, "resource gpu0 held by 999", "the blocker is exact")
+        (st / "resources" / "gpu0.open").unlink()
+        codic(repo, "board")
+        expect_contains((st / "queue" / "BOARD.md").read_text(), "no blocker named",
+                        "without the resource the board says nothing hides behind")
+        if newest:
+            os.utime(newest, (time.time(), time.time()))
+        codic(repo, "board")
+        if "idle capacity" in (st / "queue" / "BOARD.md").read_text():
+            FAILURES.append("recent dispatch must suppress the liveness block")
+        codic(repo, "ticket", "move", "701", "done")
+        (st / "evidence" / "701").mkdir(exist_ok=True)
+        (st / "evidence" / "701" / "verdict.md").write_text(
+            f"accept\n\ncommit: {harness_sha}\nmodel: gpt-5.2\n\nnone.\n")
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the liveness fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
