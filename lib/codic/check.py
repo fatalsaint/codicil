@@ -640,6 +640,21 @@ def run_check(f, backend) -> int:
                             f"({str(bound['law'])[:12]} -> {_rev_now['law'][:12]}); "
                             "re-check the window against the new Law")
 
+    # I22 (#82): the fleet does not edit its own governance. The install
+    # clone's HEAD is the expected identity; drift under lib/bin/templates
+    # means the code enforcing the rules is not the code that was shipped.
+    drift = S.install_drift(f)
+    if drift is None:
+        warn("I22", "install tree is not a git clone: integrity is unverifiable; "
+                    "install with `git clone <codic-repo> .codic` (6.12)")
+    elif drift[1]:
+        fail("I22", f"install tree differs from pinned harness {drift[0]}: "
+                    f"{', '.join(drift[1][:6])}"
+                    + (f" (+{len(drift[1]) - 6} more)" if len(drift[1]) > 6 else "")
+                    + "; new consequential operations are refused - restore with "
+                      "`git -C .codic checkout -- <file>` or file the change "
+                      "upstream (6.12)")
+
     for w in warns:
         print(f"WARN {w}")
     for x in fails:

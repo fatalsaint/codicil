@@ -662,6 +662,25 @@ work nobody admitted — and Law drift since open warns. Legacy free-text
 markers warn until migrated. Admission is never granted to satisfy
 utilization; it is granted to a contract.
 
+### 6.12 Harness integrity
+
+The fleet does not edit its own governance. The install tree is a git
+clone, so the clone is its own integrity manifest: tracked files at HEAD
+are the expected identity, and I22 fails when `lib/`, `bin/`, or
+`templates/` drift from it. The boundary is **detection, not prevention**
+- the fleet keeps filesystem write; what drift costs is authority. While
+the tree drifts, consequential operations - dispatch, verdict, merge,
+window admission, ticket creation, done/gpu moves - are refused, because
+each grants new authority or releases a constraint. Finalization is never
+refused: report, answer, ask, window close, and epoch rotate stay
+available, so an integrity failure mid-flight strands neither work nor a
+held device. Improvements to Codicil have one path: file the change
+upstream; the maintainer merges. `codic harness audit` is the
+maintainer-side check: it compares the install against the live upstream,
+which the fleet's own clone cannot rewrite. Filesystem immutability
+(chattr, read-only mounts) is opportunistic hardening where the host
+supports it; it is not the mechanism.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.
@@ -756,6 +775,10 @@ Machine-checkable. `codic check` (8) enforces all of them.
       whose ticket's contract changed after admission fails — the device is
       running work nobody admitted; Law drift since open warns, and a
       legacy free-text marker warns until migrated to `codic window open`.
+- I22 The install tree matches its pinned harness commit (6.12): drift in
+      `lib/`, `bin/`, or `templates/` fails — the code enforcing the rules
+      is not the code that was shipped — and consequential operations are
+      refused until the tree is restored or the change lands upstream.
 
 ## 8. `codic check`
 
