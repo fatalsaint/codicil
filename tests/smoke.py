@@ -1581,6 +1581,43 @@ def main() -> int:
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the fencing fixtures")
 
+        print("[41] command-boundary freshness (#84)")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli as C\n"
+            "class Fake:\n"
+            "    name = 'fake'; interactive = True\n"
+            "    def prompt(self, n, t, wait, timeout_ms): return ''\n"
+            "    def stop(self, n, e): pass\n"
+            "    def start(self, name, cmd, mode, cwd, kind='', env=None):\n"
+            "        return {'target': 'fp', 'kind': ''}\n"
+            "    def resolve(self, n): return True\n"
+            "    def list_agents(self): return {}\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "C._start_slot(f, Fake(), 'orchestrator', 'orchestrator')\n"
+            "print('booted')",
+            libdir, str(repo)], capture_output=True, text=True)
+        if r.returncode != 0:
+            FAILURES.append(f"freshness boot: {r.stderr[-300:]}")
+        law = st / "STATE.md"
+        drift = "- [L9] freshness law line (orchestrator, today)\n"
+        law.write_text(law.read_text().replace("## Law\n", "## Law\n" + drift, 1))
+        r = codic(repo, "board", "--as", "orchestrator")
+        expect_contains(r.stderr, "EXPIRED (",
+                        "a no-wake slot is caught on its own next command")
+        expect_contains(r.stderr, "epoch rotate orchestrator", "the directive names the way back")
+        r = codic(repo, "dispatch", "7", "--delta", "stale", "--as", "orchestrator", expect=1)
+        expect_contains(r.stderr, "epoch retired", "the mutation is refused before it lands")
+        law.write_text(law.read_text().replace(drift, ""))
+        codic(repo, "forget", "orchestrator")
+        for p in (st / "runs").glob("boot-orchestrator-*.md"):
+            p.unlink()
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the freshness fixtures")
+
         print("[34] objectives on the board (#69)")
         r = codic(repo, "board")
         board_text = (st / "queue" / "BOARD.md").read_text()
