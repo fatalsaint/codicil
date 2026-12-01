@@ -1790,6 +1790,25 @@ def main() -> int:
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the evidence fixtures")
 
+        print("[46] law enforcement audit (#89)")
+        r = codic(repo, "law", "audit", expect=1)
+        expect_contains(r.stdout, "no enforcement mapping", "an unmapped law line is reported")
+        mp = st / "gates" / "laws.toml"
+        mp.write_text('[L1]\nclass = "mechanical"\nrule = "I1"\n\n[L2]\nclass = "review"\nmechanism = "verdict ladder"\n')
+        r = codic(repo, "law", "audit")
+        expect_contains(r.stdout, "mapped", "mapped lines pass")
+        expect_contains(r.stdout, "review=1", "classes are counted")
+        mp.write_text(mp.read_text().replace('rule = "I1"', 'rule = "I99"'))
+        r = codic(repo, "law", "audit", expect=1)
+        expect_contains(r.stdout, "no longer exists in check", "a stale citation fails the audit")
+        mp.write_text(mp.read_text().replace('rule = "I99"', 'rule = "I1"')
+                      + '\n[L99]\nclass = "advisory"\n')
+        r = codic(repo, "law", "audit", expect=1)
+        expect_contains(r.stdout, "the Law line is gone", "an orphan mapping is reported")
+        mp.unlink()
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the audit fixtures")
+
         print("[35] ready-work liveness (#70)")
         codic(repo, "ticket", "new", "701", "--role", "implementer", "--title", "sitting idle",
               "--question", "Q701?", "--resource", "rig-a")

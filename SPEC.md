@@ -748,6 +748,19 @@ count — and when an objective has no valid event within the configured
 window, one scoped ask is raised for that objective alone. Codicil
 detects absence; interpretation stays with the project.
 
+### 6.16 Law enforcement audit
+
+Law is only as strong as what refuses you. `codic law audit` reads
+`state/gates/laws.toml`, where every Law line is classified:
+`mechanical` (a check rule refuses), `review` (binding through
+independent review — the verdict ladder, reject caps), `maintainer`
+(reserved to the human), `advisory` (guidance), or `none`. The audit
+reports unmapped lines, stale citations (a mechanical line whose rule
+no longer exists — the Law is enforced by nothing), and orphan mappings.
+Nothing is auto-demoted: judgment-dependent obligations stay binding via
+the review class. The mapping lives beside the gates, not in Law, so the
+I1 token budget stays on the rules themselves.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.
