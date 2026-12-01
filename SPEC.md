@@ -711,6 +711,20 @@ unrelated packages keep running. The check and the increment share one
 lock, so concurrent dispatches cannot collectively overcommit. Parent
 edges must resolve and stay acyclic (I23) — the rollup walks them.
 
+### 6.14 Role authorization
+
+Fencing answers who is acting; authorization answers what that identity
+may do. `[authz]` in codic.toml maps each role to the canonical mutation
+boundaries it may cross: `dispatch`, `merge`, `verdict`, `ticket`,
+`window`, `ask`, `answer`, `run`, `report`. An empty list grants all; a
+role absent from the table is unrestricted. The defaults reproduce the
+pre-#85 behavior exactly, so enabling authorization is a config change,
+not a migration. The table is generic: no Principal Architect, no
+mandatory approval hierarchy, no organizational structure is hardcoded —
+projects define roles and grant them authorities. A refusal names the
+missing authority and the grant list, at the same boundary the fence
+uses: the refusal is the mechanism.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.

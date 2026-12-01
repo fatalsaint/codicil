@@ -1618,6 +1618,57 @@ def main() -> int:
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the freshness fixtures")
 
+        print("[42] role authorization (#85)")
+        cfg = repo / ".codic" / "codic.toml"
+        cfg.write_text(cfg.read_text() + '\n[authz]\nreviewer = ["verdict", "ask"]\n')
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli as C\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "r = S = None\n"
+            "from codic import state as ST\n"
+            "roster = ST.roster_load(f)\n"
+            "roster['rev42'] = {'role': 'reviewer', 'started': '2026-12-01T00:00:00Z'}\n"
+            "roster['impl42'] = {'role': 'implementer', 'started': '2026-12-01T00:00:00Z'}\n"
+            "ST.roster_save(f, roster)\n"
+            "try:\n"
+            "    C._authz(f, 'rev42', 'dispatch')\n"
+            "    raise AssertionError('reviewer must lack dispatch')\n"
+            "except SystemExit as e:\n"
+            "    assert 'lacks authority' in str(e) and 'verdict' in str(e), e\n"
+            "C._authz(f, 'rev42', 'verdict')\n"
+            "C._authz(f, 'impl42', 'report')\n"
+            "print('authz ok')",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "authz ok", "the table gates by role")
+        if r.returncode != 0:
+            FAILURES.append(f"authz python test: {r.stderr[-400:]}")
+        r = codic(repo, "dispatch", "7", "--delta", "x", "--as", "rev42", expect=1)
+        expect_contains(r.stderr, "lacks authority 'dispatch'",
+                        "dispatch refusal names the missing authority")
+        r = codic(repo, "ask", "7", "authz question?", "--as", "rev42")
+        expect_contains(r.stdout, "ask", "granted authorities still work")
+        cfg.write_text(cfg.read_text().replace(
+            '[authz]\nreviewer = ["verdict", "ask"]\n',
+            '[authz]\nreviewer = ["verdict", "nonsense"]\n'))
+        r = codic(repo, "config", expect=1)
+        expect_contains(r.stderr + r.stdout, "unknown authority",
+                        "a bad authority name fails at config load")
+        cfg.write_text(cfg.read_text().replace(
+            '[authz]\nreviewer = ["verdict", "nonsense"]\n', ""))
+        for p42 in (st / "asks").glob("*-7.md"):
+            p42.unlink()
+        roster42 = repo / ".codic" / "state" / "roster.json"
+        if roster42.exists():
+            import json as _j
+            rr = _j.loads(roster42.read_text())
+            rr.pop("rev42", None); rr.pop("impl42", None)
+            roster42.write_text(_j.dumps(rr))
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the authz fixtures")
+
         print("[34] objectives on the board (#69)")
         r = codic(repo, "board")
         board_text = (st / "queue" / "BOARD.md").read_text()

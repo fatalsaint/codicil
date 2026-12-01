@@ -18,6 +18,9 @@ ROLES = ("orchestrator", "architect", "implementer", "reviewer", "approver", "su
 # at load: declaring a new role is one table, not a restatement of every key
 # (issue #4). prefix defaults to the role name.
 ROLE_DEFAULTS = {"count": 1, "agent": "", "model": "", "args": [], "skill_budget": 1500}
+# #85: the canonical mutation boundaries an authz list may name. [] = all.
+AUTHORITIES = ("dispatch", "merge", "verdict", "ticket", "window", "ask",
+               "answer", "run", "report")
 STATE_DIRS = ("ready", "doing", "review", "reviewed", "held", "blocked", "done")
 
 # Budgets are law (SPEC 4.2): not configurable per repo. Only the token
@@ -105,6 +108,18 @@ DEFAULTS: dict = {
         "approver":     {"count": 1, "agent": "", "model": "", "args": [], "prefix": "appr",         "skill_budget": 1500},
         "supervisor":   {"count": 1, "agent": "", "model": "", "args": [], "prefix": "sup",          "skill_budget": 1500},
     },
+    # #85: fencing answers WHO is acting (identity/epoch); this answers WHAT
+    # that identity may do. A role's authority list gates the canonical
+    # mutation boundaries; empty list = every authority (current behavior).
+    # The table is generic - no organizational structure is hardcoded.
+    "authz": {
+        "orchestrator": ["dispatch", "merge", "verdict", "ticket", "window", "ask", "answer", "run"],
+        "architect":    ["verdict", "ask", "answer"],
+        "implementer":  ["report", "ask"],
+        "reviewer":     ["verdict", "ask"],
+        "approver":     ["merge", "verdict", "ticket", "window"],
+        "supervisor":   ["run", "report", "window"],
+    },
 }
 
 
@@ -138,6 +153,14 @@ class Codic:
                                  f"{', '.join(sorted(unknown))} "
                                  f"(known: prefix, {', '.join(ROLE_DEFAULTS)})")
             self.cfg["agents"][role] = {**copy.deepcopy(ROLE_DEFAULTS), "prefix": role, **rc}
+        # #85: authority names are validated at load, not at refusal time
+        bad = {r: sorted(set(v) - set(AUTHORITIES))
+               for r, v in (self.cfg.get("authz") or {}).items()
+               if not isinstance(v, list) or set(v) - set(AUTHORITIES)}
+        if bad:
+            raise SystemExit("codic.toml [authz]: unknown authority name(s) "
+                             + "; ".join(f"{r}: {', '.join(v)}" for r, v in sorted(bad.items()))
+                             + f" (known: {', '.join(AUTHORITIES)}; [] = all)")
         st = self.cfg["codic"]["state_dir"]
         self.state = (self.root / st) if not Path(st).is_absolute() else Path(st)
         sp = self.cfg["codic"]["scenarios_path"]
