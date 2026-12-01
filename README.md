@@ -169,13 +169,16 @@ codic jobs                        # running/finished jobs: exit, age, ticket, de
 codic window open rig-a --ticket 7 --as orchestrator  # exclusive-resource admission bound to contract + governance (6.11)
 codic window close rig-a          # finalization is never refused, even mid-incident
 codic harness audit --remote origin   # install identity vs upstream (6.12); I22 refuses new authority on drift
+codic ticket new 42 --parent 41 ...   # lineage: the package pays for its investigation once (6.13)
+codic verdict 42 accept --commit SHA --advance 1   # verdict-backed advancement event (6.15)
+codic law audit                       # every law line classified, every mechanism exists (6.16)
 codic epoch status                # bounded orchestrator sessions (6.9); [epoch] config, off by default
 codic epoch rotate                # force a rotation: handoff is state, not memory
 codic ledger --title "window policy" --supersedes L4 --body "..."
 codic board && codic check        # publish + enforce; CI runs check on every push
 ```
 
-`codic check` enforces the twenty-two invariants (SPEC 7): budgets, citations,
+`codic check` enforces the twenty-four invariants (SPEC 7): budgets, citations,
 ledger append-only via prefix hash chain, ticket schema, gate pins, no
 pane-id/pid addressing anywhere (names are the contract, R2), verdicts on done
 tickets, no holdout predicate in any implementer-visible path, census equals

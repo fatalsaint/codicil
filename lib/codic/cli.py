@@ -2163,7 +2163,7 @@ def build_parser() -> argparse.ArgumentParser:
     bp = sub.add_parser("board", help="regenerate BOARD.md + Census")
     bp.add_argument("--as", dest="as_agent", default="", metavar="AGENT",
                     help="reading slot; an expired epoch gets the rotate directive (6.9)")
-    sub.add_parser("check", help="enforce invariants I1-I23")
+    sub.add_parser("check", help="enforce invariants I1-I24")
     sub.add_parser("status", help="roster, resources, jobs")
     s = sub.add_parser("sweep", help="claimed work: report landed? silent slots: what they are saying")
     s.add_argument("--lines", type=int, default=12, help="pane tail lines for unreported slots")
