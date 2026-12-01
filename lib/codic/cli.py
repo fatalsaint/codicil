@@ -382,6 +382,8 @@ def _find_ticket(f: Codic, tid: str) -> Path:
 def cmd_ticket(f: Codic, a) -> int:
     if a.action in ("new", "move"):
         _fence(f, getattr(a, "as_agent", ""), f"change tickets ({a.action})")
+    if a.action == "new" or (a.action == "move" and a.state in ("done", "gpu")):
+        _integrity(f, f"change tickets ({a.action})")
     if a.action == "new":
         f.role_cfg(a.role)  # any role configured in codic.toml; raises with the known list
         slug = re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", a.title.lower())).strip("-")[:48]
@@ -696,6 +698,7 @@ def _boot_conflict(f: Codic, slot: str, boot: str, tid: str) -> str:
 
 def cmd_dispatch(f: Codic, a) -> int:
     _fence(f, getattr(a, "as_agent", ""), "dispatch work")
+    _integrity(f, "dispatch work")
     p = _find_ticket(f, a.id)
     t = T.load(p)
     t["_state"] = p.parent.name
@@ -826,6 +829,7 @@ def cmd_verdict(f: Codic, a) -> int:
     ev.mkdir(parents=True, exist_ok=True)
     slot = (a.as_agent or "").strip()
     _fence(f, slot, "file a verdict")
+    _integrity(f, "file a verdict")
     boot = S.roster_load(f).get(slot, {}).get("started", "") if slot else ""
     other = _boot_conflict(f, slot, boot, t["id"])
     if other:
@@ -924,6 +928,7 @@ def cmd_merge(f: Codic, a) -> int:
     """Serialized landing of reviewed worktrees (SPEC 6.7). Does not move tickets."""
     if a.action == "next":
         _fence(f, getattr(a, "as_agent", ""), "land a merge")
+        _integrity(f, "land a merge")
     lock = f.state / "merge.lock"
 
     def git(args, cwd=None, check=True):
@@ -1239,6 +1244,20 @@ def _epoch_state(f: Codic, name: str):
         reasons.append(f"superseded by {ep['superseded_by']}")
     return {"entry": entry, "reasons": reasons, "age": age, "wakes": wakes,
             "boot": boot, "rev": cur}
+
+
+def _integrity(f: Codic, action: str) -> None:
+    """#82: consequential operations - anything granting new authority or
+    releasing constraints - require an unmodified install tree. Finalization
+    (report, answer, ask, window close, epoch rotate) is NEVER refused: an
+    integrity failure must not strand in-flight work or a held device."""
+    drift = S.install_drift(f)
+    if drift and drift[1]:
+        sys.exit(f"cannot {action}: install tree differs from pinned harness "
+                 f"{drift[0]} ({', '.join(drift[1][:4])}). The fleet does not edit "
+                 "its own governance (6.12): restore with `git -C .codic checkout -- "
+                 "<file>` or file the change upstream. Finalization operations "
+                 "remain available.")
 
 
 def _fence(f: Codic, slot: str, action: str) -> None:
@@ -1739,6 +1758,7 @@ def cmd_window(f: Codic, a) -> int:
     res = a.resource
     if a.action == "open":
         _fence(f, a.as_agent, "admit work to a device window")
+        _integrity(f, "admit work to a device window")
         if not a.ticket:
             sys.exit("codic window open needs --ticket <id>: admission without a "
                      "bound contract is the heuristic this command replaces")
@@ -1784,6 +1804,39 @@ def cmd_window(f: Codic, a) -> int:
         marker.unlink()
         return 0
     sys.exit(f"unknown window action {a.action}")
+
+
+# ------------------------------------------------------------ harness ----
+def cmd_harness(f: Codic, a) -> int:
+    """#82: maintainer-facing audit of the install identity. Detection, not
+    prevention: the fleet's own check compares tree to clone HEAD, and a
+    determined fleet can move HEAD too - this command compares against the
+    live upstream, which the fleet's repo cannot rewrite."""
+    head = subprocess.run(["git", "-C", str(f.root), "rev-parse", "HEAD"],
+                          capture_output=True, text=True)
+    if head.returncode != 0:
+        sys.exit("install tree is not a git clone; identity unverifiable (6.12)")
+    drift = S.install_drift(f)
+    print(f"install HEAD: {head.stdout.strip()}")
+    print("governance dirs: clean" if not drift[1]
+          else f"drift: {', '.join(drift[1])}")
+    url = subprocess.run(["git", "-C", str(f.root), "remote", "get-url", "origin"],
+                         capture_output=True, text=True)
+    print(f"origin: {url.stdout.strip() or '<none>'}")
+    if a.remote:
+        rem = subprocess.run(["git", "-C", str(f.root), "ls-remote", a.remote, "HEAD"],
+                             capture_output=True, text=True)
+        if rem.returncode != 0:
+            sys.exit(f"cannot reach remote {a.remote!r}: {rem.stderr.strip()[:120]}")
+        up = rem.stdout.split()[0]
+        print(f"remote HEAD:  {up}")
+        same = up == head.stdout.strip()
+        print("identity: matches upstream" if same else
+              "identity: DIVERGED from upstream - the fleet runs its own fork; "
+              "merge or re-clone")
+        return 0 if same and not drift[1] else 1
+    print("next: `codic harness audit --remote origin` compares against live upstream")
+    return 0 if not drift[1] else 1
 
 
 # ------------------------------------------------------------ config ----
@@ -1985,6 +2038,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("_epochswap", help=argparse.SUPPRESS)
     s.add_argument("slot")
 
+    s = sub.add_parser("harness", help="install identity audit (6.12)")
+    s.add_argument("action", choices=("audit",))
+    s.add_argument("--remote", default="", metavar="NAME",
+                   help="compare install HEAD against this remote's live HEAD")
+
     s = sub.add_parser("window", help="exclusive-resource admission bound to contract and governance (6.11)")
     s.add_argument("action", choices=("open", "close"))
     s.add_argument("resource")
@@ -2028,7 +2086,7 @@ def main(argv: list[str]) -> int:
         "verdict": cmd_verdict, "trail": cmd_trail,
         "ask": cmd_ask, "answer": cmd_answer, "asks": cmd_asks,
         "epoch": cmd_epoch, "_epochswap": cmd_epochswap, "jobs": cmd_jobs,
-        "window": cmd_window,
+        "window": cmd_window, "harness": cmd_harness,
         "merge": cmd_merge,
         "_watchfire": cmd_watchfire, "_wakeup": cmd_wakeup, "config": cmd_config,
     }

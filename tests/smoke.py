@@ -52,6 +52,13 @@ def main() -> int:
 
         print("[1] install: clone to .codic + init")
         shutil.copytree(HERE, repo / ".codic")
+        # #82: the install identity is the clone's HEAD; pin the copied
+        # working tree so I22 has a clean baseline (production installs by
+        # `git clone`, which is clean by construction)
+        subprocess.run(["git", "-C", str(repo / ".codic"), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo / ".codic"), "-c", "user.name=smoke",
+                        "-c", "user.email=smoke@local", "commit", "-qm", "smoke identity"],
+                       check=True)
         codic(repo, "init", "--backend", "none")
         expect_contains((repo / ".gitignore").read_text(), ".codic/", "outer .gitignore ignores .codic/")
         expect_contains((repo / "AGENTS.md").read_text(), "<!-- BEGIN codic -->", "AGENTS.md wired")
@@ -1745,6 +1752,33 @@ def main() -> int:
         (st / "resources" / "gpu0.open").unlink()
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the window fixtures")
+
+        print("[39] harness integrity (#82)")
+        r = codic(repo, "harness", "audit")
+        expect_contains(r.stdout, "governance dirs: clean", "audit clean at baseline")
+        libf = repo / ".codic" / "lib" / "codic" / "board.py"
+        orig = libf.read_text()
+        libf.write_text(orig + "\n# tampered by the fleet\n")
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "I22", "tampered install tree fails check")
+        expect_contains(r.stdout, "differs from pinned harness", "failure names the identity")
+        r = codic(repo, "ticket", "new", "820", "--role", "implementer", "--title", "self-patch",
+                  "--question", "Q820?", "--accept", "true", "--as", "orchestrator", expect=1)
+        expect_contains(r.stderr, "does not edit", "new tickets refused while drifted")
+        r = codic(repo, "window", "open", "gpu0", "--ticket", "790", "--as", "orchestrator",
+                  expect=1)
+        expect_contains(r.stderr, "cannot admit work", "admission refused while drifted")
+        r = codic(repo, "report", "790", "blocked", "integrity incident; holding",
+                  "--as", "impl9")
+        expect_contains(r.stdout, "report", "finalization stays available mid-incident")
+        r = codic(repo, "harness", "audit", expect=1)
+        expect_contains(r.stdout, "drift: lib/codic/board.py", "audit names the drifted file")
+        libf.write_text(orig)
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "restored tree is green")
+        codic(repo, "ticket", "move", "790", "doing")
+        r = codic(repo, "harness", "audit")
+        expect_contains(r.stdout, "governance dirs: clean", "audit clean after restore")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

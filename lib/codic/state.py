@@ -54,6 +54,22 @@ def today() -> str:
     return now_utc()[:10]
 
 
+def install_drift(f) -> tuple[str, list[str]] | None:
+    """#82: the install tree is a git clone, so the clone IS the integrity
+    manifest: tracked files at HEAD are the expected identity. Drift =
+    modified, deleted, or untracked files under the governance dirs. This
+    is DETECTION, not prevention (SPEC 6.12): the fleet can still write;
+    what it loses is the ability to grant itself new authority."""
+    head = subprocess.run(["git", "-C", str(f.root), "rev-parse", "--short", "HEAD"],
+                          capture_output=True, text=True)
+    if head.returncode != 0:
+        return None
+    out = subprocess.run(["git", "-C", str(f.root), "status", "--porcelain", "--",
+                          "lib", "bin", "templates"], capture_output=True, text=True)
+    entries = [ln[3:] for ln in out.stdout.splitlines() if ln.strip()]
+    return head.stdout.strip(), entries
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:

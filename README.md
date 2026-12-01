@@ -166,13 +166,16 @@ codic gate run e2e                # hash-verified before it may be quoted
 codic run --wake orchestrator -- make -j8 bench   # detached job, wakes by name
 codic run --wake orchestrator --ticket 7 --deadline 3600 -- make -j8 bench  # attributable, overdue wakes with the log tail
 codic jobs                        # running/finished jobs: exit, age, ticket, deadline
+codic window open gpu0 --ticket 7 --as orchestrator   # device admission bound to contract + governance (6.11)
+codic window close gpu0           # finalization is never refused, even mid-incident
+codic harness audit --remote origin   # install identity vs upstream (6.12); I22 refuses new authority on drift
 codic epoch status                # bounded orchestrator sessions (6.9); [epoch] config, off by default
 codic epoch rotate                # force a rotation: handoff is state, not memory
 codic ledger --title "window policy" --supersedes L4 --body "..."
 codic board && codic check        # publish + enforce; CI runs check on every push
 ```
 
-`codic check` enforces the twelve invariants (SPEC 7): budgets, citations,
+`codic check` enforces the twenty-two invariants (SPEC 7): budgets, citations,
 ledger append-only via prefix hash chain, ticket schema, gate pins, no
 pane-id/pid addressing anywhere (names are the contract, R2), verdicts on done
 tickets, no holdout predicate in any implementer-visible path, census equals
