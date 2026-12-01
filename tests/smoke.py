@@ -725,27 +725,27 @@ def main() -> int:
         codic(repo, "ticket", "new", "22", "--role", "implementer", "--title", "glob a",
               "--question", "Q22?", "--accept", "true", "--file", "src/**")
         codic(repo, "ticket", "new", "23", "--role", "implementer", "--title", "glob b",
-              "--question", "Q23?", "--accept", "true", "--file", "src/gpu/x.rs")
+              "--question", "Q23?", "--accept", "true", "--file", "src/engine/x.rs")
         codic(repo, "ticket", "move", "22", "doing")
         codic(repo, "ticket", "move", "23", "doing")
         r = codic(repo, "check", expect=1)
         expect_contains(r.stdout + r.stderr, "intersecting", "glob scope vs path collides")
         p22 = next((st / "queue" / "doing").glob("22-*.md"))
         p23 = next((st / "queue" / "doing").glob("23-*.md"))
-        p23.write_text(p23.read_text().replace("  - src/gpu/x.rs", "  - tools/x"))
+        p23.write_text(p23.read_text().replace("  - src/engine/x.rs", "  - tools/x"))
         for p in (p22, p23):
             p.write_text(p.read_text().replace("role: implementer",
-                                               "role: implementer\nresource: gpu-win-1"))
+                                               "role: implementer\nresource: win-1"))
         r = codic(repo, "check", expect=1)
         expect_contains(r.stdout + r.stderr, "exclusive windows",
                         "two workers on one resource fail")
-        p23.write_text(p23.read_text().replace("resource: gpu-win-1\n", "")
+        p23.write_text(p23.read_text().replace("resource: win-1\n", "")
                        .replace("role: implementer", "role: implementer\nblocked-by: [\"999\"]"))
         r = codic(repo, "check", expect=1)
         expect_contains(r.stdout + r.stderr, "no live state or archive",
                         "unknown blocked-by target fails I4")
         p23.write_text(p23.read_text().replace("blocked-by: [\"999\"]", "blocked-by: [\"22\"]"))
-        p22.write_text(p22.read_text().replace("resource: gpu-win-1\n", "")
+        p22.write_text(p22.read_text().replace("resource: win-1\n", "")
                        .replace("role: implementer", "role: implementer\nblocked-by: [\"23\"]"))
         r = codic(repo, "check", expect=1)
         expect_contains(r.stdout + r.stderr, "blocked-by cycle", "a blocked-by cycle fails I4")
@@ -892,14 +892,14 @@ def main() -> int:
             "class Stub:\n"
             "    name = 'stub'; interactive = True\n"
             "    def list_agents(self): return {'imp27': {'state': 'idle'}}\n"
-            "    def read(self, name, lines): return 'BLOCKED: gpu window held by 22'\n"
+            "    def read(self, name, lines): return 'BLOCKED: resource window held by 22'\n"
             "import codic.harness as Hh\n"
             "Hh.get = lambda f: Stub()\n"
             "f = Codic(Path(sys.argv[2]) / '.codic')\n"
             "cli.cmd_sweep(f, argparse.Namespace(lines=12))",
             libdir, str(repo)], capture_output=True, text=True)
-        expect_contains(r.stdout, "BLOCKED: gpu window", "sweep tails the silent slot")
-        codic(repo, "report", "27", "blocked", "gpu busy; waiting on window", "--as", "imp27")
+        expect_contains(r.stdout, "BLOCKED: resource window", "sweep tails the silent slot")
+        codic(repo, "report", "27", "blocked", "resource busy; waiting on window", "--as", "imp27")
         r = codic(repo, "sweep")
         expect_contains(r.stdout, "report landed", "sweep sees the blocked report")
         for p in list((st / "queue" / "doing").glob("27-*.md")) + \
@@ -1430,7 +1430,7 @@ def main() -> int:
         print("[31] blocked-loop hop cap (#65)")
         codic(repo, "ticket", "new", "43", "--role", "implementer", "--title", "stuck",
               "--question", "Q43?", "--accept", "true", "--file", "src/util.py")
-        r = codic(repo, "report", "43", "blocked", "gpu held by another fleet",
+        r = codic(repo, "report", "43", "blocked", "resource held by another ticket",
                   "--as", "impl-9")
         expect_contains(r.stdout, "block round 1", "the first block counts the round")
         r = codic(repo, "report", "43", "blocked", "still held", "--as", "impl-9")
@@ -1614,9 +1614,9 @@ def main() -> int:
 
         print("[35] ready-work liveness (#70)")
         codic(repo, "ticket", "new", "701", "--role", "implementer", "--title", "sitting idle",
-              "--question", "Q701?", "--resource", "gpu0")
+              "--question", "Q701?", "--resource", "rig-a")
         (st / "resources").mkdir(exist_ok=True)
-        (st / "resources" / "gpu0.open").write_text("999\n")
+        (st / "resources" / "rig-a.open").write_text("999\n")
         newest = max((p for p in (st / "dispatch").glob("*.md")),
                      key=lambda p: p.stat().st_mtime, default=None)
         old = 1600000000
@@ -1625,8 +1625,8 @@ def main() -> int:
         codic(repo, "board")
         board_text = (st / "queue" / "BOARD.md").read_text()
         expect_contains(board_text, "## idle capacity", "stalled ready work is named")
-        expect_contains(board_text, "resource gpu0 held by 999", "the blocker is exact")
-        (st / "resources" / "gpu0.open").unlink()
+        expect_contains(board_text, "resource rig-a held by 999", "the blocker is exact")
+        (st / "resources" / "rig-a.open").unlink()
         codic(repo, "board")
         expect_contains((st / "queue" / "BOARD.md").read_text(), "no blocker named",
                         "without the resource the board says nothing hides behind")
@@ -1637,6 +1637,11 @@ def main() -> int:
             FAILURES.append("recent dispatch must suppress the liveness block")
         codic(repo, "ticket", "move", "701", "done")
         (st / "evidence" / "701").mkdir(exist_ok=True)
+        # #91: 701 declared a resource, so done requires the window evidence
+        # directory - generalized I7 keys on the declaration, not the name
+        (st / "evidence" / "701" / "window").mkdir(exist_ok=True)
+        (st / "evidence" / "701" / "window" / "record.md").write_text(
+            "rig-a held 2026-11-30T00:00:00Z -> 2026-11-30T01:00:00Z; holder 999\n")
         (st / "evidence" / "701" / "verdict.md").write_text(
             f"accept\n\ncommit: {harness_sha}\nmodel: gpt-5.2\n\nnone.\n")
         codic(repo, "board")
@@ -1722,34 +1727,34 @@ def main() -> int:
 
         print("[38] window admission (#79)")
         codic(repo, "ticket", "new", "790", "--role", "implementer", "--title", "device work",
-              "--question", "Q790?", "--accept", "true", "--resource", "gpu0")
-        r = codic(repo, "window", "open", "gpu0", "--ticket", "790", "--as", "orchestrator",
+              "--question", "Q790?", "--accept", "true", "--resource", "rig-a")
+        r = codic(repo, "window", "open", "rig-a", "--ticket", "790", "--as", "orchestrator",
                   expect=1)
-        expect_contains(r.stderr, "doing/gpu", "queued work cannot hold a window")
+        expect_contains(r.stderr, "doing/held", "queued work cannot hold a window")
         codic(repo, "ticket", "move", "790", "doing")
-        r = codic(repo, "window", "open", "gpu7", "--ticket", "790", expect=1)
-        expect_contains(r.stderr, "declares resource 'gpu0'",
+        r = codic(repo, "window", "open", "rig-b", "--ticket", "790", expect=1)
+        expect_contains(r.stderr, "declares resource 'rig-a'",
                         "admission binds the ticket's declared device")
-        r = codic(repo, "window", "open", "gpu0", "--ticket", "790", "--as", "orchestrator")
+        r = codic(repo, "window", "open", "rig-a", "--ticket", "790", "--as", "orchestrator")
         expect_contains(r.stdout, "admitted ticket 790", "admission binds contract and revisions")
-        marker = json.loads((st / "resources" / "gpu0.open").read_text())
+        marker = json.loads((st / "resources" / "rig-a.open").read_text())
         if not (marker.get("ticket") == "790" and len(marker.get("contract-sha", "")) == 64
                 and marker.get("law")):
             FAILURES.append(f"marker binding incomplete: {marker}")
-        r = codic(repo, "window", "open", "gpu0", "--ticket", "790", expect=1)
+        r = codic(repo, "window", "open", "rig-a", "--ticket", "790", expect=1)
         expect_contains(r.stderr, "already exists", "double admission to a held device fails")
         p790 = next((st / "queue" / "doing").glob("790-*.md"))
         p790.write_text(p790.read_text().replace("Q790?", "Q790 changed mid-window?"))
         r = codic(repo, "check", expect=1)
         expect_contains(r.stdout, "I21", "contract drift inside a window fails check")
         expect_contains(r.stdout, "nobody admitted", "the failure names the incident")
-        codic(repo, "window", "close", "gpu0")
+        codic(repo, "window", "close", "rig-a")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "closing the window clears the drift failure")
-        (st / "resources" / "gpu0.open").write_text("999\n")
+        (st / "resources" / "rig-a.open").write_text("999\n")
         r = codic(repo, "check")
         expect_contains(r.stdout, "unbound marker", "legacy markers warn, not fail")
-        (st / "resources" / "gpu0.open").unlink()
+        (st / "resources" / "rig-a.open").unlink()
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the window fixtures")
 
@@ -1765,7 +1770,7 @@ def main() -> int:
         r = codic(repo, "ticket", "new", "820", "--role", "implementer", "--title", "self-patch",
                   "--question", "Q820?", "--accept", "true", "--as", "orchestrator", expect=1)
         expect_contains(r.stderr, "does not edit", "new tickets refused while drifted")
-        r = codic(repo, "window", "open", "gpu0", "--ticket", "790", "--as", "orchestrator",
+        r = codic(repo, "window", "open", "rig-a", "--ticket", "790", "--as", "orchestrator",
                   expect=1)
         expect_contains(r.stderr, "cannot admit work", "admission refused while drifted")
         r = codic(repo, "report", "790", "blocked", "integrity incident; holding",

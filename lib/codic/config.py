@@ -18,7 +18,7 @@ ROLES = ("orchestrator", "architect", "implementer", "reviewer", "approver", "su
 # at load: declaring a new role is one table, not a restatement of every key
 # (issue #4). prefix defaults to the role name.
 ROLE_DEFAULTS = {"count": 1, "agent": "", "model": "", "args": [], "skill_budget": 1500}
-STATE_DIRS = ("ready", "doing", "review", "reviewed", "gpu", "blocked", "done")
+STATE_DIRS = ("ready", "doing", "review", "reviewed", "held", "blocked", "done")
 
 # Budgets are law (SPEC 4.2): not configurable per repo. Only the token
 # estimate divisor is tunable for non-English repos.

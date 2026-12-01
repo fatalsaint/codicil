@@ -241,7 +241,7 @@ lives in; the board is derived from directories and never edited by hand.
 
 ### 5.3 Tickets (L2)
 
-One file per ticket, in a state directory (`ready/ doing/ review/ reviewed/ gpu/
+One file per ticket, in a state directory (`ready/ doing/ review/ reviewed/ held/
 blocked/ done/`). Moving the file is the only state transition. Retired tickets
 move to `archive/`, outside `queue/`: never rendered, never enforced, but its
 ids stay spent forever (I4). Frontmatter is
@@ -258,9 +258,9 @@ attempts: 0                  # machine-managed: reject rounds (I19), reset by an
 reviews: 0                   # machine-managed: verdict count, orders verdict files
 blocks: 0                    # machine-managed: blocked rounds (6.6), reset by done or an answered escalation
 files:                       # write scope; exceeding it is a review rejection
-  - src/gpu/block.rs
+  - src/engine/block.rs
 deferred_files:              # paths deliberately left to another ticket (I13);
-  - src/gpu/arena.rs (since 2026-11-16: ticket 62 owns it)
+  - src/engine/arena.rs (since 2026-11-16: ticket 62 owns it)
 question: >                  # one line, appears verbatim on the board
   Does the per-token parity path match FP32 reference logits after the FP16 arena change?
 acceptance:                  # machine-checkable checks, see 5.6 for what must NOT go here
@@ -404,8 +404,8 @@ ready -> doing        orchestrator admits; worktree exists; gate label warm
 doing -> review       implementer files evidence, never moves the file itself;
                       reviewer or orchestrator moves it after evidence lands
 review -> reviewed    reviewer's written verdict (accept or reject + findings)
-reviewed -> gpu|done  approver moves; gpu only if the ticket declares resource: gpu
-gpu -> done           evidence passes the frozen gate or the ticket's acceptance
+reviewed -> held|done approver moves; held only if the ticket declares resource:
+held -> done          evidence passes the frozen gate or the ticket's acceptance
 any -> blocked        with a ledger entry naming what unblocks it
 done -> (archived)    law and ledger keep the residue; the tree stays small
 ```
@@ -443,8 +443,8 @@ scarce exclusive resource (GPU, staging environment, paid API quota, license sea
 - A step that ran and returned nonzero is a result, not a lost window. Lost-device
   and negative-result get different exit codes and different log lines. Conflating
   them is how a correct negative result gets retried into the ground.
-- Workers never touch the resource. They file a request in the `gpu/`-equivalent
-  directory; the orchestrator runs windows.
+- Workers never touch the resource. They file a request; the orchestrator admits
+  work to the resource through a window (6.11).
 
 ### 6.5 Wake and addressing
 
@@ -651,7 +651,7 @@ Admission to an exclusive resource (a device window) is a command, not a
 hand-written marker. `codic window open <res> --ticket <id> --as <slot>`
 does three things in one step: it fences the slot (a retired epoch has no
 admission authority, 6.9); it verifies the ticket declares that resource
-and sits in flight (`doing`/`gpu`); and it runs the governance check *at
+and sits in flight (`doing`/`held`); and it runs the governance check *at
 the admission moment* — a check performed "earlier, probably still true"
 is the check-to-use race that admitted a window into renewed pin failures.
 The marker binds holder, ticket, contract sha, and the Law/ledger
@@ -670,7 +670,7 @@ are the expected identity, and I22 fails when `lib/`, `bin/`, or
 `templates/` drift from it. The boundary is **detection, not prevention**
 - the fleet keeps filesystem write; what drift costs is authority. While
 the tree drifts, consequential operations - dispatch, verdict, merge,
-window admission, ticket creation, done/gpu moves - are refused, because
+window admission, ticket creation, done/held moves - are refused, because
 each grants new authority or releases a constraint. Finalization is never
 refused: report, answer, ask, window close, and epoch rotate stay
 available, so an integrity failure mid-flight strands neither work nor a
@@ -699,8 +699,8 @@ Machine-checkable. `codic check` (8) enforces all of them.
       window holders).
 - I5  Every frozen gate matches its pin.
 - I6  No script or dispatch template addresses an agent by pane id or pid.
-- I7  Every `done` ticket has a reviewer verdict and, if `resource: gpu`, a
-      window evidence directory.
+- I7  Every `done` ticket has a reviewer verdict and, any declared `resource:`, a
+      window evidence directory (6.11).
 - I8  No implementer-visible path contains a holdout predicate: ticket read
       paths, the ledger, and the dispatch templates are all grepped against
       `scenarios/`. The ledger check applies to entries appended after a
@@ -708,7 +708,7 @@ Machine-checkable. `codic check` (8) enforces all of them.
 - I9  Census counts equal directory counts.
 - I10 Every roster name resolves through the harness, every running
       detached job and armed watchdog has a wake registration whose target
-      resolves, and no working ticket (`doing`, `gpu`) is claimed by a slot
+      resolves, and no working ticket (`doing`, `held`) is claimed by a slot
       that does not resolve — a stranded claim is work held by a ghost, and
       check names the epoch so the re-dispatch decision is explicit.
 - I11 Dispatch templates are generated from ticket frontmatter, within budget,
@@ -724,7 +724,7 @@ Machine-checkable. `codic check` (8) enforces all of them.
       (`deferred_files:`); deferred paths are not in-flight. The deferral is a
       promise with paperwork: each entry carries `(since <date>: <unblock
       condition>)`, and a path listed in both `files` and `deferred_files` is
-      a contradiction. Both warn. Two working tickets (`doing` or `gpu`) must
+      a contradiction. Both warn. Two working tickets (`doing` or `held`) must
       not declare the same `resource:` — an exclusive window takes one writer.
       And a working ticket must not scope onto the fleet's own exam: gates or
       scenarios under `files:` fail — a builder that can edit its own defect

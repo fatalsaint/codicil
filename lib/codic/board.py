@@ -14,13 +14,13 @@ from . import state as S
 from . import ticket as T
 from .config import BUDGET_BOARD, BUDGET_CENSUS, STATE_DIRS
 
-STATE_ORDER = ("doing", "gpu", "review", "reviewed", "ready", "blocked", "done")
+STATE_ORDER = ("doing", "held", "review", "reviewed", "ready", "blocked", "done")
 
 # The board budgets the ACTIVE fleet (issue #10): done tickets collapse to a
 # count line so cumulative history can never starve the working set. Callers
 # pass render_states per call, or swap this module global; the default is
 # read at call time (issue #13), so both work.
-RENDER_STATES = ("doing", "gpu", "review", "reviewed", "ready", "blocked")
+RENDER_STATES = ("doing", "held", "review", "reviewed", "ready", "blocked")
 
 
 def _age_days(path: Path) -> int:
@@ -168,9 +168,9 @@ def build_board(f, tickets: list[dict], render_states: tuple | None = None) -> s
 
 
 def _critical_path(tickets: list[dict]) -> list[str]:
-    """One line per active (doing/gpu/review) ticket, with its unmet blockers."""
+    """One line per active (doing/held/review) ticket, with its unmet blockers."""
     by_id = {t["id"]: t for t in tickets}
-    active = [t for t in tickets if t["_state"] in ("doing", "gpu", "review")]
+    active = [t for t in tickets if t["_state"] in ("doing", "held", "review")]
     active.sort(key=lambda t: (t["_state"] != "doing", -_age_days(Path(t["_path"]))))
     out = []
     for t in active[:8]:
