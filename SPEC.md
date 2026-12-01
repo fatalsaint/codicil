@@ -681,6 +681,23 @@ which the fleet's own clone cannot rewrite. Filesystem immutability
 (chattr, read-only mounts) is opportunistic hardening where the host
 supports it; it is not the mechanism.
 
+### 6.13 Burn budgets
+
+Sessions are the fleet's scarcest resource, and the demonstrated failure
+is paying for the same investigation twice: a ticket stalls, a successor
+ticket (or a reworded contract) starts the same work on a fresh counter.
+Burn is therefore inherited. Every dispatch increments the ticket's
+`burn`; the budget is computed over the **package** — the transitive
+closure of `parent:` edges — so siblings share it and a successor starts
+already in the lineage's debt. `blocked-by` does not inherit: dependency
+is not lineage. Contract changes, new tickets, and raised asks never
+refill the meter; only an answered burn-budget ask does, as a recorded
+grant that raises the ceiling without erasing the history. Exhaustion
+freezes dispatch **within the package** and raises one ask at the root;
+unrelated packages keep running. The check and the increment share one
+lock, so concurrent dispatches cannot collectively overcommit. Parent
+edges must resolve and stay acyclic (I23) — the rollup walks them.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.
@@ -779,6 +796,10 @@ Machine-checkable. `codic check` (8) enforces all of them.
       `lib/`, `bin/`, or `templates/` fails — the code enforcing the rules
       is not the code that was shipped — and consequential operations are
       refused until the tree is restored or the change lands upstream.
+- I23 Every `parent:` reference resolves to a ticket in a state directory
+      and the parent chain is acyclic — the lineage budget is computed by
+      walking it, so a dangling or looping edge makes the freeze unresolvable
+      (6.13).
 
 ## 8. `codic check`
 

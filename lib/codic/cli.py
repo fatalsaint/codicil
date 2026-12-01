@@ -380,6 +380,89 @@ def cmd_law(f: Codic, a) -> int:
 
 
 # ----------------------------------------------------------- tickets ----
+def _burn_ask(f: Codic, root: str, spent: int, budget: int) -> None:
+    """One open burn-budget ask per package: the freeze is a question to the
+    maintainer, not a silent stall. Deduped like the blocked-loop ask."""
+    d = f.asks_dir
+    for ap in sorted(d.glob(f"*-{root}.md")) if d.exists() else []:
+        atext = ap.read_text(errors="replace")
+        if ("status: open" in atext and "topic: burn-budget" in atext
+                and f"package {root}" in atext):
+            return
+    try:
+        rp = _find_ticket(f, root)
+    except SystemExit:
+        return
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{time.time_ns() % 1_000_000:06d}"
+    S.atomic_write(d / f"{ts}-{root}.md", "\n".join([
+        "---", "status: open", "topic: burn-budget", f"ticket: {root}",
+        "asked-by: codic", f"asked: {S.now_utc()}", "---", "",
+        f"package {root} has spent {spent} dispatches (budget {budget}).",
+        "The lineage keeps hitting the same wall through new tickets and new",
+        "contracts. Answer to authorize one more budget (grant), or close the",
+        "package and re-scope the investigation.", "",
+        "recommend: close the package", "options: [\"grant one more budget\", \"close the package\"]",
+        "",
+    ]) + "\n")
+
+
+def _package_burn(f: Codic, tid: str) -> tuple[str, int, int]:
+    """#83: burn is a computed rollup over the package - the transitive
+    closure of parent edges. Siblings share the budget; blocked-by does NOT
+    inherit. Computed at dispatch time from current state, so reparenting
+    moves a ticket's recorded burn with it and a successor ticket starts
+    with the lineage's history already spent. Returns (root, rollup, grant)."""
+    tickets, _ = T.all_tickets(f.queue)
+    by_id = {str(t["id"]): t for t in tickets}
+    if tid not in by_id:
+        return tid, 0, 0
+    seen, cur = {tid}, tid
+    while True:
+        par = str(by_id[cur].get("parent") or "").strip()
+        if not par:
+            break
+        if par in seen:
+            sys.exit(f"ticket {tid}: parent chain contains a cycle at {par}; "
+                     "the lineage budget is unresolvable (I23)")
+        if par not in by_id:
+            sys.exit(f"ticket {tid}: parent {par} does not exist in any state "
+                     "directory (I23)")
+        seen.add(par)
+        cur = par
+    root = cur
+    members = [root] + [str(t["id"]) for t in tickets if _has_root(t, by_id)]
+    # burn = the number of dispatches in the package, read from each
+    # member's evidence log. The frontmatter counter is display-only: a
+    # verdict-pinned ticket's bytes cannot be rewritten (#78), so the log
+    # is the source that is always written. Returns (root, rollup, grant).
+    rollup = 0
+    for m in members:
+        dlog = f.evidence_dir / m / "dispatches.log"
+        if dlog.exists():
+            rollup += sum(1 for ln in dlog.read_text(errors="replace").splitlines()
+                          if " sha256=" in ln)
+    grant = 0
+    gp = f.state / "burn" / f"{root}.grant"
+    if gp.exists():
+        try:
+            grant = int(gp.read_text().strip() or 0)
+        except ValueError:
+            pass
+    return root, rollup, grant
+
+
+def _has_root(t: dict, by_id: dict) -> bool:
+    seen, cur = {str(t["id"])}, str(t["id"])
+    while True:
+        par = str(by_id[cur].get("parent") or "").strip()
+        if not par or par in seen or par not in by_id:
+            return False
+        if not str(by_id[par].get("parent") or "").strip():
+            return True
+        seen.add(par)
+        cur = par
+
+
 def _find_ticket(f: Codic, tid: str) -> Path:
     for d in STATE_DIRS:
         for p in (f.queue / d).glob(f"{tid}-*.md"):
@@ -413,6 +496,9 @@ def cmd_ticket(f: Codic, a) -> int:
         if a.file: fm["files"] = a.file
         if a.accept: fm["acceptance"] = a.accept
         if a.blocked_by: fm["blocked-by"] = [b.strip() for b in a.blocked_by.split(",")]
+        if a.parent:
+            _find_ticket(f, a.parent)  # parent must exist; I23 keeps it true
+            fm["parent"] = a.parent
         if a.scenario: fm["scenarios"] = a.scenario
         if a.defer: fm["deferred_files"] = a.defer
         body = a.body or "## Contract\n\n<the complete contract: what to change, how it is\n" \
@@ -719,6 +805,35 @@ def cmd_dispatch(f: Codic, a) -> int:
                  "re-dispatch would pay for another session to hit the same wall. "
                  "Change the contract (question/acceptance/files) or answer the "
                  "blocked-loop ask to release the gate (6.6).")
+    # #83: the package pays for its own investigation. Burn is the number of
+    # sessions the parent closure has already spent; a successor ticket or a
+    # contract change does not refill it. The check and the increment share
+    # one lock so concurrent dispatches cannot collectively overcommit.
+    import fcntl
+    lock = f.state / "dispatch.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock, "w")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    try:
+        root, spent, grant = _package_burn(f, str(t["id"]))
+        budget = int(f.cfg["burn"]["package"]) + grant
+        if spent >= budget:
+            _burn_ask(f, root, spent, budget)
+            sys.exit(f"package {root} has spent {spent} dispatches (budget {budget}"
+                     + (f", {grant} granted" if grant else "") + f"): ticket {t['id']}"
+                     " would pay for another session on an investigation the "
+                     "lineage has already funded. Answer the burn-budget ask to "
+                     "authorize more, or close the package (6.13).")
+        fm, tb = T.split(p)
+        # #78's rule applies here too: a verdict pins these exact bytes;
+        # the burn counter rides in the dispatch record instead (#83) -
+        # evidence/<id>/dispatches.log carries the full audit trail either way
+        if not _verdict_pins(f, str(t["id"]), p.read_bytes()):
+            fm["burn"] = int(str(fm.get("burn") or 0)) + 1
+            S.atomic_write(p, T.render(fm, tb))
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
     if a.send:
         H.validate_name(a.send)
         if not a.fresh:
@@ -751,7 +866,8 @@ def cmd_dispatch(f: Codic, a) -> int:
     ev.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(text.encode()).hexdigest()[:16]
     with open(ev / "dispatches.log", "a") as fh:
-        fh.write(f"{S.now_utc()} {a.send or 'file'} sha256={digest}\n")
+        fh.write(f"{S.now_utc()} {a.send or 'file'} sha256={digest}"
+                 f" burn={int(str(t.get('burn') or 0)) + 1}\n")
     print(text)
     print(f"[saved {out.relative_to(f.root)}] sha256={digest} recorded in evidence/{a.id}/dispatches.log]")
     if a.send:
@@ -1524,6 +1640,19 @@ def cmd_answer(f: Codic, a) -> int:
                 tfm.pop("block-contract", None)
                 S.atomic_write(tp, T.render(tfm, ttb))
                 released = f"; ticket {ticket_v} released from the blocked-loop gate"
+    # #83: answering a burn-budget ask is the authorized disposition - the
+    # grant raises the package ceiling by one budget. Burn itself is never
+    # reset: the history of what the lineage cost stays on the record.
+    if topic_v == "burn-budget" and ticket_v:
+        gp = f.state / "burn" / f"{ticket_v}.grant"
+        gp.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            cur = int(gp.read_text().strip() or 0)
+        except (ValueError, OSError):
+            cur = 0
+        gp.write_text(str(cur + int(f.cfg["burn"]["package"])) + "\n")
+        released = (f"; package {ticket_v} granted {f.cfg['burn']['package']} more "
+                    "dispatches (burn history kept)")
     print(f"answered {p.stem}, ledger [{lid}]"
           + (" [overrode recommendation]" if overridden else "")
           + released
@@ -1923,6 +2052,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--file", action="append")
     s.add_argument("--accept", action="append")
     s.add_argument("--blocked-by")
+    s.add_argument("--parent", default="", metavar="ID",
+                   help="lineage root for the inherited burn budget (6.13)")
     s.add_argument("--scenario", action="append")
     s.add_argument("--defer", action="append",
                    help="path this ticket deliberately leaves to another ticket; "

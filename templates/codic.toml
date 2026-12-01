@@ -42,6 +42,13 @@ max_age_secs = 86400         # 0 = no age limit
 max_wakes = 60               # 0 = no wake limit
 mode = "rotate"              # directive | rotate
 
+# Lineage burn budgets (SPEC 6.13): dispatches are paid for by the package -
+# the transitive closure of parent: edges - so a successor ticket cannot
+# restart a stalled investigation on a fresh counter. Exhaustion freezes the
+# package and raises one ask; an answer grants more, never erases history.
+[burn]
+package = 12                 # dispatches per package before the freeze
+
 # Launchers. model_flag "" means the model is not passed on the command line
 # (the agent reads its own config). herdr_kind "" means herdr cannot recognize
 # the agent: it is launched as a plain pane command, without lifecycle states.

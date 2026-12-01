@@ -643,6 +643,25 @@ def run_check(f, backend) -> int:
                             f"({str(bound['law'])[:12]} -> {_rev_now['law'][:12]}); "
                             "re-check the window against the new Law")
 
+    # I23 (#83): parent edges carry the burn budget, so they must resolve
+    # and must not loop - a dangling parent hides a package's history and a
+    # cycle makes the budget unresolvable
+    _ids23 = {str(t["id"]) for t in tickets}
+    _byp23 = {str(t["id"]): str(t.get("parent") or "").strip() for t in tickets}
+    for tid23, par23 in sorted(_byp23.items()):
+        if par23 and par23 not in _ids23:
+            fail("I23", f"ticket {tid23} declares parent {par23!r} which does not "
+                        "exist in any state directory (6.13)")
+    for tid23 in sorted(_byp23):
+        seen23, cur23 = {tid23}, tid23
+        while _byp23.get(cur23):
+            cur23 = _byp23[cur23]
+            if cur23 in seen23:
+                fail("I23", f"ticket {tid23} sits on a parent cycle through "
+                            f"{cur23}; the lineage budget never terminates (6.13)")
+                break
+            seen23.add(cur23)
+
     # I22 (#82): the fleet does not edit its own governance. The install
     # clone's HEAD is the expected identity; drift under lib/bin/templates
     # means the code enforcing the rules is not the code that was shipped.

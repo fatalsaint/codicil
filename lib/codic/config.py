@@ -62,6 +62,14 @@ DEFAULTS: dict = {
         "after_secs": 1800,              # 30 min: wake the watcher if no report landed
         "wake": "",                      # who the watchdog wakes; empty -> orchestrator slot
     },
+    # #83: sessions spent on a lineage. Burn accumulates per dispatch and is
+    # inherited through parent edges, so a successor ticket cannot restart a
+    # dead investigation on a fresh counter. The budget is per package (the
+    # parent closure), computed at dispatch; exhaustion freezes the package
+    # and raises one ask, never unrelated work.
+    "burn": {
+        "package": 12,                   # dispatches per package before the freeze
+    },
     "llm": {
         "model": "",                   # global default model; per-role overrides win
         "env": {},                     # extra env vars for launched agent processes
