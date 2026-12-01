@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 from . import board as B
@@ -388,6 +389,10 @@ def cmd_ledger(f: Codic, a) -> int:
 
 
 def cmd_law(f: Codic, a) -> int:
+    if a.action == "audit":
+        return cmd_law_audit(f, a)
+    if not a.owner or not a.cite or not a.text:
+        sys.exit("codic law add needs --owner, --cite, and --text")
     line = S.law_add(f, a.owner, a.cite, a.text, force=a.force)
     print(line)
     print("remember: superseded rulings go to the ledger (SPEC 6.3), nothing stale stays in Law")
@@ -2083,6 +2088,60 @@ def cmd_harness(f: Codic, a) -> int:
     return 0 if not drift[1] else 1
 
 
+# ------------------------------------------------------------- law audit ----
+ENFORCE_CLASSES = ("mechanical", "review", "maintainer", "advisory", "none")
+
+
+def cmd_law_audit(f: Codic, a) -> int:
+    """#89: make enforcement relationships visible. state/gates/laws.toml
+    maps each Law line to an enforcement class; judgment-dependent lines
+    stay binding via the review class - nothing is auto-demoted. The audit
+    reports unmapped lines and stale mechanism citations."""
+    lines = S.law_lines(f)
+    mapped = {}
+    mp = f.gates_dir / "laws.toml"
+    if mp.exists():
+        mapped = tomllib.loads(mp.read_text())
+    problems = []
+    counts = {c: 0 for c in ENFORCE_CLASSES}
+    rule_src = (f.root / "lib" / "codic" / "check.py").read_text(errors="replace")
+    for ll in lines:
+        cite = ll["cite"]
+        if not ll.get("ok_shape"):
+            continue
+        entry = mapped.get(cite)
+        if entry is None:
+            problems.append(f"{cite}: no enforcement mapping - classify it "
+                            "(mechanical|review|maintainer|advisory|none) in state/gates/laws.toml")
+            continue
+        cls = entry.get("class", "")
+        if cls not in ENFORCE_CLASSES:
+            problems.append(f"{cite}: unknown class {cls!r} (known: {', '.join(ENFORCE_CLASSES)})")
+            continue
+        counts[cls] += 1
+        if cls == "mechanical":
+            rule = str(entry.get("rule", ""))
+            if not rule:
+                problems.append(f"{cite}: mechanical class requires rule = \"I<n>\"")
+            elif f'"{rule}"' not in rule_src:
+                problems.append(f"{cite}: cites {rule} which no longer exists in check - "
+                                "the Law is enforced by nothing")
+        elif cls == "review":
+            if not str(entry.get("mechanism", "")).strip():
+                problems.append(f"{cite}: review class must name its mechanism "
+                                "(e.g. verdict ladder, I19 reject cap)")
+    unmapped_extra = sorted(set(mapped) - {ll["cite"] for ll in lines if ll.get("ok_shape")})
+    for cite in unmapped_extra:
+        problems.append(f"{cite}: mapping exists but the Law line is gone; drop the entry")
+    print(f"law audit: {sum(counts.values())} mapped "
+          + ", ".join(f"{c}={counts[c]}" for c in ENFORCE_CLASSES if counts[c]))
+    for p in problems:
+        print(f"  AUDIT {p}")
+    if not problems and lines:
+        print("law audit: every line classified, every mechanism exists")
+    return 1 if problems else 0
+
+
 # ------------------------------------------------------------ config ----
 def cmd_config(f: Codic, a) -> int:
     print(json.dumps(f.cfg, indent=1))
@@ -2139,11 +2198,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--body", default="")
     s.add_argument("--supersedes")
 
-    s = sub.add_parser("law", help="append a law line with shape enforcement")
-    s.add_argument("action", choices=("add",))
-    s.add_argument("--owner", required=True, choices=("maintainer", "orchestrator"))
-    s.add_argument("--cite", required=True)
-    s.add_argument("--text", required=True)
+    s = sub.add_parser("law", help="append a law line with shape enforcement; audit maps enforcement")
+    s.add_argument("action", choices=("add", "audit"))
+    s.add_argument("--owner", choices=("maintainer", "orchestrator"),
+                   help="required for add")
+    s.add_argument("--cite", help="required for add")
+    s.add_argument("--text", default="", help="required for add")
     s.add_argument("--force", action="store_true")
 
     s = sub.add_parser("ticket", help="ticket lifecycle helpers")
