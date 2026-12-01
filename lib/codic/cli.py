@@ -228,6 +228,20 @@ def cmd_status(f: Codic, a) -> int:
                 j = json.loads(w.read_text())
                 print(f"  {w.stem}: wakes {j['wake']} — {j.get('label') or j['cmd']}"
                       + (f" (ticket {j['ticket']})" if j.get("ticket") else ""))
+        # #86: a job that finished while its wake could not be delivered is
+        # authoritative in the result file; surface it so a successor sees
+        # the completion without having to remember to ask
+        unack = [w for w in sorted(f.runs_dir.glob("*.result"))
+                 if not (f.runs_dir / (w.stem + ".delivered")).exists()]
+        if unack:
+            print("\njobs finished, wake undelivered:")
+            for rj in unack:
+                try:
+                    res = json.loads(rj.read_text())
+                except Exception:
+                    res = {}
+                print(f"  {rj.stem}: exit={res.get('exit', '?')} at {res.get('finished', '?')}"
+                      f" — run `codic jobs`")
     return 0
 
 
@@ -1492,6 +1506,13 @@ def _epoch_manifest(f: Codic, role: str, name: str) -> str:
     jobs = [rf.stem for rf in sorted(f.runs_dir.glob("*.wake"))
             if not (f.runs_dir / f"{rf.stem}.result").exists()] if f.runs_dir.exists() else []
     parts.append("running jobs: " + (", ".join(jobs) if jobs else "none"))
+    # #86: finished-but-undelivered jobs ride the boot manifest too - the
+    # successor sees the completion without remembering to ask
+    unack = [rf.stem for rf in sorted(f.runs_dir.glob("*.result"))
+             if not (f.runs_dir / f"{rf.stem}.delivered").exists()] if f.runs_dir.exists() else []
+    if unack:
+        parts.append("jobs finished, wake undelivered: " + ", ".join(unack)
+                     + " — run `codic jobs`")
     asks = [p.name for p in sorted(f.asks_dir.glob("*.md"))
             if "status: open" in p.read_text(errors="replace")] if f.asks_dir.exists() else []
     parts.append("open asks: " + (", ".join(asks) if asks else "none"))
@@ -1877,6 +1898,12 @@ def cmd_wakeup(f: Codic, a) -> int:
             f"evidence {f.runs_dir.name}/{a.job}.log")
     try:
         sfx = deliver_wake(f, H.get(f), reg["wake"], line)
+        # #86: delivery gets its own marker. The result is the durable
+        # record; the marker says the notification landed. No marker =
+        # finished-but-unacknowledged, surfaced at boot and on the board.
+        # deliver_wake raises SystemExit when the pane cannot be reached,
+        # so the marker is written only on real delivery.
+        (f.runs_dir / f"{a.job}.delivered").write_text(S.now_utc() + "\n")
         print(f"woke {reg['wake']}: {line}" + sfx)
     except SystemExit as e:
         print(f"wake failed ({e}); result file stands — the agent reads it on boot (6.5)")
@@ -1905,8 +1932,9 @@ def cmd_jobs(f: Codic, a) -> int:
                 res = json.loads(rf.read_text())
             except Exception:
                 res = {}
+            ack = "" if (f.runs_dir / f"{job}.delivered").exists() else " [wake undelivered]"
             print(f"{job} finished exit={res.get('exit', '?')} "
-                  f"at {res.get('finished', '?')} wake={reg.get('wake', '?')}{tick}")
+                  f"at {res.get('finished', '?')} wake={reg.get('wake', '?')}{tick}{ack}")
             continue
         line = (f"{job} running age {int(now - wf.stat().st_mtime)}s "
                 f"wake={reg.get('wake', '?')} "

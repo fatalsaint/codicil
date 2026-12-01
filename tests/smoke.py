@@ -1766,6 +1766,43 @@ def main() -> int:
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the job fixtures")
 
+        print("[43] job completion reconciliation (#86)")
+        # durable completion survives a lost wake: result without delivered
+        (st / "runs" / "j902.wake").write_text(json.dumps(
+            {"wake": "orchestrator", "cmd": "ritual", "label": "device ritual",
+             "started": "2026-12-01T00:00:00Z", "ticket": "701", "deadline": 0}) + "\n")
+        (st / "runs" / "j902.result").write_text(json.dumps(
+            {"exit": 3, "finished": "2026-12-01T00:09:00Z", "wake": "orchestrator"}) + "\n")
+        r = codic(repo, "jobs")
+        expect_contains(r.stdout, "j902 finished exit=3",
+                        "completion is authoritative without delivery")
+        expect_contains(r.stdout, "wake undelivered", "the missing notification is named")
+        r = codic(repo, "status")
+        expect_contains(r.stdout, "j902: exit=3", "status surfaces the unacknowledged job")
+        r = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli as C\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "m = C._epoch_manifest(f, 'orchestrator', 'orchestrator')\n"
+            "assert 'j902' in m, m[-400:]\n"
+            "print('manifest ok')",
+            libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "manifest ok", "a rotated successor boots seeing the completion")
+        if r.returncode != 0:
+            FAILURES.append(f"job manifest python test: {r.stderr[-300:]}")
+        # the none backend cannot prompt: the wake fails, the result stands,
+        # and no delivered marker is written - the job stays unacknowledged
+        r = codic(repo, "_wakeup", "j902")
+        expect_contains(r.stdout, "wake failed", "a lost wake leaves the result standing")
+        if (st / "runs" / "j902.delivered").exists():
+            FAILURES.append("failed delivery must not mark the wake delivered")
+        for suf in ("wake", "result"):
+            (st / "runs" / f"j902.{suf}").unlink(missing_ok=True)
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the reconciliation fixtures")
+
         print("[37] typed counters, idempotent reports, pin safety (#77, #78)")
         r = subprocess.run([sys.executable, "-c",
             "import sys; sys.path.insert(0, sys.argv[1])\n"
