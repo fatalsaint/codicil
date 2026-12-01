@@ -732,6 +732,22 @@ projects define roles and grant them authorities. A refusal names the
 missing authority and the grant list, at the same boundary the fence
 uses: the refusal is the mechanism.
 
+### 6.15 Advancement evidence
+
+Landed tickets are not progress: a fleet can land dozens of tickets
+without moving an objective. Codicil does not judge what advancement
+means — the project does — but it refuses to let an objective go quiet
+without anyone noticing. An advancement event is an accept verdict that
+names the objective it advances (`codic verdict --advance N`); the
+verdict is the event's provenance, so an agent's unsupported declaration
+is not evidence and cannot reset the clock. The event id is the verdict's
+content hash: republishing the same evidence is a no-op, never new
+progress. `check` (I24) verifies each event's verdict actually exists and
+carries the claimed commit — forged or stale events warn and do not
+count — and when an objective has no valid event within the configured
+window, one scoped ask is raised for that objective alone. Codicil
+detects absence; interpretation stays with the project.
+
 ## 7. Invariants
 
 Machine-checkable. `codic check` (8) enforces all of them.
@@ -834,6 +850,9 @@ Machine-checkable. `codic check` (8) enforces all of them.
       and the parent chain is acyclic — the lineage budget is computed by
       walking it, so a dangling or looping edge makes the freeze unresolvable
       (6.13).
+- I24 Every objective has a verdict-backed advancement event within the
+      project's window (6.15); absence warns and raises one scoped ask.
+      Events without a real verdict behind them are not evidence.
 
 ## 8. `codic check`
 

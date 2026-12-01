@@ -73,6 +73,12 @@ DEFAULTS: dict = {
     "burn": {
         "package": 12,                   # dispatches per package before the freeze
     },
+    # #88: absence of advancement evidence per objective, in days. Codicil
+    # detects the absence and raises one scoped ask; the project decides
+    # what advancement means and interprets the gap. 0 disables.
+    "progress": {
+        "window_days": 14,
+    },
     "llm": {
         "model": "",                   # global default model; per-role overrides win
         "env": {},                     # extra env vars for launched agent processes
