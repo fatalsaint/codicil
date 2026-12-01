@@ -658,6 +658,13 @@ requires every dispatch to name the objective it advances; work that only
 unblocks other work says so. An empty block is rendered as empty on
 purpose: an unstated objective is a finding, not a default.
 
+The board renders **objective coverage** (#87): for each objective, the
+tickets pointing at it, as active / ready / blocked / none. Coverage is
+explicitly not advancement — a line of active tickets says work aims
+here, never that the objective moved. Advancement is a separate,
+evidence-bound claim (6.15); the board's disclaimer is the difference
+between a scoreboard and a receipt.
+
 ### 6.11 Window admission
 
 Admission to an exclusive resource (a device window) is a command, not a

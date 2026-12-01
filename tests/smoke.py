@@ -1700,6 +1700,32 @@ def main() -> int:
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the objectives fixtures")
 
+        print("[44] objective coverage (#87)")
+        law = st / "STATE.md"
+        obj44 = "- cut p99 latency under 120ms; now 340ms; next: profile the hot path\n"
+        law.write_text(law.read_text().replace(
+            "Codicil stores them and never invents metrics.\n",
+            "Codicil stores them and never invents metrics.\n" + obj44))
+        codic(repo, "ticket", "new", "870", "--role", "implementer", "--title", "latency probe",
+              "--question", "Where does p99 latency go?", "--accept", "true")
+        codic(repo, "board")
+        cov = (st / "queue" / "BOARD.md").read_text()
+        expect_contains(cov, "## objective coverage", "coverage renders per objective")
+        expect_contains(cov, "ready 870", "the pointing ticket is named")
+        expect_contains(cov, "coverage is not advancement", "the disclaimer rides the block")
+        codic(repo, "ticket", "new", "871", "--role", "implementer", "--title", "docs pass",
+              "--question", "Q871?", "--accept", "true")
+        codic(repo, "board")
+        cov = (st / "queue" / "BOARD.md").read_text()
+        expect_contains(cov, "ready 870", "unrelated tickets do not join coverage")
+        for tid44 in ("870", "871"):
+            for p44 in (st / "queue" / "ready").glob(f"{tid44}-*.md"):
+                p44.unlink()
+        law.write_text(law.read_text().replace(obj44, ""))
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the coverage fixtures")
+
         print("[35] ready-work liveness (#70)")
         codic(repo, "ticket", "new", "701", "--role", "implementer", "--title", "sitting idle",
               "--question", "Q701?", "--resource", "rig-a")
