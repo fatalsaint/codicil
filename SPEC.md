@@ -631,6 +631,19 @@ second launch marks the first `superseded_by` and the old slot's mutations
 fail by name, never silently. A directive the session can ignore is a
 suggestion; a mutation it cannot perform is a Law.
 
+Expiry is evaluated at every wake boundary *and* at every command a slot
+names itself in (`--as`, including `board --as`): a session that receives
+no wakes is caught on its own next action rather than staying authorized
+on stale context indefinitely. Consequential mutations validate freshness
+before the mutation, never after. Detached jobs survive session
+replacement: their durable records outlive any epoch, and the successor
+reconciles them from `codic jobs`. Fencing covers the canonical mutation
+boundaries; actions the fleet takes outside Codicil (raw shell, direct
+git) are beyond any fence — the epoch makes staleness costly where it
+matters, not impossible elsewhere. An idle expired slot does no
+consequential work, so it is safe unrotated; a timer that rotates idle
+sessions is deferred until a concrete deficiency demands one.
+
 ### 6.10 Objectives
 
 The board shows what is happening; objectives say what it is for. STATE.md
