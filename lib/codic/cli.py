@@ -474,6 +474,7 @@ def _find_ticket(f: Codic, tid: str) -> Path:
 def cmd_ticket(f: Codic, a) -> int:
     if a.action in ("new", "move"):
         _freshness(f, getattr(a, "as_agent", ""))
+        _authz(f, getattr(a, "as_agent", ""), "ticket")
         _fence(f, getattr(a, "as_agent", ""), f"change tickets ({a.action})")
     if a.action == "new" or (a.action == "move" and a.state in ("done", "held")):
         _integrity(f, f"change tickets ({a.action})")
@@ -794,6 +795,7 @@ def _boot_conflict(f: Codic, slot: str, boot: str, tid: str) -> str:
 
 def cmd_dispatch(f: Codic, a) -> int:
     _freshness(f, getattr(a, "as_agent", ""))
+    _authz(f, getattr(a, "as_agent", ""), "dispatch")
     _fence(f, getattr(a, "as_agent", ""), "dispatch work")
     _integrity(f, "dispatch work")
     p = _find_ticket(f, a.id)
@@ -956,6 +958,7 @@ def cmd_verdict(f: Codic, a) -> int:
     ev.mkdir(parents=True, exist_ok=True)
     slot = (a.as_agent or "").strip()
     _freshness(f, slot)
+    _authz(f, slot, "verdict")
     _fence(f, slot, "file a verdict")
     _integrity(f, "file a verdict")
     boot = S.roster_load(f).get(slot, {}).get("started", "") if slot else ""
@@ -1056,6 +1059,7 @@ def cmd_merge(f: Codic, a) -> int:
     """Serialized landing of reviewed worktrees (SPEC 6.7). Does not move tickets."""
     if a.action == "next":
         _freshness(f, getattr(a, "as_agent", ""))
+        _authz(f, getattr(a, "as_agent", ""), "merge")
         _fence(f, getattr(a, "as_agent", ""), "land a merge")
         _integrity(f, "land a merge")
     lock = f.state / "merge.lock"
@@ -1207,6 +1211,7 @@ def cmd_report(f: Codic, a) -> int:
     t = T.load(p)
     H.validate_name(a.as_agent)
     _freshness(f, a.as_agent)
+    _authz(f, a.as_agent, "report")
     cp = f.claims_dir / f"{t['id']}.claim"
     if cp.exists():
         try:
@@ -1388,6 +1393,24 @@ def _integrity(f: Codic, action: str) -> None:
                  "its own governance (6.12): restore with `git -C .codic checkout -- "
                  "<file>` or file the change upstream. Finalization operations "
                  "remain available.")
+
+
+def _authz(f: Codic, slot: str, authority: str) -> None:
+    """#85: fencing says WHO; this says WHAT. A slot's role holds only the
+    authorities its config grants; refusals name the missing authority."""
+    if not slot:
+        return
+    role = S.roster_load(f).get(slot, {}).get("role", "")
+    if not role:
+        return
+    table = f.cfg.get("authz") or {}
+    if role not in table:
+        return
+    allowed = table[role]
+    if allowed and authority not in allowed:
+        sys.exit(f"{slot} (role {role}) lacks authority {authority!r}; "
+                 f"granted: {', '.join(allowed) or 'none'} - the role's [authz] "
+                 "list in codic.toml is the contract (6.14)")
 
 
 def _freshness(f: Codic, slot: str) -> None:
@@ -1588,6 +1611,7 @@ def cmd_ask(f: Codic, a) -> int:
     p = _find_ticket(f, a.ticket)
     t = T.load(p)
     _freshness(f, a.as_agent or "")
+    _authz(f, a.as_agent or "", "ask")
     q = a.question.strip()
     if not q:
         sys.exit("codic ask needs a question")
@@ -1619,6 +1643,7 @@ def cmd_ask(f: Codic, a) -> int:
 
 def cmd_answer(f: Codic, a) -> int:
     _freshness(f, getattr(a, "as_agent", ""))
+    _authz(f, getattr(a, "as_agent", ""), "answer")
     _fence(f, getattr(a, "as_agent", ""), "answer an ask")
     d = f.asks_dir
     cand = sorted(d.glob(f"*-{a.ask}.md")) + sorted(d.glob(f"{a.ask}.md")) \
@@ -1812,6 +1837,7 @@ def cmd_run(f: Codic, a) -> int:
         sys.exit("a detached job must have a resolvable wake target (SPEC 6.5); "
                  "backend 'none' cannot wake anyone")
     H.validate_name(a.wake)
+    _authz(f, getattr(a, "as_agent", ""), "run")
     if not backend.resolve(a.wake):
         sys.exit(f"wake target {a.wake!r} does not resolve in the harness; refusing to launch "
                  "a job nobody will hear from (I10)")
@@ -1918,6 +1944,7 @@ def cmd_window(f: Codic, a) -> int:
     res = a.resource
     if a.action == "open":
         _freshness(f, a.as_agent)
+        _authz(f, a.as_agent, "window")
         _fence(f, a.as_agent, "admit work to a device window")
         _integrity(f, "admit work to a device window")
         if not a.ticket:
@@ -1957,6 +1984,7 @@ def cmd_window(f: Codic, a) -> int:
         return 0
     if a.action == "close":
         _freshness(f, a.as_agent)
+        _authz(f, a.as_agent, "window")
         _fence(f, a.as_agent, "close a device window")
         marker = f.resources_dir / f"{res}.open"
         if not marker.exists():
@@ -2175,6 +2203,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("run", help="detached job with wake registration (6.5)")
     s.add_argument("--wake", required=True)
+    s.add_argument("--as", dest="as_agent", default="", metavar="AGENT",
+                   help="launching slot; role authority gates the job (6.14)")
     s.add_argument("--label")
     s.add_argument("--ticket", default="", metavar="ID",
                    help="ticket this job serves; recorded on the job for cross-epoch reconciliation (6.5)")

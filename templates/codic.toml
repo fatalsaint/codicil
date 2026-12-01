@@ -49,6 +49,13 @@ mode = "rotate"              # directive | rotate
 [burn]
 package = 12                 # dispatches per package before the freeze
 
+# Role authorization (SPEC 6.14): fencing says WHO is acting; this says WHAT
+# that identity may do. Lists name the canonical mutation boundaries; an
+# empty list grants all. Names: dispatch, merge, verdict, ticket, window,
+# ask, answer, run, report. Defaults reproduce the pre-#85 behavior.
+# [authz]
+# reviewer = ["verdict", "ask"]
+
 # Launchers. model_flag "" means the model is not passed on the command line
 # (the agent reads its own config). herdr_kind "" means herdr cannot recognize
 # the agent: it is launched as a plain pane command, without lifecycle states.
