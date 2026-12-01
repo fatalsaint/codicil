@@ -31,7 +31,7 @@ git clone https://gitea.linuxniche.com/FatalSaint/codicil.git .codic
    models and counts) from the annotated template.
 2. Scaffolds the state tree under `.codic/state/`: `STATE.md` (L0 law +
    generated census), `NOTES.md` (append-only ledger, seeded with `[L1]`),
-   `queue/{ready,doing,review,reviewed,gpu,blocked,done}/`, `skills/`,
+   `queue/{ready,doing,review,reviewed,held,blocked,done}/`, `skills/`,
    `gates/`, `scenarios/`, `evidence/`, `dispatch/`, `runs/`, `reports/`.
 3. Gives `state/` its own git history. The ledger is only as trustworthy as
    its history, and the outer repo never sees any of it: init adds `.codic/`
@@ -59,7 +59,7 @@ repo/
     state/                    # own git history; bulk (evidence, runs) ignored
       STATE.md                # L0: ## Law (curated, ≤2048 tok) + ## Census (generated, ≤1024)
       NOTES.md                # ledger: append-only forever, [L1], [L2], ...
-      queue/                  # directory IS state: ready doing review reviewed gpu blocked done
+      queue/                  # directory IS state: ready doing review reviewed held blocked done
         BOARD.md              # L1: one row per ticket, ≤8192 tok, generated
       skills/<role>.md        # the skill layer: operational knowledge per role
       gates/pins.toml         # frozen gates: sha256 per gate script
@@ -166,8 +166,8 @@ codic gate run e2e                # hash-verified before it may be quoted
 codic run --wake orchestrator -- make -j8 bench   # detached job, wakes by name
 codic run --wake orchestrator --ticket 7 --deadline 3600 -- make -j8 bench  # attributable, overdue wakes with the log tail
 codic jobs                        # running/finished jobs: exit, age, ticket, deadline
-codic window open gpu0 --ticket 7 --as orchestrator   # device admission bound to contract + governance (6.11)
-codic window close gpu0           # finalization is never refused, even mid-incident
+codic window open rig-a --ticket 7 --as orchestrator  # exclusive-resource admission bound to contract + governance (6.11)
+codic window close rig-a          # finalization is never refused, even mid-incident
 codic harness audit --remote origin   # install identity vs upstream (6.12); I22 refuses new authority on drift
 codic epoch status                # bounded orchestrator sessions (6.9); [epoch] config, off by default
 codic epoch rotate                # force a rotation: handoff is state, not memory

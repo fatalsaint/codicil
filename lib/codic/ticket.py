@@ -166,7 +166,7 @@ def all_tickets(queue_dir: Path) -> tuple[list[dict], list[tuple[Path, str]]]:
     """Return (parsed tickets, [(path, error)]) across all state dirs."""
     tickets, errors = [], []
     for d in queue_dir.iterdir() if queue_dir.exists() else []:
-        if not d.is_dir() or d.name not in ("ready", "doing", "review", "reviewed", "gpu", "blocked", "done"):
+        if not d.is_dir() or d.name not in ("ready", "doing", "review", "reviewed", "held", "blocked", "done"):
             continue
         for f in sorted(d.glob("*.md")):
             if f.name == "BOARD.md":

@@ -34,6 +34,14 @@ def cmd_init(f: Codic, a) -> int:
               f.evidence_dir, f.dispatch_dir, f.runs_dir, f.watches_dir, f.reports_dir,
               f.resources_dir, f.chain_dir, f.scenarios]):
         d.mkdir(parents=True, exist_ok=True)
+    # #91: the exclusive-resource state was once named after one project's
+    # hardware; init migrates the legacy queue directory into held/
+    legacy = f.queue / "gpu"
+    if legacy.is_dir():
+        for p in sorted(legacy.glob("*.md")):
+            p.rename(f.queue / "held" / p.name)
+        legacy.rmdir()
+        print("migrated queue/gpu/ -> queue/held/ (generic resource state, #91)")
 
     # config
     if not f.config_path.exists():
@@ -382,7 +390,7 @@ def _find_ticket(f: Codic, tid: str) -> Path:
 def cmd_ticket(f: Codic, a) -> int:
     if a.action in ("new", "move"):
         _fence(f, getattr(a, "as_agent", ""), f"change tickets ({a.action})")
-    if a.action == "new" or (a.action == "move" and a.state in ("done", "gpu")):
+    if a.action == "new" or (a.action == "move" and a.state in ("done", "held")):
         _integrity(f, f"change tickets ({a.action})")
     if a.action == "new":
         f.role_cfg(a.role)  # any role configured in codic.toml; raises with the known list
@@ -1768,9 +1776,9 @@ def cmd_window(f: Codic, a) -> int:
         if declared != res:
             sys.exit(f"ticket {t['id']} declares resource {declared!r}, not {res!r}: "
                      "admission binds the ticket's declared device")
-        if p.parent.name not in ("doing", "gpu"):
+        if p.parent.name not in ("doing", "held"):
             sys.exit(f"ticket {t['id']} is in {p.parent.name}; a window admits work in "
-                     "flight (doing/gpu), not queued or finished contracts")
+                     "flight (doing/held), not queued or finished contracts")
         r = subprocess.run([sys.executable, str(f.root / "bin" / "codic"), "check"],
                            capture_output=True, text=True, cwd=str(f.repo))
         if r.returncode != 0:

@@ -98,15 +98,18 @@ def run_check(f, backend) -> int:
                 if m:
                     fail("I6", f"{p}: addresses an agent by {label} ({m.group(0)!r}); names are the contract (R2)")
 
-    # I7 done tickets carry verdicts (+ window evidence for gpu)
+    # I7 done tickets carry verdicts (+ window evidence when the ticket
+    # held an exclusive resource - any resource, #91: the rule keys on the
+    # declaration, never on a resource name)
     for t in tickets:
         if t.get("_state") != "done":
             continue
         ev = f.evidence_dir / t["id"]
         if not (ev.exists() and any(ev.glob("verdict*.md"))):
             fail("I7", f"done ticket {t['id']} has no reviewer verdict in evidence/{t['id']}/")
-        if str(t.get("resource", "")) == "gpu" and not (ev / "window").is_dir():
-            fail("I7", f"done ticket {t['id']} declares resource: gpu but has no evidence/{t['id']}/window/")
+        if str(t.get("resource", "")).strip() and not (ev / "window").is_dir():
+            fail("I7", f"done ticket {t['id']} declares resource "
+                       f"{str(t['resource']).strip()!r} but has no evidence/{t['id']}/window/")
 
     # I8 no holdout predicate in implementer-visible paths
     scenarios = S.scenarios_load(f)
@@ -200,7 +203,7 @@ def run_check(f, backend) -> int:
         # codic surfaces it, the orchestrator re-dispatches or relaunches
         if f.claims_dir.exists():
             for t in tickets:
-                if t.get("_state") not in ("doing", "gpu"):
+                if t.get("_state") not in ("doing", "held"):
                     continue
                 cp = f.claims_dir / f"{t['id']}.claim"
                 if not cp.exists():
@@ -296,7 +299,7 @@ def run_check(f, backend) -> int:
     # maintainer PRs; a ticket that has left work (review, done) is judged by
     # the reviewer, not blocked here.
     exam_roots = [f.gates_dir.resolve(), f.scenarios.resolve()]
-    for t in [t for t in tickets if t.get("_state") in ("doing", "gpu")]:
+    for t in [t for t in tickets if t.get("_state") in ("doing", "held")]:
         for x in t.get("files") or []:
             xp = (f.repo / _norm_path(x)).resolve()
             for root in exam_roots:
@@ -307,11 +310,11 @@ def run_check(f, backend) -> int:
                                 "set can pass it")
 
     # I13 exclusive resources: a window takes one working writer (law made
-    # mechanical — GPU windows used to be enforced by prose)
+    # mechanical - exclusive windows used to be enforced by prose)
     res: dict[str, list] = {}
     for t in tickets:
         r = str(t.get("resource") or "").strip()
-        if r and t.get("_state") in ("doing", "gpu"):
+        if r and t.get("_state") in ("doing", "held"):
             res.setdefault(r, []).append(str(t["id"]))
     for r, ids in sorted(res.items()):
         if len(ids) > 1:
