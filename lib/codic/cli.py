@@ -1021,6 +1021,32 @@ def cmd_verdict(f: Codic, a) -> int:
     body += ["",
              (a.note or "").strip() or f"{a.status} by {a.as_agent or 'reviewer'}", ""]
     S.atomic_write(out, "\n".join(body))
+    # #88: an accept may claim objective advancement. The event's provenance
+    # is the verdict itself (independent review, pinned sha); the event id
+    # is the verdict's content hash, so republishing the same evidence can
+    # never manufacture new progress.
+    adv = str(getattr(a, "advance", "") or "").strip()
+    if adv and a.status == "accept":
+        from .board import _objectives
+        objs = _objectives(f)
+        try:
+            idx = int(adv)
+            assert 1 <= idx <= len(objs)
+        except (ValueError, AssertionError):
+            sys.exit(f"--advance {adv!r}: objectives are 1..{len(objs)} "
+                     f"({len(objs)} declared in STATE.md ## Objectives)")
+        eid = hashlib.sha256(out.read_bytes()).hexdigest()[:16]
+        journal = f.state / "progress" / "journal.jsonl"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"event": eid, "objective": idx, "ticket": str(t["id"]),
+                           "verdict": out.name, "commit": a.commit, "at": S.now_utc()})
+        existing = journal.read_text() if journal.exists() else ""
+        if f'"event": "{eid}"' not in existing:
+            with open(journal, "a") as fh:
+                fh.write(line + "\n")
+            print(f"advancement event {eid} -> objective {idx} ({objs[idx - 1][:60]})")
+        else:
+            print(f"advancement event {eid} already recorded; duplicate is a no-op")
     print(f"verdict {a.status}: ticket {t['id']} at commit {a.commit}, "
           f"contract {tsha[:12]} -> {out.relative_to(f.root)}"
           + (f" (reject round {fm['attempts']}; the contract must change before "
@@ -2198,6 +2224,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how far the review walked (pstack ladder): said, pointed, "
                         "walked (read the diff, default), ran (acceptance checks run), "
                         "reproduced (end to end)")
+    s.add_argument("--advance", default="", metavar="N",
+                   help="this accept advances objective N (1-based in STATE.md ## Objectives); "
+                        "the verdict becomes the event's provenance (6.15)")
     s.add_argument("--as", dest="as_agent", default="", metavar="AGENT", help="reviewing slot")
 
     s = sub.add_parser("trail", help="per-ticket decision trail: append a row, or print the live chain")

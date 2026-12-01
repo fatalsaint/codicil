@@ -1726,6 +1726,70 @@ def main() -> int:
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the coverage fixtures")
 
+        print("[45] advancement evidence (#88)")
+        cfg = repo / ".codic" / "codic.toml"
+        cfg.write_text(cfg.read_text().replace("window_days = 14", "window_days = 1"))
+        law = st / "STATE.md"
+        obj45 = "- reach measured 60 tok/s; now 12 tok/s; next: fuse the hot loop\n"
+        law.write_text(law.read_text().replace(
+            "Codicil stores them and never invents metrics.\n",
+            "Codicil stores them and never invents metrics.\n" + obj45))
+        codic(repo, "ticket", "new", "880", "--role", "implementer", "--title", "hot loop fuse",
+              "--question", "Q880?", "--accept", "true")
+        codic(repo, "ticket", "move", "880", "review")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "I24", "an objective without evidence warns")
+        pasks = [p for p in (st / "asks").glob("*-progress-1.md")]
+        assert pasks, "absence raised one scoped ask"
+        codic(repo, "check")
+        assert len([p for p in (st / "asks").glob("*-progress-1.md")]) == 1, "ask dedupes"
+        # a self-declared event without a verdict is not evidence
+        (st / "progress").mkdir(exist_ok=True)
+        (st / "progress" / "journal.jsonl").write_text(json.dumps(
+            {"event": "deadbeef00000000", "objective": 1, "ticket": "880",
+             "verdict": "verdict-fake.md", "commit": "abc",
+             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "not evidence", "a declaration without a verdict does not count")
+        # the real verdict-backed event counts and resets the clock
+        (st / "progress" / "journal.jsonl").unlink()
+        r = codic(repo, "verdict", "880", "accept", "--commit", harness_sha,
+                  "--model", "gpt-5.2", "--advance", "1")
+        expect_contains(r.stdout, "advancement event", "the accept records the event")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "verdict-backed evidence clears the warning")
+        # duplicate publication of the same evidence is a no-op
+        vfile = sorted((st / "evidence" / "880").glob("verdict*.md"))[-1]
+        eid = hashlib.sha256(vfile.read_bytes()).hexdigest()[:16]
+        (st / "progress" / "journal.jsonl").write_text(
+            (st / "progress" / "journal.jsonl").read_text() + json.dumps(
+                {"event": eid, "objective": 1, "ticket": "880",
+                 "verdict": vfile.name, "commit": harness_sha,
+                 "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "duplicate evidence does not manufacture progress")
+        # stale evidence does not reset the clock
+        j = json.loads((st / "progress" / "journal.jsonl").read_text().splitlines()[0])
+        j["at"] = "2026-01-01T00:00:00Z"
+        (st / "progress" / "journal.jsonl").write_text(
+            json.dumps(j) + "\n" + json.dumps(
+                {"event": eid, "objective": 1, "ticket": "880",
+                 "verdict": vfile.name, "commit": harness_sha, "at": "2026-01-01T00:00:00Z"}) + "\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "I24", "stale evidence leaves the clock running")
+        for p45 in (st / "asks").glob("*-progress-1.md"):
+            p45.unlink()
+        (st / "progress" / "journal.jsonl").unlink()
+        for p45 in (st / "queue" / "review").glob("880-*.md"):
+            p45.unlink()
+        import shutil as _sh
+        _sh.rmtree(st / "evidence" / "880", ignore_errors=True)
+        law.write_text(law.read_text().replace(obj45, ""))
+        cfg.write_text(cfg.read_text().replace("window_days = 1", "window_days = 14"))
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the evidence fixtures")
+
         print("[35] ready-work liveness (#70)")
         codic(repo, "ticket", "new", "701", "--role", "implementer", "--title", "sitting idle",
               "--question", "Q701?", "--resource", "rig-a")

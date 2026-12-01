@@ -1,11 +1,13 @@
 """codic.check — enforce SPEC section 7 invariants I1..I19. Exit nonzero on any."""
 from __future__ import annotations
 
+import datetime
 import fnmatch
 import hashlib
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from . import board as B
@@ -15,6 +17,29 @@ from .config import BUDGET_BOARD, BUDGET_CENSUS, BUDGET_LAW, STATE_DIRS
 
 PANE_ID_RE = re.compile(r"\bw\d+:[pt]\d+\b")
 PID_ADDR_RE = re.compile(r"(--pane[= ]\d|--target\s+\d|--pid[= ]\d|\bpid\s+\d{2,})")
+
+
+def _progress_ask(f, idx: int, objective: str, window: int) -> None:
+    """One open progress ask per objective: absence of evidence is a
+    question, deduped like every other ask."""
+    d = f.asks_dir
+    for ap in sorted(d.glob("*.md")) if d.exists() else []:
+        atext = ap.read_text(errors="replace")
+        if ("status: open" in atext and "topic: progress" in atext
+                and f"objective {idx}" in atext):
+            return
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{time.time_ns() % 1_000_000:06d}"
+    S.atomic_write(d / f"{ts}-progress-{idx}.md", "\n".join([
+        "---", "status: open", "topic: progress", f"ticket: {idx}",
+        "asked-by: codic", f"asked: {S.now_utc()}", "---", "",
+        f"objective {idx} has no verdict-backed advancement event within {window} days:",
+        f"  {objective}", "",
+        "Either the fleet is working on something else (re-scope the objective or",
+        "accept the drift) or advancement is happening without independent review",
+        "(verdict --advance is the only event that counts).", "",
+        "recommend: review the objective", 'options: ["grant more window", "re-scope", "close"]',
+        "",
+    ]) + "\n")
 
 
 def run_check(f, backend) -> int:
@@ -603,7 +628,10 @@ def run_check(f, backend) -> int:
     if f.asks_dir.exists():
         _ids = {t["id"] for t in tickets}
         for ap in sorted(f.asks_dir.glob("*.md")):
-            m = re.search(r"^ticket:\s*(\S+)", ap.read_text(errors="replace"), re.M)
+            txt20 = ap.read_text(errors="replace")
+            if re.search(r"^topic:\s*progress\s*$", txt20, re.M):
+                continue  # #88: progress asks bind to an objective index, not a ticket
+            m = re.search(r"^ticket:\s*(\S+)", txt20, re.M)
             if not m or m.group(1) not in _ids:
                 fail("I20", f"ask {ap.name} references nonexistent ticket "
                             f"{m.group(1) if m else '<missing key>'}")
@@ -642,6 +670,60 @@ def run_check(f, backend) -> int:
                 warn("I21", f"resource {marker.stem}: Law changed since admission "
                             f"({str(bound['law'])[:12]} -> {_rev_now['law'][:12]}); "
                             "re-check the window against the new Law")
+
+    # I24 (#88): objectives without advancement evidence inside the window.
+    # Codicil detects the absence and raises one scoped ask per objective;
+    # it never interprets what advancement means. Events without a real
+    # verdict behind them are not evidence and do not reset the clock.
+    pwin = int((f.cfg.get("progress") or {}).get("window_days") or 0)
+    if pwin > 0:
+        from .board import _objectives as _objs24
+        objs24 = _objs24(f)
+        if objs24:
+            journal = f.state / "progress" / "journal.jsonl"
+            events24 = []
+            if journal.exists():
+                for ln in journal.read_text(errors="replace").splitlines():
+                    try:
+                        events24.append(json.loads(ln))
+                    except Exception:
+                        continue
+            _by_id24 = {str(t["id"]): t for t in tickets}
+            for i24, o24 in enumerate(objs24, 1):
+                fresh = False
+                for e24 in events24:
+                    if int(e24.get("objective") or 0) != i24:
+                        continue
+                    tp24 = None
+                    for d24 in STATE_DIRS:
+                        hits24 = sorted((f.queue / d24).glob(f"{e24.get('ticket', '')}-*.md"))
+                        if hits24:
+                            tp24 = hits24[0]
+                            break
+                    if tp24 is None:
+                        warn("I24", f"advancement event {e24.get('event', '?')} for "
+                                    f"objective {i24} names nonexistent ticket "
+                                    f"{e24.get('ticket')}; not evidence")
+                        continue
+                    evp = f.evidence_dir / str(e24.get("ticket")) / str(e24.get("verdict", ""))
+                    if not evp.exists() or f"commit: {e24.get('commit')}" not in evp.read_text(errors="replace"):
+                        warn("I24", f"advancement event {e24.get('event', '?')} has no "
+                                    "verdict behind it; not evidence")
+                        continue
+                    try:
+                        age24 = (datetime.datetime.now(datetime.timezone.utc)
+                                 - datetime.datetime.strptime(e24.get("at", ""),
+                                                               "%Y-%m-%dT%H:%M:%SZ")
+                                 .replace(tzinfo=datetime.timezone.utc)).days
+                    except ValueError:
+                        age24 = 0
+                    if age24 <= pwin:
+                        fresh = True
+                        break
+                if not fresh:
+                    _progress_ask(f, i24, o24, pwin)
+                    warn("I24", f"objective {i24} has no verdict-backed advancement in "
+                                f"{pwin}d: {o24[:60]} (6.15)")
 
     # I23 (#83): parent edges carry the burn budget, so they must resolve
     # and must not loop - a dangling parent hides a package's history and a
