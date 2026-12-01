@@ -92,6 +92,46 @@ def _liveness(f, tickets: list[dict]) -> list[str]:
     return lines
 
 
+def _coverage(f, tickets: list[dict]) -> list[str]:
+    """#87: per-objective coverage - active / ready / blocked / none - by
+    keyword match between the objective bullet and ticket title/question.
+    Coverage is NOT advancement: a line of active tickets says work points
+    here, never that the objective moved. That claim belongs to
+    progress-evidence (6.15), not the board."""
+    objs = [re.sub(r"^-\s*", "", o) for o in _objectives(f)]
+    if not objs:
+        return []
+    stop = {"the", "and", "for", "with", "from", "into", "onto", "under",
+            "over", "its", "their", "this", "that", "what", "when", "how",
+            "now", "not", "but", "are", "was", "has", "have", "will", "via"}
+    lines = ["## objective coverage", "",
+             "work pointing at each objective; coverage is not advancement (6.10)"]
+    for o in objs:
+        words = {w.strip(".,;:()").lower() for w in o.split()} - stop
+        words = {w for w in words if len(w) > 3}
+        hits = []
+        for t in tickets:
+            if t["_state"] == "done":
+                continue
+            text = (str(t.get("title", "")) + " " + str(t.get("question", ""))).lower()
+            if any(w in text for w in words):
+                hits.append(t)
+        active = [t for t in hits if t["_state"] in ("doing", "held", "review", "reviewed")]
+        ready = [t for t in hits if t["_state"] == "ready"]
+        blocked = [t for t in hits if t["_state"] == "blocked"]
+        if active:
+            state = f"active {', '.join(sorted(str(t['id']) for t in active))}"
+        elif ready:
+            state = f"ready {', '.join(sorted(str(t['id']) for t in ready))}"
+        elif blocked:
+            state = f"blocked {', '.join(sorted(str(t['id']) for t in blocked))}"
+        else:
+            state = "none - no work points at this objective"
+        lines.append(f"- {o[:70]}: {state}")
+    lines.append("")
+    return lines
+
+
 def build_board(f, tickets: list[dict], render_states: tuple | None = None) -> str:
     if render_states is None:
         # late binding: a def-time default would freeze the global and
@@ -105,6 +145,8 @@ def build_board(f, tickets: list[dict], render_states: tuple | None = None) -> s
         "- none declared: until this block names the goal and its number, "
         "the newest ticket is the de facto objective (6.10)"]
     lines.append("")
+    if obj:
+        lines += _coverage(f, tickets)
     live = _liveness(f, tickets)
     if live:
         lines += ["## idle capacity", ""] + live + [""]
