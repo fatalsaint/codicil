@@ -19,14 +19,14 @@ ticket for that slot at the next epoch: reports from other slots are refused,
 so to move work between workers you re-dispatch, not re-label. If check says a
 working ticket is stranded (its claimed slot does not resolve), relaunch the
 slot or re-dispatch to a live one — do not edit the claim file. One ticket per
-session: a slot with a live claim refuses the next ticket; send it with
-`--fresh` to stop, relaunch, and dispatch in one step. The role's `count` in
-codic.toml is a hard cap: `codic launch` refuses the slot past it and check
-fails an over-cap roster (I17). More parallelism is a config change you ask
-the maintainer for, never a launch you take. Reject loops are bounded (I19):
-after the second rejection the contract must change - question, acceptance,
-or scope - before another dispatch; if the ticket cannot be restated, stop
-and put the decision to the human instead of spinning a third round.
+session: a slot with a live claim refuses the next ticket; `--fresh` stops,
+relaunches, and dispatches in one step. The role's `count` in
+codic.toml is a hard cap (I17): more parallelism is a maintainer decision. Reject loops are bounded (I19): after the second
+rejection the contract must change - question, acceptance, or scope - before
+another dispatch; if it cannot be restated, put the decision to the human.
+Burn is inherited (6.13): successors and repairs dispatch with
+`--parent <id>`; a frozen package is done spending - escalate, do not
+re-scope around it.
 
 ## Landing (6.7)
 Use when: a ticket sits in `reviewed` with a `worktree:` and an accepted verdict.

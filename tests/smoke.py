@@ -1758,6 +1758,65 @@ def main() -> int:
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the window fixtures")
 
+        print("[40] lineage burn budgets (#83)")
+        cfg = repo / ".codic" / "codic.toml"
+        cfg.write_text(cfg.read_text().replace("package = 12", "package = 3", 1))
+        codic(repo, "ticket", "new", "830", "--role", "implementer", "--title", "root",
+              "--question", "Q830?", "--accept", "true")
+        codic(repo, "ticket", "new", "831", "--role", "implementer", "--title", "child",
+              "--question", "Q831?", "--accept", "true", "--parent", "830")
+        codic(repo, "ticket", "new", "832", "--role", "implementer", "--title", "sibling",
+              "--question", "Q832?", "--accept", "true", "--parent", "830")
+        codic(repo, "ticket", "new", "833", "--role", "implementer", "--title", "unrelated",
+              "--question", "Q833?", "--accept", "true", "--blocked-by", "830")
+        codic(repo, "dispatch", "830", "--delta", "d1")
+        log40 = (st / "evidence" / "830" / "dispatches.log").read_text()
+        expect_contains(log40, "burn=1", "the dispatch record carries the burn")
+        codic(repo, "dispatch", "831", "--delta", "d2")
+        r = codic(repo, "dispatch", "832", "--delta", "d3")
+        r = codic(repo, "dispatch", "831", "--delta", "d4", expect=1)
+        expect_contains(r.stderr, "package 830 has spent 3 dispatches",
+                        "successor dispatch on a spent package is refused")
+        r = codic(repo, "dispatch", "832", "--delta", "d5", expect=1)
+        expect_contains(r.stderr, "package 830", "siblings share the budget")
+        r = codic(repo, "ticket", "new", "834", "--role", "implementer", "--title", "successor",
+                  "--question", "Q834?", "--accept", "true", "--parent", "830")
+        r = codic(repo, "dispatch", "834", "--delta", "new contract", expect=1)
+        expect_contains(r.stderr, "package 830", "a successor starts in the lineage's debt")
+        r = codic(repo, "dispatch", "833", "--delta", "d6")
+        expect_contains(r.stdout, "833-", "blocked-by does not inherit the freeze")
+        asks40 = [p for p in (st / "asks").glob("*-830.md")
+                  if "topic: burn-budget" in p.read_text()]
+        assert asks40, "the freeze raised a burn-budget ask at the root"
+        codic(repo, "dispatch", "832", "--delta", "d7", expect=1)
+        asks40b = [p for p in (st / "asks").glob("*-830.md")
+                   if "topic: burn-budget" in p.read_text()]
+        assert len(asks40b) == len(asks40), "the freeze ask dedupes"
+        r = codic(repo, "answer", asks40[0].stem, "grant one more budget")
+        expect_contains(r.stdout, "granted 3 more", "the answer grants, history stays")
+        r = codic(repo, "dispatch", "832", "--delta", "d8")
+        expect_contains(r.stdout, "832-", "the grant releases the freeze")
+        p834 = next((st / "queue" / "ready").glob("834-*.md"))
+        p834.write_text(p834.read_text().replace("parent: 830", "parent: 835"))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "I23", "a dangling parent fails check")
+        p834.write_text(p834.read_text().replace("parent: 835", "parent: 834"))
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "parent cycle", "a self-parent fails check")
+        p834.unlink()
+        for tid40 in ("830", "831", "832", "833"):
+            for d40 in ("ready", "doing", "done"):
+                for p40 in (st / "queue" / d40).glob(f"{tid40}-*.md"):
+                    p40.unlink()
+        shutil.rmtree(st / "burn", ignore_errors=True)
+        for p40 in (st / "asks").glob("*-830.md"):
+            p40.unlink()
+        for p40 in (st / "dispatch").glob("83[0-4]-*.md"):
+            p40.unlink()
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the burn fixtures")
+
         print("[39] harness integrity (#82)")
         r = codic(repo, "harness", "audit")
         expect_contains(r.stdout, "governance dirs: clean", "audit clean at baseline")
@@ -1779,6 +1838,7 @@ def main() -> int:
         r = codic(repo, "harness", "audit", expect=1)
         expect_contains(r.stdout, "drift: lib/codic/board.py", "audit names the drifted file")
         libf.write_text(orig)
+        codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "restored tree is green")
         codic(repo, "ticket", "move", "790", "doing")

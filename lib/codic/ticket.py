@@ -10,13 +10,13 @@ import re
 from pathlib import Path
 
 REQUIRED = ("id", "title", "role", "question")
-OPTIONAL = ("worktree", "engine", "model", "resource", "files", "acceptance", "blocked-by", "scenarios", "deferred_files", "attempts", "reviews", "blocks", "block-contract")
+OPTIONAL = ("worktree", "engine", "model", "resource", "files", "acceptance", "blocked-by", "scenarios", "deferred_files", "attempts", "reviews", "blocks", "block-contract", "parent", "burn")
 LIST_KEYS = ("files", "acceptance", "blocked-by", "scenarios", "deferred_files")
 # #77: machine-managed counters are typed. The parser returned every scalar
 # as a string, so `blocks: 0` was the truthy "0" and a done report took the
 # reset branch, re-rendered a verdict-pinned ticket, and voided the pin (the
 # four I14 incidents). Bare non-negative digits only; absence is the zero.
-INT_KEYS = ("attempts", "reviews", "blocks")
+INT_KEYS = ("attempts", "reviews", "blocks", "burn")
 SCALAR_KEYS = tuple(k for k in REQUIRED + OPTIONAL if k not in LIST_KEYS)
 NAME_RE = re.compile(r"^\d+-[a-z0-9][a-z0-9-]*\.md$")
 
