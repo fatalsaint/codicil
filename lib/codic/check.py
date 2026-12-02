@@ -710,9 +710,14 @@ def run_check(f, backend) -> int:
                                     f"{e24.get('ticket')}; not evidence")
                         continue
                     evp = f.evidence_dir / str(e24.get("ticket")) / str(e24.get("verdict", ""))
-                    if not evp.exists() or f"commit: {e24.get('commit')}" not in evp.read_text(errors="replace"):
+                    vtxt24 = evp.read_text(errors="replace") if evp.exists() else ""
+                    if not evp.exists() or f"commit: {e24.get('commit')}" not in vtxt24:
                         warn("I24", f"advancement event {e24.get('event', '?')} has no "
                                     "verdict behind it; not evidence")
+                        continue
+                    if vtxt24.split("\n", 1)[0].strip() != "accept":
+                        warn("I24", f"advancement event {e24.get('event', '?')} is backed "
+                                    "by a non-accept verdict; not evidence")
                         continue
                     # #101: age is precise elapsed seconds, not truncated days
                     # (a 1d window must not bless 36h-old evidence), and a

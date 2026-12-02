@@ -535,10 +535,20 @@ def cmd_ticket(f: Codic, a) -> int:
         if not dst_dir.exists():
             sys.exit(f"unknown state '{a.state}' (known: {', '.join(STATE_DIRS)})")
         dst = dst_dir / src.name
-        src.rename(dst)
-        # ownership ends with the dispatch cycle that put it there; the next
-        # dispatch --send re-claims at a higher epoch
-        (f.claims_dir / f"{a.id}.claim").unlink(missing_ok=True)
+        # #103: find-rename-unlink is a check-then-mutate sequence; the
+        # per-id lock serializes transitions so two movers of one ticket
+        # cannot both rename (the loser renames a vanished path) or race a
+        # verdict's bookkeeping write.
+        with S.state_lock(f, f"ticket-{a.id}"):
+            if src.parent == dst_dir:
+                pass  # already there: a move to the current state is a no-op
+            elif dst.exists():
+                sys.exit(f"{dst} already exists: concurrent transition?")
+            else:
+                src.rename(dst)
+            # ownership ends with the dispatch cycle that put it there; the next
+            # dispatch --send re-claims at a higher epoch
+            (f.claims_dir / f"{a.id}.claim").unlink(missing_ok=True)
         print(f"moved {src.name}: {src.parent.name} -> {a.state}")
         if a.note:
             lid = S.ledger_append(f, "orchestrator", f"ticket {a.id}: {src.parent.name} -> {a.state}", a.note)
@@ -973,6 +983,23 @@ def cmd_verdict(f: Codic, a) -> int:
     if not a.commit:
         sys.exit("codic verdict needs --commit <sha>: a verdict must name the "
                  "exact commit it reviewed (I14)")
+    # #102: --advance is validated BEFORE any write. A rejected operation
+    # must not leave a verdict file and bumped review counters behind -
+    # consequential state for an operation that never happened.
+    adv = str(getattr(a, "advance", "") or "").strip()
+    adv_idx = 0
+    if adv:
+        if a.status != "accept":
+            sys.exit(f"--advance belongs to an accept verdict, not {a.status!r}: "
+                     "advancement evidence is an accepted revision (6.15)")
+        from .board import _objectives
+        objs = _objectives(f)
+        try:
+            adv_idx = int(adv)
+            assert 1 <= adv_idx <= len(objs)
+        except (ValueError, AssertionError):
+            sys.exit(f"--advance {adv!r}: objectives are 1..{len(objs)} "
+                     f"({len(objs)} declared in STATE.md ## Objectives)")
     ev = f.evidence_dir / t["id"]
     ev.mkdir(parents=True, exist_ok=True)
     slot = (a.as_agent or "").strip()
@@ -994,13 +1021,14 @@ def cmd_verdict(f: Codic, a) -> int:
     # must match the bytes that stand on disk afterwards, or the reset itself
     # would void the pin (the #29 class).
     fm, tb = T.split(p)
-    if a.status == "reject":
-        fm["attempts"] = int(str(fm.get("attempts") or 0)) + 1
-    elif fm.get("attempts"):
-        fm["attempts"] = 0
-    fm["reviews"] = int(str(fm.get("reviews") or 0)) + 1
-    S.atomic_write(p, T.render(fm, tb))
-    tsha = hashlib.sha256(p.read_bytes()).hexdigest()
+    with S.state_lock(f, f"ticket-{t['id']}"):
+        if a.status == "reject":
+            fm["attempts"] = int(str(fm.get("attempts") or 0)) + 1
+        elif fm.get("attempts"):
+            fm["attempts"] = 0
+        fm["reviews"] = int(str(fm.get("reviews") or 0)) + 1
+        S.atomic_write(p, T.render(fm, tb))
+        tsha = hashlib.sha256(p.read_bytes()).hexdigest()
     # verdict-<seq>-<stamp>: the per-ticket review sequence leads the name so
     # sort order IS creation order. A wall-clock stamp alone cannot order
     # verdicts - NTP slew stepped the clock backwards ~0.8s mid-run and made a
@@ -1027,31 +1055,27 @@ def cmd_verdict(f: Codic, a) -> int:
              (a.note or "").strip() or f"{a.status} by {a.as_agent or 'reviewer'}", ""]
     S.atomic_write(out, "\n".join(body))
     # #88: an accept may claim objective advancement. The event's provenance
-    # is the verdict itself (independent review, pinned sha); the event id
-    # is the verdict's content hash, so republishing the same evidence can
-    # never manufacture new progress.
-    adv = str(getattr(a, "advance", "") or "").strip()
-    if adv and a.status == "accept":
-        from .board import _objectives
-        objs = _objectives(f)
-        try:
-            idx = int(adv)
-            assert 1 <= idx <= len(objs)
-        except (ValueError, AssertionError):
-            sys.exit(f"--advance {adv!r}: objectives are 1..{len(objs)} "
-                     f"({len(objs)} declared in STATE.md ## Objectives)")
-        eid = hashlib.sha256(out.read_bytes()).hexdigest()[:16]
+    # is the verdict itself (independent review, pinned sha). #102: the event
+    # id is the hash of the EVIDENCE TUPLE (ticket|commit|objective), not the
+    # verdict bytes - the verdict name carries the review counter and the
+    # pinned ticket-sha covers mutable metadata, so hashing verdict bytes let
+    # a re-accept of identical evidence mint a fresh id and reset the clock.
+    # The tuple makes replay a true no-op while distinct accepted revisions
+    # stay distinct events.
+    if adv_idx:
+        eid = hashlib.sha256(f"{t['id']}|{a.commit}|{adv_idx}".encode()).hexdigest()[:16]
         journal = f.state / "progress" / "journal.jsonl"
         journal.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps({"event": eid, "objective": idx, "ticket": str(t["id"]),
+        line = json.dumps({"event": eid, "objective": adv_idx, "ticket": str(t["id"]),
                            "verdict": out.name, "commit": a.commit, "at": S.now_utc()})
-        existing = journal.read_text() if journal.exists() else ""
-        if f'"event": "{eid}"' not in existing:
-            with open(journal, "a") as fh:
-                fh.write(line + "\n")
-            print(f"advancement event {eid} -> objective {idx} ({objs[idx - 1][:60]})")
-        else:
-            print(f"advancement event {eid} already recorded; duplicate is a no-op")
+        with S.state_lock(f, "progress"):
+            existing = journal.read_text() if journal.exists() else ""
+            if f'"event": "{eid}"' not in existing:
+                with open(journal, "a") as fh:
+                    fh.write(line + "\n")
+                print(f"advancement event {eid} -> objective {adv_idx} ({objs[adv_idx - 1][:60]})")
+            else:
+                print(f"advancement event {eid} already recorded; duplicate is a no-op")
     print(f"verdict {a.status}: ticket {t['id']} at commit {a.commit}, "
           f"contract {tsha[:12]} -> {out.relative_to(f.root)}"
           + (f" (reject round {fm['attempts']}; the contract must change before "
@@ -1554,6 +1578,13 @@ def _epoch_swap(f: Codic, backend, name: str, extra: str = "") -> Path:
     """Retire the epoch and boot a fresh one in its slot, at a wake boundary.
     Handoff first (pointers, not copies), then stop, launch, manifest. The
     original wake rides along so no signal is lost."""
+    # #103: retire-then-boot is a check-then-mutate on the roster; one lock
+    # per slot keeps two swappers from double-booting or orphaning a pane.
+    with S.state_lock(f, f"epoch-{name}"):
+        return _epoch_swap_locked(f, backend, name, extra)
+
+
+def _epoch_swap_locked(f: Codic, backend, name: str, extra: str) -> Path:
     roster = S.roster_load(f)
     entry = roster.get(name)
     if not entry:
@@ -1980,14 +2011,16 @@ def cmd_jobs(f: Codic, a) -> int:
             line += f" OVERDUE by {int(now - dl)}s{tail}"
             marker = f.runs_dir / f"{job}.deadline-woken"
             if not marker.exists():
-                try:
-                    sfx = deliver_wake(f, H.get(f), reg["wake"],
-                                       f"job {job} overdue by {int(now - dl)}s, "
-                                       f"no result yet{tail}")
-                    marker.write_text(S.now_utc() + "\n")
-                    line += f"; watcher woken{sfx}"
-                except SystemExit as e:
-                    line += f"; wake FAILED ({e})"
+                with S.state_lock(f, "jobs"):
+                    if not marker.exists():  # re-test inside the lock: wake ONCE
+                        try:
+                            sfx = deliver_wake(f, H.get(f), reg["wake"],
+                                               f"job {job} overdue by {int(now - dl)}s, "
+                                               f"no result yet{tail}")
+                            marker.write_text(S.now_utc() + "\n")
+                            line += f"; watcher woken{sfx}"
+                        except SystemExit as e:
+                            line += f"; wake FAILED ({e})"
         print(line)
     return 0
 

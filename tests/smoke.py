@@ -1760,7 +1760,7 @@ def main() -> int:
         expect_contains(r.stdout, "0 fail", "verdict-backed evidence clears the warning")
         # duplicate publication of the same evidence is a no-op
         vfile = sorted((st / "evidence" / "880").glob("verdict*.md"))[-1]
-        eid = hashlib.sha256(vfile.read_bytes()).hexdigest()[:16]
+        eid = hashlib.sha256(f"880|{harness_sha}|1".encode()).hexdigest()[:16]
         (st / "progress" / "journal.jsonl").write_text(
             (st / "progress" / "journal.jsonl").read_text() + json.dumps(
                 {"event": eid, "objective": 1, "ticket": "880",
@@ -1821,6 +1821,67 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the evidence fixtures")
+
+        print("[47] advancement provenance (#102)")
+        # [45] cleaned its objective away; [47] needs one to advance
+        law.write_text(law.read_text().replace(
+            "Codicil stores them and never invents metrics.\n",
+            "Codicil stores them and never invents metrics.\n" + obj45))
+        # invalid --advance must not leave consequential state behind
+        codic(repo, "ticket", "new", "881", "--role", "implementer", "--title", "prov",
+              "--question", "Q881?", "--accept", "true")
+        codic(repo, "ticket", "move", "881", "review")
+        ev881 = st / "evidence" / "881"
+        r = codic(repo, "verdict", "881", "accept", "--commit", harness_sha,
+                  "--model", "gpt-5.2", "--advance", "99", expect=1)
+        expect_contains(r.stdout + r.stderr, "objectives are 1..", "out-of-range advance refused")
+        assert not ev881.exists() or not list(ev881.glob("verdict*.md")), \
+            "a refused verdict wrote a verdict file"
+        t881 = sorted((st / "queue" / "review").glob("881-*.md"))[0]
+        assert "reviews: 1" not in t881.read_text(), "a refused verdict bumped review counters"
+        r = codic(repo, "verdict", "881", "reject", "--commit", harness_sha,
+                  "--model", "gpt-5.2", "--advance", "1", expect=1)
+        expect_contains(r.stdout + r.stderr, "belongs to an accept", "advance on reject refused")
+        # re-accepting identical evidence is a no-op: the event id is the
+        # evidence tuple, so mutable review counters cannot mint new ids
+        codic(repo, "verdict", "881", "accept", "--commit", harness_sha,
+              "--model", "gpt-5.2", "--advance", "1")
+        r = codic(repo, "verdict", "881", "accept", "--commit", harness_sha,
+                  "--model", "gpt-5.2", "--advance", "1")
+        expect_contains(r.stdout, "already recorded", "identical re-accept replays as no-op")
+        ev881 = [json.loads(ln) for ln in (st / "progress" / "journal.jsonl").read_text().splitlines()
+                 if json.loads(ln)["ticket"] == "881"]
+        assert len(ev881) == 1, f"identical evidence minted {len(ev881)} events"
+        # a reject verdict cannot back an advancement event
+        codic(repo, "ticket", "new", "882", "--role", "implementer", "--title", "rej",
+              "--question", "Q882?", "--accept", "true")
+        codic(repo, "ticket", "move", "882", "review")
+        codic(repo, "verdict", "882", "reject", "--commit", harness_sha, "--model", "gpt-5.2",
+              "--note", "nope")
+        v882 = sorted((st / "evidence" / "882").glob("verdict*.md"))[-1]
+        journal47 = st / "progress" / "journal.jsonl"
+        saved47 = journal47.read_text()
+        journal47.write_text(json.dumps(
+            {"event": "ffff" * 4, "objective": 1, "ticket": "882", "verdict": v882.name,
+             "commit": harness_sha,
+             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "non-accept verdict", "a reject cannot back advancement")
+        journal47.write_text(saved47)
+        for p47 in (st / "asks").glob("*-progress-1.md"):
+            p47.unlink()
+        for p47 in (st / "queue" / "review").glob("88*-*.md"):
+            p47.unlink()
+        for p47 in (st / "queue" / "ready").glob("88*-*.md"):
+            p47.unlink()
+        import shutil as _sh47
+        _sh47.rmtree(st / "evidence" / "881", ignore_errors=True)
+        _sh47.rmtree(st / "evidence" / "882", ignore_errors=True)
+        (st / "progress" / "journal.jsonl").unlink(missing_ok=True)
+        law.write_text(law.read_text().replace(obj45, ""))
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the provenance fixtures")
 
         print("[46] law enforcement audit (#89)")
         r = codic(repo, "law", "audit", expect=1)
