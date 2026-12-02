@@ -118,3 +118,20 @@ stay human: keep Law short (every token is per-boot, per-agent), write
 complete contracts once instead of three wake-pinned corrections, and let
 `codic check` stay green — a red check makes every agent re-derive what the
 state should have said.
+
+## Measured boot payloads
+
+Measured on a fresh init (2026-12-01, `--backend none`): boot manifest
+~750 tokens, STATE.md ~870, BOARD.md ~53. The manifest carries Law,
+Objectives, and the board; Census lives in STATE.md, not the board, so
+the manifest contains no duplicated block. Every mechanism that grows
+these payloads is budget-enforced (I1: Law 2,048 / Census 1,024 / board
+8,192), and the budgets are law, not config — an agent's per-boot read
+cannot silently grow past the point where fleet count times tokens
+becomes the bill.
+
+The manifest is delivered once per boot/rotation, not per wake: an
+epoch-managed wake is one line (6.5), and rotation replaces the payload
+rather than appending to it. Repeated historical context injection has
+no path in the mechanism: sessions boot from the manifest, and the
+manifest is generated from current state, never from transcripts.
