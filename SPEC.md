@@ -705,9 +705,20 @@ available, so an integrity failure mid-flight strands neither work nor a
 held device. Improvements to Codicil have one path: file the change
 upstream; the maintainer merges. `codic harness audit` is the
 maintainer-side check: it compares the install against the live upstream,
-which the fleet's own clone cannot rewrite. Filesystem immutability
-(chattr, read-only mounts) is opportunistic hardening where the host
-supports it; it is not the mechanism.
+which the fleet's own clone cannot rewrite.
+
+Three levels, honestly separated (#105). **Accidental modification** —
+tree-vs-HEAD drift — is detected by I22. **Tampering that commits into
+the local clone** clears tree-vs-HEAD drift; the maintainer-approved
+anchor revision (`state/gates/harness.toml`, `rev = "<sha>"`) closes
+that by pinning the expected HEAD, so moving HEAD is itself reported as
+drift. **Independently protected identity** is the upstream remote:
+`harness audit --remote` is the only comparison the fleet cannot
+influence. All three are detection; none prevents a write. Git
+inspection failures are fail-closed: unverifiable identity is drift,
+never a clean tree. Filesystem immutability (chattr, read-only mounts)
+is opportunistic hardening where the host supports it; it is not the
+mechanism.
 
 ### 6.13 Burn budgets
 
