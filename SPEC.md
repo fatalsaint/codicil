@@ -731,8 +731,8 @@ mechanism.
 Sessions are the fleet's scarcest resource, and the demonstrated failure
 is paying for the same investigation twice: a ticket stalls, a successor
 ticket (or a reworded contract) starts the same work on a fresh counter.
-Burn is therefore inherited. Every dispatch increments the ticket's
-`burn`; the budget is computed over the **package** — the transitive
+Burn is therefore inherited. Every delivered dispatch records a charge;
+the budget is computed over the **package**, the transitive
 closure of `parent:` edges — so siblings share it and a successor starts
 already in the lineage's debt. `blocked-by` does not inherit: dependency
 is not lineage. Contract changes, new tickets, and raised asks never
@@ -742,6 +742,14 @@ freezes dispatch **within the package** and raises one ask at the root;
 unrelated packages keep running. The check and the increment share one
 lock, so concurrent dispatches cannot collectively overcommit. Parent
 edges must resolve and stay acyclic (I23) — the rollup walks them.
+
+Membership is exact: a ticket belongs only to the root reached by its
+parent chain. Dispatch admission, delivery and charging share the same
+lock. A refusal before delivery does not increment either the evidence
+log or the display counter. A successful file dispatch charges after its
+artifact is written; a successful `--send` charges after wake delivery,
+even if a later claim, model stamp or watchdog operation fails. Historical
+records and existing grants are not changed by the hotfix.
 
 ### 6.14 Role authorization
 

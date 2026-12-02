@@ -920,10 +920,6 @@ def main() -> int:
         codic(repo, "ticket", "new", "28", "--role", "implementer", "--title", "arch hardening",
               "--question", "Q28?", "--accept", "true")
         r = codic(repo, "dispatch", "28", "--delta", "harden", "--send", "arch1", expect=1)
-        expect_contains(r.stdout, "state/skills/architect.md",
-                        "cross-role dispatch boots the recipient's skill")
-        expect_contains(r.stdout, "Ticket-role: implementer", "header names both roles")
-        expect_contains(r.stdout, "Role: architect", "header leads with the boot role")
         # full send path (stubbed interactive backend): claim and model stamp
         r = subprocess.run([sys.executable, "-c",
             "import sys, argparse; sys.path.insert(0, sys.argv[1])\n"
@@ -941,6 +937,11 @@ def main() -> int:
             "                       send='arch1', fresh=False, no_watch=True)\n"
             "raise SystemExit(cli.cmd_dispatch(f, a))",
             libdir, str(repo)], capture_output=True, text=True)
+        expect_contains(r.stdout, "state/skills/architect.md",
+                        "cross-role dispatch boots the recipient's skill")
+        expect_contains(r.stdout, "Ticket-role: implementer", "header names both roles")
+        expect_contains(r.stdout, "Role: architect", "header leads with the boot role")
+        assert r.returncode == 0, f"cross-role delivery failed: {r.stderr}"
         t28 = next((st / "queue" / "ready").glob("28-*.md")).read_text()
         if "model: test/arch-model" in t28:
             print("  ✓ dispatched model follows the recipient slot")
@@ -2187,6 +2188,261 @@ def main() -> int:
         codic(repo, "board")
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the burn fixtures")
+
+        print("[48] package lineage membership hotfix (#116)")
+        cfg = repo / ".codic" / "codic.toml"
+        cfg.write_text(cfg.read_text().replace("package = 12", "package = 3", 1))
+        for tid48, parent48, blocked48 in (
+                ("860", "", ""), ("861", "860", ""), ("862", "860", ""),
+                ("863", "862", ""), ("870", "", "860"), ("871", "870", ""),
+                ("880", "", ""), ("872", "", ""), ("873", "", ""),
+                ("874", "", ""), ("875", "", ""), ("876", "", ""),
+                ("890", "", ""), ("891", "890", ""), ("892", "890", ""),
+                ("893", "890", ""), ("894", "890", ""), ("900", "", "890")):
+            args = ["ticket", "new", tid48, "--role", "implementer",
+                    "--title", f"lin{tid48}", "--question", f"Q{tid48}?",
+                    "--accept", "true"]
+            if parent48:
+                args += ["--parent", parent48]
+            if blocked48:
+                args += ["--blocked-by", blocked48]
+            codic(repo, *args)
+
+        def _ticket48(tid48):
+            return next((st / "queue" / "ready").glob(f"{tid48}-*.md"))
+
+        def _burn_state48(tid48):
+            p48 = _ticket48(tid48)
+            log48 = st / "evidence" / tid48 / "dispatches.log"
+            return p48.read_bytes(), log48.read_bytes() if log48.exists() else None
+
+        def _unchanged48(tid48, before48, why48):
+            after48 = _burn_state48(tid48)
+            assert after48[0] == before48[0], f"{why48} changed ticket {tid48} frontmatter"
+            assert after48[1] == before48[1], f"{why48} changed ticket {tid48} dispatch log"
+
+        def _log48(tid48, n48):
+            d48 = st / "evidence" / tid48
+            d48.mkdir(parents=True, exist_ok=True)
+            (d48 / "dispatches.log").write_text("".join(
+                f"2026-12-01T0{n48}:0{tid48[-1]}:00Z file sha256=beef{n48}{tid48}{i}\n"
+                for i in range(n48)))
+
+        for tid48, count48 in (("860", 2), ("861", 1), ("862", 1), ("863", 1),
+                               ("870", 1), ("871", 1), ("880", 1)):
+            _log48(tid48, count48)
+
+        # The root, its child, sibling, and grandchild all see the same five
+        # package charges, but unrelated roots do not.
+        for tid48 in ("860", "861", "862", "863"):
+            before48 = _burn_state48(tid48)
+            r = codic(repo, "dispatch", tid48, "--delta", "spent package", expect=1)
+            expect_contains(r.stderr, "package 860 has spent 5 dispatches (budget 3)",
+                            f"ticket {tid48} is refused on its root's rollup")
+            _unchanged48(tid48, before48, f"exhaustion refusal for {tid48}")
+
+        # A dependency is not package ancestry. Root 870 already has two
+        # charges of its own and can spend its last budget unit despite 860.
+        r = codic(repo, "dispatch", "871", "--delta", "dependency is separate")
+        expect_contains(r.stdout, "recorded in evidence/871/dispatches.log",
+                        "blocked-by does not inherit the dependency's package spend")
+        r = codic(repo, "dispatch", "880", "--delta", "unrelated root")
+        expect_contains(r.stdout, "recorded in evidence/880/dispatches.log",
+                        "an unrelated root runs while package 860 is exhausted")
+
+        # A grant on 870 cannot release 860. A grant on the correct root can,
+        # and dispatch preserves both grant files and the existing charge log.
+        (st / "burn").mkdir(exist_ok=True)
+        grant870 = st / "burn" / "870.grant"
+        grant860 = st / "burn" / "860.grant"
+        grant870.write_text("1\n")
+        before48 = _burn_state48("861")
+        r = codic(repo, "dispatch", "861", "--delta", "wrong root grant", expect=1)
+        expect_contains(r.stderr, "package 860 has spent 5 dispatches (budget 3)",
+                        "a grant on another root does not release this freeze")
+        _unchanged48("861", before48, "wrong-root grant refusal")
+        assert grant870.read_text() == "1\n", "dispatch changed the unrelated grant"
+        grant860.write_text("3\n")
+        old860logs = {
+            tid48: (st / "evidence" / tid48 / "dispatches.log").read_bytes()
+            for tid48 in ("860", "861", "862", "863")
+        }
+        r = codic(repo, "dispatch", "861", "--delta", "correct root grant")
+        expect_contains(r.stdout, "recorded in evidence/861/dispatches.log",
+                        "the root's own grant releases its package")
+        assert grant860.read_text() == "3\n", "dispatch changed the correct grant"
+        for tid48, oldlog48 in old860logs.items():
+            log48 = st / "evidence" / tid48 / "dispatches.log"
+            lines48 = log48.read_bytes()
+            if tid48 == "861":
+                assert lines48.startswith(oldlog48), "the grant rewrote prior dispatch history"
+                assert len(lines48.splitlines()) == 2, "the accepted grant dispatch was not charged"
+            else:
+                assert lines48 == oldlog48, f"grant dispatch changed ticket {tid48}'s history"
+
+        # Invalid ancestry refuses at dispatch admission without charging or
+        # rewriting the already-recorded frontmatter or evidence.
+        p861 = _ticket48("861")
+        valid861 = p861.read_bytes()
+        p861.write_bytes(valid861.replace(b"parent: 860", b"parent: 861"))
+        before48 = _burn_state48("861")
+        r = codic(repo, "dispatch", "861", "--delta", "cycle", expect=1)
+        expect_contains(r.stderr, "parent chain contains a cycle",
+                        "a parent cycle still refuses dispatch")
+        _unchanged48("861", before48, "cycle refusal")
+        p861.write_bytes(valid861)
+
+        p863 = _ticket48("863")
+        valid863 = p863.read_bytes()
+        p863.write_bytes(valid863.replace(b"parent: 862", b"parent: 899"))
+        before48 = _burn_state48("863")
+        r = codic(repo, "dispatch", "863", "--delta", "missing parent", expect=1)
+        expect_contains(r.stderr, "parent 899 does not exist",
+                        "a missing parent still refuses dispatch")
+        _unchanged48("863", before48, "missing-parent refusal")
+        p863.write_bytes(valid863)
+
+        # Independent unspent roots reach their intended refusal gates.
+        claim_path48 = st / "claims" / "870.claim"
+        assert not claim_path48.exists(), "claim fixture unexpectedly already exists"
+        claim_path48.write_text(json.dumps(
+            {"slot": "impl8", "epoch": 4, "at": "2026-12-01T00:00:00Z"}) + "\n")
+        before48 = _burn_state48("872")
+        r = codic(repo, "dispatch", "872", "--delta", "claim refusal", "--send", "impl8",
+                  expect=1)
+        expect_contains(r.stderr, "slot 'impl8' still holds ticket 870",
+                        "claim refusal happens before delivery")
+        _unchanged48("872", before48, "claim refusal")
+        claim_path48.unlink()
+
+        before48 = _burn_state48("873")
+        r = codic(repo, "dispatch", "873", "--delta", "backend unavailable", "--send", "impl7",
+                  expect=1)
+        expect_contains(r.stderr, "backend 'none' cannot prompt agents",
+                        "backend delivery failure is refused")
+        _unchanged48("873", before48, "backend delivery failure")
+
+        # A no-send artifact is a successful delivery and charges both records.
+        before48 = _burn_state48("874")
+        r = codic(repo, "dispatch", "874", "--delta", "file delivery")
+        expect_contains(r.stdout, "recorded in evidence/874/dispatches.log",
+                        "file dispatch records its charge")
+        assert list((st / "dispatch").glob("874-*.md")), "successful file dispatch has no artifact"
+        after48 = _burn_state48("874")
+        expect_contains(after48[0].decode(), "\nburn: 1\n",
+                        "successful file dispatch updates the display counter")
+        assert before48[1] is None and len(after48[1].splitlines()) == 1, \
+            "successful file dispatch did not add exactly one evidence charge"
+
+        # The verdict pins the ticket bytes. A file dispatch still charges the
+        # evidence log without rewriting that pinned record.
+        codic(repo, "verdict", "876", "accept", "--commit", harness_sha,
+              "--model", "gpt-5.2")
+        p876 = _ticket48("876")
+        pinned876 = p876.read_bytes()
+        r = codic(repo, "dispatch", "876", "--delta", "pinned ticket")
+        expect_contains(r.stdout, "recorded in evidence/876/dispatches.log",
+                        "pinned file dispatch records its charge")
+        assert p876.read_bytes() == pinned876, "dispatch rewrote verdict-pinned ticket bytes"
+        assert len((st / "evidence" / "876" / "dispatches.log").read_text().splitlines()) == 1, \
+            "pinned dispatch did not charge the evidence log"
+
+        # Real cmd_dispatch delivers through a controlled backend, then the
+        # watchdog target refuses to resolve. The delivered assignment remains
+        # charged despite that later failure.
+        delivered48 = tmp / "watchdog-delivered-875"
+        before48 = _burn_state48("875")
+        r48 = subprocess.run([sys.executable, "-c",
+            "import sys, argparse; sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from codic.config import Codic\n"
+            "from codic import cli\n"
+            "class Stub:\n"
+            "    name = 'controlled'; interactive = True\n"
+            "    def prompt(self, name, text, wait, timeout_ms):\n"
+            "        Path(sys.argv[3]).write_text('delivered\\\\n')\n"
+            "        return ''\n"
+            "    def resolve(self, name): return False\n"
+            "import codic.harness as H\n"
+            "H.get = lambda f: Stub()\n"
+            "f = Codic(Path(sys.argv[2]) / '.codic')\n"
+            "a = argparse.Namespace(id='875', delta='delivered before watchdog fails',\n"
+            "    budget='default', send='impl6', fresh=False, no_watch=False, force=False)\n"
+            "raise SystemExit(cli.cmd_dispatch(f, a))",
+            libdir, str(repo), str(delivered48)], capture_output=True, text=True)
+        if r48.returncode == 1:
+            print("  ✓ watchdog setup fails after delivered wake")
+        else:
+            FAILURES.append(f"watchdog failure exit {r48.returncode} != 1\n{r48.stderr[-800:]}")
+            print("  ✗ watchdog setup fails after delivered wake")
+        expect_contains(r48.stderr, "watchdog wake target",
+                        "the failure follows successful delivery")
+        if delivered48.exists():
+            expect_contains(delivered48.read_text(), "delivered",
+                            "the controlled backend delivered the wake")
+        else:
+            FAILURES.append("controlled backend did not record delivery")
+            print("  ✗ the controlled backend delivered the wake")
+        after48 = _burn_state48("875")
+        expect_contains(after48[0].decode(), "\nburn: 1\n",
+                        "delivered wake remains charged after watchdog failure")
+        assert before48[1] is None and len(after48[1].splitlines()) == 1, \
+            "delivered wake did not add exactly one evidence charge"
+
+        # Four simultaneous assignments against a fresh three-charge package
+        # must yield exactly three successes and three charge records.
+        r48 = subprocess.run([sys.executable, "-c",
+            "import subprocess, sys; from pathlib import Path\n"
+            "root = Path(sys.argv[1])\n"
+            "cmd = [sys.executable, str(root / '.codic' / 'bin' / 'codic')]\n"
+            "procs = [subprocess.Popen(cmd + ['dispatch', t, '--delta', 'parallel'],\n"
+            "    cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)\n"
+            "    for t in ('891', '892', '893', '894')]\n"
+            "results = []\n"
+            "for p in procs:\n"
+            "    out, err = p.communicate()\n"
+            "    results.append((p.returncode, out, err))\n"
+            "ok = sum(rc == 0 for rc, _, _ in results)\n"
+            "refused = sum(rc == 1 and 'package 890 has spent 3 dispatches' in err\n"
+            "              for rc, _, err in results)\n"
+            "ev = root / '.codic' / 'state' / 'evidence'\n"
+            "charged = sum(len((ev / t / 'dispatches.log').read_text().splitlines())\n"
+            "              for t in ('891', '892', '893', '894')\n"
+            "              if (ev / t / 'dispatches.log').exists())\n"
+            "print(f'successes={ok} refused={refused} charges={charged}')\n"
+            "if (ok, refused, charged) != (3, 1, 3): raise SystemExit(1)\n",
+            str(repo)], capture_output=True, text=True)
+        expect_contains(r48.stdout, "successes=3 refused=1 charges=3",
+                        "concurrent dispatches spend exactly the package budget")
+        if r48.returncode != 0:
+            FAILURES.append(f"concurrent dispatch accounting failed: {r48.stderr[-800:]}")
+        r = codic(repo, "dispatch", "900", "--delta", "after unrelated package freeze")
+        expect_contains(r.stdout, "recorded in evidence/900/dispatches.log",
+                        "a dependency of the exhausted concurrent package still runs")
+        assert sum(len((st / "evidence" / tid48 / "dispatches.log").read_text().splitlines())
+                   for tid48 in ("891", "892", "893", "894")
+                   if (st / "evidence" / tid48 / "dispatches.log").exists()) == 3, \
+            "unrelated dispatch changed the exhausted package's three charges"
+
+        ids48 = ("860", "861", "862", "863", "870", "871", "880", "872", "873",
+                 "874", "875", "876", "890", "891", "892", "893", "894", "900")
+        for tid48 in ids48:
+            for state48 in ("ready", "doing", "done"):
+                for p48 in (st / "queue" / state48).glob(f"{tid48}-*.md"):
+                    p48.unlink()
+            for p48 in (st / "dispatch").glob(f"{tid48}-*.md"):
+                p48.unlink()
+            (st / "claims" / f"{tid48}.claim").unlink(missing_ok=True)
+            shutil.rmtree(st / "evidence" / tid48, ignore_errors=True)
+        for p48 in (st / "asks").glob("*-860.md"):
+            p48.unlink()
+        for p48 in (st / "asks").glob("*-890.md"):
+            p48.unlink()
+        shutil.rmtree(st / "burn", ignore_errors=True)
+        cfg.write_text(cfg.read_text().replace("package = 3", "package = 12", 1))
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the lineage fixtures")
 
         print("[39] harness integrity (#82)")
         r = codic(repo, "harness", "audit")
