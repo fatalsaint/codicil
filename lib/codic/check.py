@@ -692,7 +692,11 @@ def run_check(f, backend) -> int:
             for i24, o24 in enumerate(objs24, 1):
                 fresh = False
                 for e24 in events24:
-                    if int(e24.get("objective") or 0) != i24:
+                    try:
+                        obj24 = int(e24.get("objective") or 0)
+                    except (ValueError, TypeError):
+                        obj24 = -1
+                    if obj24 != i24:
                         continue
                     tp24 = None
                     for d24 in STATE_DIRS:
@@ -710,14 +714,29 @@ def run_check(f, backend) -> int:
                         warn("I24", f"advancement event {e24.get('event', '?')} has no "
                                     "verdict behind it; not evidence")
                         continue
+                    # #101: age is precise elapsed seconds, not truncated days
+                    # (a 1d window must not bless 36h-old evidence), and a
+                    # malformed or far-future stamp is invalid evidence, not
+                    # free freshness. Boundary: fresh iff elapsed <= window,
+                    # with a 15-minute clock-skew allowance for future stamps.
+                    at24 = e24.get("at")
+                    if not isinstance(at24, str):
+                        warn("I24", f"advancement event {e24.get('event', '?')} has a "
+                                    "malformed timestamp; not evidence")
+                        continue
                     try:
-                        age24 = (datetime.datetime.now(datetime.timezone.utc)
-                                 - datetime.datetime.strptime(e24.get("at", ""),
-                                                               "%Y-%m-%dT%H:%M:%SZ")
-                                 .replace(tzinfo=datetime.timezone.utc)).days
-                    except ValueError:
-                        age24 = 0
-                    if age24 <= pwin:
+                        ts24 = datetime.datetime.strptime(at24, "%Y-%m-%dT%H:%M:%SZ") \
+                                                   .replace(tzinfo=datetime.timezone.utc)
+                    except (ValueError, TypeError):
+                        warn("I24", f"advancement event {e24.get('event', '?')} has a "
+                                    "malformed timestamp; not evidence")
+                        continue
+                    age24 = (datetime.datetime.now(datetime.timezone.utc) - ts24).total_seconds()
+                    if age24 < -900:
+                        warn("I24", f"advancement event {e24.get('event', '?')} is stamped "
+                                    f"{int(-age24)}s in the future; not evidence")
+                        continue
+                    if max(age24, 0.0) <= pwin * 86400:
                         fresh = True
                         break
                 if not fresh:

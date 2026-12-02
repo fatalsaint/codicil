@@ -746,7 +746,11 @@ progress. `check` (I24) verifies each event's verdict actually exists and
 carries the claimed commit — forged or stale events warn and do not
 count — and when an objective has no valid event within the configured
 window, one scoped ask is raised for that objective alone. Codicil
-detects absence; interpretation stays with the project.
+detects absence; interpretation stays with the project. Freshness is
+precise: an event counts while its elapsed age is within the window
+(whole and fractional alike), a malformed or far-future stamp is
+invalid evidence that warns instead of resetting the clock, and the
+escalation stays scoped to the one objective — never a global freeze.
 
 ### 6.16 Law enforcement audit
 
