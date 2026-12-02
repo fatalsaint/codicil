@@ -82,6 +82,13 @@ a ticket, and the ledger records the ruling.
 - **Read** `STATE.md`. Two minutes. Census gives queue counts, gate rows with
   live numbers, the critical path, resource holders, the roster, and armed
   watchdogs. That is the whole status meeting.
+- **Keep the three progress notions apart.** *Objective coverage* (the board
+  block: does each objective have live work?) says attention exists, not that
+  it moves. *Ticket completion* (`done` counts) says contracts landed, not
+  that anything advanced. *Accepted advancement* (verdict-backed events,
+  6.15) is the only notion that resets an objective's clock, and only when a
+  reviewer's accept names the objective (`--advance N`). A green board with a
+  silent advancement journal is the failure mode all three exist to catch.
 - **Drill down** only when a row interests you: the BOARD line, then the ticket.
 - **Decide** by editing your Law lines and appending a ledger entry
   (`codic ledger --title "..." --body "..."`). That is the mechanism for
@@ -245,3 +252,24 @@ never a longer prompt.
 | 7 | maintainer decides predicates | anytime |
 | 8 | mechanical after 2+6 absorb the old text | last |
 | 9 | automatic | follows |
+
+## Recovery playbook
+
+Everything an agent knows lives on disk. After any loss — killed panes, a
+crashed box, an orchestrator that died mid-incident:
+
+1. `codic check; echo $?` — is the state itself honest? Green means the
+   queue, ledger, gates, and evidence agree; red names the file.
+2. `codic status` — board counts, running jobs, finished-unacknowledged
+   jobs (`codic jobs --ack <job>` after reading a result), open asks,
+   resource holders.
+3. `codic epoch rotate <slot>` or `codic launch <role>` — the successor
+   boots from the manifest (Law, board, jobs, asks), not from memory.
+4. A held device is never stranded: `codic window close <res>` is
+   finalization and works even while integrity is red (6.12).
+
+Session replacement is the same path in miniature: rotation is a wake-boundary
+swap that hands off pointers, and the original wake rides along so no signal
+is lost. Detached jobs outlive all of it — completion lands in the result
+file before any notification is attempted, and finished-unacknowledged jobs
+surface at every boot until someone reads them.
