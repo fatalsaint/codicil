@@ -743,6 +743,14 @@ unrelated packages keep running. The check and the increment share one
 lock, so concurrent dispatches cannot collectively overcommit. Parent
 edges must resolve and stay acyclic (I23) — the rollup walks them.
 
+Membership is exact: a ticket belongs only to the root reached by its
+parent chain. Dispatch admission, delivery and charging share the same
+lock. A refusal before delivery does not increment either the evidence
+log or the display counter. A successful file dispatch charges after its
+artifact is written; a successful `--send` charges after wake delivery,
+even if a later claim, model stamp or watchdog operation fails. Historical
+records and existing grants are not changed by the hotfix.
+
 ### 6.14 Role authorization
 
 Fencing answers who is acting; authorization answers what that identity
