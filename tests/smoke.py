@@ -1777,6 +1777,38 @@ def main() -> int:
                  "verdict": vfile.name, "commit": harness_sha, "at": "2026-01-01T00:00:00Z"}) + "\n")
         r = codic(repo, "check")
         expect_contains(r.stdout, "I24", "stale evidence leaves the clock running")
+        # #101: fractional ages are precise, not truncated days: 26h old is
+        # stale under a 1d window (the .days bug called it fresh)
+        fresh_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        (st / "progress" / "journal.jsonl").write_text(json.dumps(
+            {"event": eid, "objective": 1, "ticket": "880", "verdict": vfile.name,
+             "commit": harness_sha,
+             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                 time.gmtime(time.time() - 26 * 3600))}) + "\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "I24", "26h evidence is stale under a 1d window")
+        # inside the boundary: 22h old is fresh
+        (st / "progress" / "journal.jsonl").write_text(json.dumps(
+            {"event": eid, "objective": 1, "ticket": "880", "verdict": vfile.name,
+             "commit": harness_sha,
+             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                 time.gmtime(time.time() - 22 * 3600))}) + "\n")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "22h evidence is fresh under a 1d window")
+        # malformed and future stamps are invalid evidence, never free freshness
+        for bad_at, why in (("garbage", "malformed timestamp"),
+                            (12345, "non-string timestamp"),
+                            (time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                           time.gmtime(time.time() + 86400)), "future")):
+            (st / "progress" / "journal.jsonl").write_text(json.dumps(
+                {"event": eid, "objective": 1, "ticket": "880", "verdict": vfile.name,
+                 "commit": harness_sha, "at": bad_at}) + "\n")
+            r = codic(repo, "check")
+            assert "Traceback" not in r.stderr, f"check crashed on {why} timestamp"
+            expect_contains(r.stdout, "I24", f"{why} timestamp is not evidence")
+        (st / "progress" / "journal.jsonl").write_text(json.dumps(
+            {"event": eid, "objective": 1, "ticket": "880", "verdict": vfile.name,
+             "commit": harness_sha, "at": fresh_at}) + "\n")
         for p45 in (st / "asks").glob("*-progress-1.md"):
             p45.unlink()
         (st / "progress" / "journal.jsonl").unlink()
