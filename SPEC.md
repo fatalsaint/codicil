@@ -356,6 +356,14 @@ the resource marker. It:
 - refuses to run if a ticket file sits in an unknown directory;
 - writes via tmp+rename.
 
+State writes are concurrency-safe by construction (#103): every rewrite
+goes through a uniquely-named temp file and an atomic rename, so a
+reader never sees a partial file; every check-then-mutate sequence
+(ledger id assignment, advancement journal append, ticket transition,
+epoch swap, deadline wake) holds one `flock` on its domain under
+`state/locks/`. Same host, same filesystem — no database, no
+distributed locking. Window admission stays `O_EXCL`-atomic.
+
 The board also reports liveness (#70): ready work whose `blocked-by` is
 empty, free role capacity, and no dispatch within `[watchdog].after_secs`
 produce an `idle capacity` block naming the exact blocker per ticket —
@@ -740,12 +748,15 @@ means — the project does — but it refuses to let an objective go quiet
 without anyone noticing. An advancement event is an accept verdict that
 names the objective it advances (`codic verdict --advance N`); the
 verdict is the event's provenance, so an agent's unsupported declaration
-is not evidence and cannot reset the clock. The event id is the verdict's
-content hash: republishing the same evidence is a no-op, never new
-progress. `check` (I24) verifies each event's verdict actually exists and
-carries the claimed commit — forged or stale events warn and do not
-count — and when an objective has no valid event within the configured
-window, one scoped ask is raised for that objective alone. Codicil
+is not evidence and cannot reset the clock. The event id is the hash of
+the evidence tuple — ticket, accepted commit, objective — so replaying
+identical evidence is a no-op no matter how the ticket's mutable review
+metadata moved, while each distinct accepted revision stays a distinct
+event. `check` (I24) verifies the backing verdict exists, carries the
+claimed commit, and is an ACCEPT — a reject verdict or forged event
+warns and does not count. When an objective has no valid event within
+the configured window, one scoped ask is raised for that objective
+alone. Codicil
 detects absence; interpretation stays with the project. Freshness is
 precise: an event counts while its elapsed age is within the window
 (whole and fractional alike), a malformed or far-future stamp is
