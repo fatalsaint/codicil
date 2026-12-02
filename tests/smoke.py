@@ -54,11 +54,12 @@ def main() -> int:
         shutil.copytree(HERE, repo / ".codic")
         # #82: the install identity is the clone's HEAD; pin the copied
         # working tree so I22 has a clean baseline (production installs by
-        # `git clone`, which is clean by construction)
+        # `git clone`, which is clean by construction). A clean copy needs
+        # no commit: HEAD is already the identity.
         subprocess.run(["git", "-C", str(repo / ".codic"), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(repo / ".codic"), "-c", "user.name=smoke",
                         "-c", "user.email=smoke@local", "commit", "-qm", "smoke identity"],
-                       check=True)
+                       capture_output=True)
         codic(repo, "init", "--backend", "none")
         expect_contains((repo / ".gitignore").read_text(), ".codic/", "outer .gitignore ignores .codic/")
         expect_contains((repo / "AGENTS.md").read_text(), "<!-- BEGIN codic -->", "AGENTS.md wired")
