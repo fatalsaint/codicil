@@ -1658,6 +1658,36 @@ def main() -> int:
                         "a bad authority name fails at config load")
         cfg.write_text(cfg.read_text().replace(
             '[authz]\nreviewer = ["verdict", "nonsense"]\n', ""))
+        # #104: strict mode closes the omit-the---as hole for consequential
+        # mutations; maintainer env var keeps maintainer operation working
+        cfg.write_text(cfg.read_text() + '\n[authz]\nstrict = true\nreviewer = ["verdict", "ask"]\n')
+        r = codic(repo, "ticket", "new", "851", "--role", "implementer", "--title", "strict",
+                  "--question", "Q851?", "--accept", "true", expect=1)
+        expect_contains(r.stderr, "names no slot", "strict refuses an unattributed mutation")
+        env = dict(os.environ, CODIC_MAINTAINER="1")
+        r = subprocess.run([sys.executable, str(repo / ".codic" / "bin" / "codic"),
+                            "ticket", "new", "851", "--role", "implementer", "--title", "strict",
+                            "--question", "Q851?", "--accept", "true"],
+                           cwd=str(repo), capture_output=True, text=True, env=env)
+        expect_contains(r.stdout, "created", "CODIC_MAINTAINER=1 keeps maintainer operation")
+        r = codic(repo, "ticket", "move", "851", "review", "--as", "ghost9", expect=1)
+        expect_contains(r.stderr, "not a roster-recognized identity",
+                        "strict refuses an unknown slot")
+        roster85 = repo / ".codic" / "state" / "roster.json"
+        import json as _j85
+        rr85 = _j85.loads(roster85.read_text()) if roster85.exists() else {}
+        rr85["rogue9"] = {"role": "unlisted-role", "started": "2026-12-01T00:00:00Z"}
+        roster85.write_text(_j85.dumps(rr85))
+        r = codic(repo, "ticket", "move", "851", "review", "--as", "rogue9", expect=1)
+        expect_contains(r.stderr, "absent from [authz]", "strict refuses an unlisted role")
+        rr85.pop("rogue9", None)
+        roster85.write_text(_j85.dumps(rr85))
+        cfg.write_text(cfg.read_text().replace(
+            '[authz]\nstrict = true\nreviewer = ["verdict", "ask"]\n', ""))
+        codic(repo, "ticket", "move", "851", "review")  # default mode: passes again
+        for p42 in (st / "queue" / "review").glob("851-*.md"):
+            p42.unlink()
+        codic(repo, "board")
         for p42 in (st / "asks").glob("*-7.md"):
             p42.unlink()
         roster42 = repo / ".codic" / "state" / "roster.json"

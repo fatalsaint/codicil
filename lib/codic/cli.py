@@ -1466,13 +1466,35 @@ def _integrity(f: Codic, action: str) -> None:
 
 def _authz(f: Codic, slot: str, authority: str) -> None:
     """#85: fencing says WHO; this says WHAT. A slot's role holds only the
-    authorities its config grants; refusals name the missing authority."""
+    authorities its config grants; refusals name the missing authority.
+
+    #104: this is COOPERATIVE enforcement inside one trust domain - it
+    stops a misconfigured or confused agent, not a hostile process with
+    shell or filesystem access. Default mode passes through when no slot
+    is named (maintainer-operated commands) or the role is unlisted
+    (backward compatibility). `[authz] strict = true` closes the
+    omit-the-`--as` hole for consequential mutations: the slot must be a
+    roster-recognized identity whose role is explicitly listed. The
+    maintainer escape hatch is the documented env var CODIC_MAINTAINER=1
+    - cooperative by design, not authentication."""
+    table = f.cfg.get("authz") or {}
+    strict = bool(table.get("strict"))
     if not slot:
+        if strict and not os.environ.get("CODIC_MAINTAINER"):
+            sys.exit(f"this mutation ({authority}) names no slot: with [authz] strict "
+                     "every consequential command carries --as <roster-slot>, or runs "
+                     "with CODIC_MAINTAINER=1 for maintainer operation (6.14)")
         return
     role = S.roster_load(f).get(slot, {}).get("role", "")
+    if strict:
+        if not role:
+            sys.exit(f"{slot} is not a roster-recognized identity: with [authz] strict "
+                     "consequential mutations require a booted slot (6.14)")
+        if role not in table:
+            sys.exit(f"role {role!r} (slot {slot}) is absent from [authz]: strict mode "
+                     "grants nothing implicitly - list the role and its authorities (6.14)")
     if not role:
         return
-    table = f.cfg.get("authz") or {}
     if role not in table:
         return
     allowed = table[role]

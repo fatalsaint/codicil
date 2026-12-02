@@ -59,7 +59,13 @@ window_days = 14
 # that identity may do. Lists name the canonical mutation boundaries; an
 # empty list grants all. Names: dispatch, merge, verdict, ticket, window,
 # ask, answer, run, report. Defaults reproduce the pre-#85 behavior.
+# This is cooperative enforcement inside one trust domain: it stops a
+# misconfigured agent, not a hostile process with shell access.
+# strict = true closes the omit-the---as hole: consequential mutations
+# require a booted slot whose role is listed; maintainer operation sets
+# CODIC_MAINTAINER=1.
 # [authz]
+# strict = true
 # reviewer = ["verdict", "ask"]
 
 # Launchers. model_flag "" means the model is not passed on the command line

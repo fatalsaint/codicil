@@ -740,6 +740,18 @@ projects define roles and grant them authorities. A refusal names the
 missing authority and the grant list, at the same boundary the fence
 uses: the refusal is the mechanism.
 
+The boundary this draws is cooperative, not authentication: inside one
+trust domain (same user, same filesystem) it stops a misconfigured or
+confused agent; it does not and cannot stop a hostile process with
+shell or filesystem access — OS isolation is the layer for that, and
+Codicil never claims otherwise. Two known pass-throughs in default mode
+are deliberate: commands with no `--as` (maintainer operation) and
+roles absent from the table (backward compatibility). `strict = true`
+closes the first for consequential mutations — the slot must be a
+roster-recognized identity whose role is explicitly listed — while
+`CODIC_MAINTAINER=1` keeps legitimate maintainer operation working.
+Strict mode is opt-in; default mode is unchanged.
+
 ### 6.15 Advancement evidence
 
 Landed tickets are not progress: a fleet can land dozens of tickets

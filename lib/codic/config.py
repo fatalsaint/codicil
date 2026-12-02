@@ -119,6 +119,10 @@ DEFAULTS: dict = {
     # mutation boundaries; empty list = every authority (current behavior).
     # The table is generic - no organizational structure is hardcoded.
     "authz": {
+        # #104: strict = true requires every consequential mutation to name
+        # a roster-recognized slot whose role is listed below; maintainer
+        # operation uses CODIC_MAINTAINER=1. Default off: cooperative mode.
+        "strict": False,
         "orchestrator": ["dispatch", "merge", "verdict", "ticket", "window", "ask", "answer", "run"],
         "architect":    ["verdict", "ask", "answer"],
         "implementer":  ["report", "ask"],
@@ -160,9 +164,12 @@ class Codic:
                                  f"(known: prefix, {', '.join(ROLE_DEFAULTS)})")
             self.cfg["agents"][role] = {**copy.deepcopy(ROLE_DEFAULTS), "prefix": role, **rc}
         # #85: authority names are validated at load, not at refusal time
+        _authz_tbl = self.cfg.get("authz") or {}
+        if "strict" in _authz_tbl and not isinstance(_authz_tbl["strict"], bool):
+            raise SystemExit("codic.toml [authz]: strict must be a boolean")
         bad = {r: sorted(set(v) - set(AUTHORITIES))
-               for r, v in (self.cfg.get("authz") or {}).items()
-               if not isinstance(v, list) or set(v) - set(AUTHORITIES)}
+               for r, v in _authz_tbl.items()
+               if r != "strict" and (not isinstance(v, list) or set(v) - set(AUTHORITIES))}
         if bad:
             raise SystemExit("codic.toml [authz]: unknown authority name(s) "
                              + "; ".join(f"{r}: {', '.join(v)}" for r, v in sorted(bad.items()))
