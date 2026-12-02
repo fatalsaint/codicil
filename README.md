@@ -13,17 +13,25 @@ no agent session is ever oriented by a summary of prior chat.
 answers three questions: what must an agent read when it starts, where current
 truth lives so a superseded ruling can never be mistaken for an active one, and
 who decides whether work is accepted so the party producing a result is never
-the sole party judging it. The full spec is [SPEC.md](SPEC.md) (the spec's
-`fleet-board`/`fleet-check` tools are implemented as `codic board`/`codic
-check`); the day-to-day guide is [OPERATIONS.md](OPERATIONS.md).
+the sole party judging it. Start with the
+[quickstart](docs/quickstart.md) — init to recovery in ten minutes; the full
+spec is [SPEC.md](SPEC.md) (the spec's `fleet-board`/`fleet-check` tools are
+implemented as `codic board`/`codic check`); the day-to-day guide is
+[OPERATIONS.md](OPERATIONS.md); keeping metered fleets affordable is
+[economical-fleets.md](docs/economical-fleets.md).
 
 ## Install
+
+Requires Python 3.11+ (stdlib only, no install step).
 
 ```bash
 cd /path/to/any/repo
 git clone https://gitea.linuxniche.com/FatalSaint/codicil.git .codic
 .codic/bin/codic init
 ```
+
+(If the clone lives elsewhere — a GitHub mirror, an internal forge — point
+`git clone` at it; `codic harness audit --remote` works against any remote.)
 
 `codic init` does five things:
 
@@ -41,8 +49,8 @@ git clone https://gitea.linuxniche.com/FatalSaint/codicil.git .codic
 5. Appends the boot rule to your `AGENTS.md`/`CLAUDE.md` if present (opt out
    with `--no-agents-md`), then runs `codic board` and `codic check`.
 
-Requires Python 3.11+ (stdlib only, no install step). HERDR first: with
-[herdr](https://github.com/your-org/herdr) in `PATH` you get named agents with
+HERDR first: with
+[herdr](https://github.com/herdrdev/herdr) in `PATH` you get named agents with
 lifecycle states (`idle/working/blocked/done`); tmux is a degraded second;
 `backend = "none"` keeps tickets, board, and check usable with no harness at
 all.
@@ -206,6 +214,30 @@ cannot pass its own checker is not running this pattern, it is running vibes.
 | `run --wake <name> -- <cmd>` | detached job with wake registration before launch |
 | `watch arm/cancel/list` | silence watchdog: if an agent has not reported in 30 min, wake the orchestrator with its live state |
 | `config` | print resolved config |
+
+## What Codicil guarantees, and what it does not
+
+Codicil's enforcement is deterministic and mechanical — `codic check` refuses,
+the fence refuses, admission is `O_EXCL`-atomic — but it runs inside one trust
+domain: the user account that owns the state tree.
+
+- **Cooperative, not adversarial.** Role authorization (`[authz]`), fencing,
+  and epoch expiry stop a misconfigured or confused agent. They do not and
+  cannot stop a hostile process with shell or filesystem access to the state
+  tree; OS isolation is the layer for that, and no Codicil flag changes this.
+- **Detection, not prevention.** Harness integrity (I22) compares the install
+  tree to its clone HEAD; the maintainer-approved anchor
+  (`state/gates/harness.toml`) catches a HEAD the fleet moved itself; only
+  `codic harness audit --remote` compares against an identity the fleet
+  cannot rewrite. All three detect. None prevents a write.
+- **Strict mode is opt-in.** `[authz] strict = true` requires consequential
+  mutations to name a roster-recognized slot whose role is listed;
+  `CODIC_MAINTAINER=1` keeps maintainer operation working. Default mode is
+  unchanged and permissive by design.
+- **Concurrent writers are safe on one host.** Rewrites are tmp+rename atomic;
+  check-then-mutate sequences hold one `flock` per domain
+  (`state/locks/`). There is no database and no distributed locking; two
+  machines sharing one state tree over a network filesystem is out of scope.
 
 ## Honest limits
 
