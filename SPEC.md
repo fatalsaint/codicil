@@ -475,6 +475,12 @@ scarce exclusive resource (GPU, staging environment, paid API quota, license sea
   machine's work without the previous conversation. A running job past its
   deadline wakes its watcher once, with the log tail: a stalled job is
   attributable, not merely late.
+- Delivery is not acknowledgment (#106). The completion marker records
+  that the notification landed; the durable result file stays the
+  authority. A finished job without `codic jobs --ack <job>` surfaces at
+  `status` and in every successor's boot manifest, so a wake consumed by
+  an agent that was replaced before acting still reaches whoever boots
+  next. Ack is cooperative bookkeeping, not a messaging subsystem.
 - An agent that must wait for a detached job ends its turn. Waiting in-session is
   forbidden; it burns context and dies with the session.
 - A block is a report, not a paragraph. An agent that types its block into chat

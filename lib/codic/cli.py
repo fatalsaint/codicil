@@ -229,20 +229,20 @@ def cmd_status(f: Codic, a) -> int:
                 j = json.loads(w.read_text())
                 print(f"  {w.stem}: wakes {j['wake']} — {j.get('label') or j['cmd']}"
                       + (f" (ticket {j['ticket']})" if j.get("ticket") else ""))
-        # #86: a job that finished while its wake could not be delivered is
-        # authoritative in the result file; surface it so a successor sees
-        # the completion without having to remember to ask
+        # #86/#106: a finished job nobody acknowledged is authoritative in
+        # the result file; surface it so a successor sees the completion
+        # without having to remember to ask. Delivery is not acknowledgment.
         unack = [w for w in sorted(f.runs_dir.glob("*.result"))
-                 if not (f.runs_dir / (w.stem + ".delivered")).exists()]
+                 if not (f.runs_dir / (w.stem + ".ack")).exists()]
         if unack:
-            print("\njobs finished, wake undelivered:")
+            print("\njobs finished, unacknowledged:")
             for rj in unack:
                 try:
                     res = json.loads(rj.read_text())
                 except Exception:
                     res = {}
                 print(f"  {rj.stem}: exit={res.get('exit', '?')} at {res.get('finished', '?')}"
-                      f" — run `codic jobs`")
+                      f" — read it, then `codic jobs --ack {rj.stem}`")
     return 0
 
 
@@ -1583,13 +1583,13 @@ def _epoch_manifest(f: Codic, role: str, name: str) -> str:
     jobs = [rf.stem for rf in sorted(f.runs_dir.glob("*.wake"))
             if not (f.runs_dir / f"{rf.stem}.result").exists()] if f.runs_dir.exists() else []
     parts.append("running jobs: " + (", ".join(jobs) if jobs else "none"))
-    # #86: finished-but-undelivered jobs ride the boot manifest too - the
-    # successor sees the completion without remembering to ask
+    # #86/#106: finished jobs the successor has not acknowledged ride the
+    # boot manifest - a delivered wake is not proof anyone read the result
     unack = [rf.stem for rf in sorted(f.runs_dir.glob("*.result"))
-             if not (f.runs_dir / f"{rf.stem}.delivered").exists()] if f.runs_dir.exists() else []
+             if not (f.runs_dir / f"{rf.stem}.ack").exists()] if f.runs_dir.exists() else []
     if unack:
-        parts.append("jobs finished, wake undelivered: " + ", ".join(unack)
-                     + " — run `codic jobs`")
+        parts.append("jobs finished, unacknowledged: " + ", ".join(unack)
+                     + " — read the results, then `codic jobs --ack <job>`")
     asks = [p.name for p in sorted(f.asks_dir.glob("*.md"))
             if "status: open" in p.read_text(errors="replace")] if f.asks_dir.exists() else []
     parts.append("open asks: " + (", ".join(asks) if asks else "none"))
@@ -1998,7 +1998,19 @@ def cmd_jobs(f: Codic, a) -> int:
     """#71: job records a fresh epoch can reconcile without the previous
     conversation: identity, ticket, age, exit, deadline. Completion already
     lands durable (6.5); this makes it attributable. A running job past its
-    deadline wakes its watcher ONCE with the log tail."""
+    deadline wakes its watcher ONCE with the log tail.
+
+    #106: delivery is not acknowledgment. `--ack <job>` records that an
+    agent has read the result; the boot manifest lists finished jobs that
+    lack the ack, so a wake lost with its recipient still reaches the
+    successor. The durable result file stays the authority either way."""
+    if getattr(a, "ack", ""):
+        rf = f.runs_dir / f"{a.ack}.result"
+        if not rf.exists():
+            sys.exit(f"no finished result for job {a.ack}: nothing to acknowledge")
+        (f.runs_dir / f"{a.ack}.ack").write_text(S.now_utc() + "\n")
+        print(f"job {a.ack} acknowledged")
+        return 0
     if not f.runs_dir.exists():
         print("(no jobs)")
         return 0
@@ -2016,7 +2028,9 @@ def cmd_jobs(f: Codic, a) -> int:
                 res = json.loads(rf.read_text())
             except Exception:
                 res = {}
-            ack = "" if (f.runs_dir / f"{job}.delivered").exists() else " [wake undelivered]"
+            ack = "" if (f.runs_dir / f"{job}.ack").exists() else \
+                (" [wake undelivered]" if not (f.runs_dir / f"{job}.delivered").exists()
+                 else " [unacknowledged]")
             print(f"{job} finished exit={res.get('exit', '?')} "
                   f"at {res.get('finished', '?')} wake={reg.get('wake', '?')}{tick}{ack}")
             continue
@@ -2388,6 +2402,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("cmd_args", nargs=argparse.REMAINDER)
 
     s = sub.add_parser("jobs", help="detached job records: exit, age, ticket, deadline (6.5)")
+    s.add_argument("--ack", default="", metavar="JOB",
+                   help="record that the result of JOB has been read (6.5); "
+                        "delivery alone is not acknowledgment")
 
     s = sub.add_parser("watch", help="watchdog: wake the watcher if an agent goes silent")
     s.add_argument("action", choices=("arm", "cancel", "list"))
