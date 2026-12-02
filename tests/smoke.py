@@ -2201,6 +2201,33 @@ def main() -> int:
         codic(repo, "ticket", "move", "790", "doing")
         r = codic(repo, "harness", "audit")
         expect_contains(r.stdout, "governance dirs: clean", "audit clean after restore")
+        # #105: committing a change into the local clone clears tree-vs-HEAD
+        # drift; the maintainer-approved anchor rev catches the moved HEAD
+        anchor = st / "gates" / "harness.toml"
+        head_full = subprocess.run(["git", "-C", str(repo / ".codic"), "rev-parse", "HEAD"],
+                                   capture_output=True, text=True).stdout.strip()
+        anchor.write_text(f'rev = "{head_full}"\n')
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "HEAD at the approved anchor is green")
+        libf.write_text(orig + "\n# committed tamper\n")
+        subprocess.run(["git", "-C", str(repo / ".codic"), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo / ".codic"), "-c", "user.name=t",
+                        "-c", "user.email=t@l", "commit", "-qm", "fleet self-patch"],
+                       check=True)
+        r = codic(repo, "check", expect=1)
+        expect_contains(r.stdout, "!= approved anchor",
+                        "a committed self-patch is caught by the anchor")
+        r = codic(repo, "ticket", "new", "821", "--role", "implementer", "--title", "anchored",
+                  "--question", "Q821?", "--accept", "true", "--as", "orchestrator", expect=1)
+        expect_contains(r.stderr, "cannot change tickets", "anchor drift refuses new authority")
+        r = codic(repo, "report", "790", "blocked", "anchor incident; holding", "--as", "impl9")
+        expect_contains(r.stdout, "report", "finalization stays available under anchor drift")
+        subprocess.run(["git", "-C", str(repo / ".codic"), "reset", "-q", "--hard", head_full],
+                       check=True)
+        anchor.unlink()
+        codic(repo, "board")
+        r = codic(repo, "check")
+        expect_contains(r.stdout, "0 fail", "fleet green after the anchor fixtures")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

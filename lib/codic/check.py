@@ -773,7 +773,7 @@ def run_check(f, backend) -> int:
     # means the code enforcing the rules is not the code that was shipped.
     drift = S.install_drift(f)
     if drift is None:
-        warn("I22", "install tree is not a git clone: integrity is unverifiable; "
+        fail("I22", "install tree is not a git clone: integrity is unverifiable; "
                     "install with `git clone <codic-repo> .codic` (6.12)")
     elif drift[1]:
         fail("I22", f"install tree differs from pinned harness {drift[0]}: "

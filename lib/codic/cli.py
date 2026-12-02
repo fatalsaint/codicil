@@ -2122,6 +2122,9 @@ def cmd_harness(f: Codic, a) -> int:
         sys.exit("install tree is not a git clone; identity unverifiable (6.12)")
     drift = S.install_drift(f)
     print(f"install HEAD: {head.stdout.strip()}")
+    anchor = f.gates_dir / "harness.toml"
+    if anchor.exists():
+        print(f"approved anchor: {anchor.read_text().strip() or '<none>'}")
     print("governance dirs: clean" if not drift[1]
           else f"drift: {', '.join(drift[1])}")
     url = subprocess.run(["git", "-C", str(f.root), "remote", "get-url", "origin"],

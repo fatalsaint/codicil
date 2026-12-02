@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,14 +63,41 @@ def install_drift(f) -> tuple[str, list[str]] | None:
     manifest: tracked files at HEAD are the expected identity. Drift =
     modified, deleted, or untracked files under the governance dirs. This
     is DETECTION, not prevention (SPEC 6.12): the fleet can still write;
-    what it loses is the ability to grant itself new authority."""
+    what it loses is the ability to grant itself new authority.
+
+    #105: two closes on the bypasses. Git failures are FAIL-CLOSED - a
+    failing `git status` is drift, not a clean tree. And a maintainer-
+    approved anchor revision (state/gates/harness.toml, `rev = "<sha>"`)
+    pins the expected HEAD: committing an unauthorized change into the
+    local clone clears tree-vs-HEAD drift but moves HEAD off the anchor,
+    which is reported as drift too. The anchor lives in the state repo
+    (maintainer-owned history); moving it is itself a ledger-worthy act.
+    Detection, still not prevention - the independent anchor is the
+    upstream remote (`harness audit --remote`)."""
     head = subprocess.run(["git", "-C", str(f.root), "rev-parse", "--short", "HEAD"],
                           capture_output=True, text=True)
     if head.returncode != 0:
-        return None
+        return "", ["git unavailable or install tree is not a clone: identity unverifiable"]
     out = subprocess.run(["git", "-C", str(f.root), "status", "--porcelain", "--",
                           "lib", "bin", "templates"], capture_output=True, text=True)
+    if out.returncode != 0:
+        return head.stdout.strip(), [f"git status failed ({out.stderr.strip()[:80]}): "
+                                     "drift unverifiable"]
     entries = [ln[3:] for ln in out.stdout.splitlines() if ln.strip()]
+    anchor = f.gates_dir / "harness.toml"
+    if anchor.exists():
+        try:
+            rev = str(tomllib.loads(anchor.read_text()).get("rev", "")).strip()
+        except Exception:
+            rev = "<unparseable>"
+        if rev:
+            full = subprocess.run(["git", "-C", str(f.root), "rev-parse", "HEAD"],
+                                  capture_output=True, text=True)
+            if full.returncode != 0:
+                entries.append("git rev-parse failed: anchor unverifiable")
+            elif not full.stdout.strip().startswith(rev) and not rev.startswith(full.stdout.strip()):
+                entries.append(f"HEAD {full.stdout.strip()[:12]} != approved anchor {rev} "
+                               "(6.12: the fleet moved its own identity)")
     return head.stdout.strip(), entries
 
 
