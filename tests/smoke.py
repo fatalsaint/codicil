@@ -2030,7 +2030,20 @@ def main() -> int:
         expect_contains(r.stdout, "wake failed", "a lost wake leaves the result standing")
         if (st / "runs" / "j902.delivered").exists():
             FAILURES.append("failed delivery must not mark the wake delivered")
-        for suf in ("wake", "result"):
+        # #106: delivery is not acknowledgment - a delivered-but-unread
+        # result still surfaces at status and boot until it is acked
+        (st / "runs" / "j902.delivered").write_text("2026-12-01T00:10:00Z\n")
+        r = codic(repo, "jobs")
+        expect_contains(r.stdout, "unacknowledged", "a delivered wake is not an ack")
+        r = codic(repo, "jobs", "--ack", "j999", expect=1)
+        expect_contains(r.stderr, "nothing to acknowledge", "ack refuses an unknown job")
+        r = codic(repo, "jobs", "--ack", "j902")
+        expect_contains(r.stdout, "acknowledged", "ack records the read")
+        r = codic(repo, "jobs")
+        assert "unacknowledged" not in r.stdout, "acked job stops surfacing"
+        r = codic(repo, "status")
+        assert "j902" not in r.stdout, "acked job leaves the status block"
+        for suf in ("wake", "result", "delivered", "ack"):
             (st / "runs" / f"j902.{suf}").unlink(missing_ok=True)
         r = codic(repo, "check")
         expect_contains(r.stdout, "0 fail", "fleet green after the reconciliation fixtures")
