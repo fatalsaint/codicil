@@ -731,8 +731,8 @@ mechanism.
 Sessions are the fleet's scarcest resource, and the demonstrated failure
 is paying for the same investigation twice: a ticket stalls, a successor
 ticket (or a reworded contract) starts the same work on a fresh counter.
-Burn is therefore inherited. Every dispatch increments the ticket's
-`burn`; the budget is computed over the **package** — the transitive
+Burn is therefore inherited. Every delivered dispatch records a charge;
+the budget is computed over the **package**, the transitive
 closure of `parent:` edges — so siblings share it and a successor starts
 already in the lineage's debt. `blocked-by` does not inherit: dependency
 is not lineage. Contract changes, new tickets, and raised asks never

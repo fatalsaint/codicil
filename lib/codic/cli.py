@@ -431,7 +431,13 @@ def _package_burn(f: Codic, tid: str) -> tuple[str, int, int]:
     closure of parent edges. Siblings share the budget; blocked-by does NOT
     inherit. Computed at dispatch time from current state, so reparenting
     moves a ticket's recorded burn with it and a successor ticket starts
-    with the lineage's history already spent. Returns (root, rollup, grant)."""
+    with the lineage's history already spent. Returns (root, rollup, grant).
+
+    Hotfix: membership is tickets whose parent chain terminates at THIS
+    root. The previous test accepted any ticket whose ancestry reached any
+    parentless root, so every package's rollup counted every other
+    package's spend and the fleet-wide budget converged to one shared
+    ceiling that eventually froze every lineage."""
     tickets, _ = T.all_tickets(f.queue)
     by_id = {str(t["id"]): t for t in tickets}
     if tid not in by_id:
@@ -450,7 +456,8 @@ def _package_burn(f: Codic, tid: str) -> tuple[str, int, int]:
         seen.add(par)
         cur = par
     root = cur
-    members = [root] + [str(t["id"]) for t in tickets if _has_root(t, by_id)]
+    members = [root] + [str(t["id"]) for t in tickets
+                        if str(t["id"]) != root and _has_root(t, by_id, root)]
     # burn = the number of dispatches in the package, read from each
     # member's evidence log. The frontmatter counter is display-only: a
     # verdict-pinned ticket's bytes cannot be rewritten (#78), so the log
@@ -471,16 +478,21 @@ def _package_burn(f: Codic, tid: str) -> tuple[str, int, int]:
     return root, rollup, grant
 
 
-def _has_root(t: dict, by_id: dict) -> bool:
+def _has_root(t: dict, by_id: dict, root: str) -> bool:
+    """True iff t's parent chain terminates at `root`. A chain that ends at
+    any other parentless root, loops, or dangles is NOT a member: the
+    package budget belongs to one lineage, not to the fleet."""
     seen, cur = {str(t["id"])}, str(t["id"])
     while True:
         par = str(by_id[cur].get("parent") or "").strip()
-        if not par or par in seen or par not in by_id:
+        if not par:
+            return cur == root
+        if par in seen or par not in by_id:
             return False
-        if not str(by_id[par].get("parent") or "").strip():
-            return True
         seen.add(par)
         cur = par
+
+
 
 
 def _find_ticket(f: Codic, tid: str) -> Path:
@@ -827,117 +839,10 @@ def cmd_dispatch(f: Codic, a) -> int:
     _authz(f, getattr(a, "as_agent", ""), "dispatch")
     _fence(f, getattr(a, "as_agent", ""), "dispatch work")
     _integrity(f, "dispatch work")
-    p = _find_ticket(f, a.id)
-    t = T.load(p)
-    t["_state"] = p.parent.name
-    # #65: a ticket blocked twice at the same contract is stuck at a wall a
-    # fresh session will hit too. Refuse the relaunch; the ask raised at the
-    # second block (or a changed contract) is the only way through.
-    if (int(str(t.get("blocks") or 0)) >= 2
-            and t.get("block-contract") == _contract_sha(t)):
-        sys.exit(f"ticket {t['id']} is blocked twice at an unchanged contract: "
-                 "re-dispatch would pay for another session to hit the same wall. "
-                 "Change the contract (question/acceptance/files) or answer the "
-                 "blocked-loop ask to release the gate (6.6).")
-    # #83: the package pays for its own investigation. Burn is the number of
-    # sessions the parent closure has already spent; a successor ticket or a
-    # contract change does not refill it. The check and the increment share
-    # one lock so concurrent dispatches cannot collectively overcommit.
-    import fcntl
-    lock = f.state / "dispatch.lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    lf = open(lock, "w")
-    fcntl.flock(lf, fcntl.LOCK_EX)
-    try:
-        root, spent, grant = _package_burn(f, str(t["id"]))
-        budget = int(f.cfg["burn"]["package"]) + grant
-        if spent >= budget:
-            _burn_ask(f, root, spent, budget)
-            sys.exit(f"package {root} has spent {spent} dispatches (budget {budget}"
-                     + (f", {grant} granted" if grant else "") + f"): ticket {t['id']}"
-                     " would pay for another session on an investigation the "
-                     "lineage has already funded. Answer the burn-budget ask to "
-                     "authorize more, or close the package (6.13).")
-        fm, tb = T.split(p)
-        # #78's rule applies here too: a verdict pins these exact bytes;
-        # the burn counter rides in the dispatch record instead (#83) -
-        # evidence/<id>/dispatches.log carries the full audit trail either way
-        if not _verdict_pins(f, str(t["id"]), p.read_bytes()):
-            fm["burn"] = int(str(fm.get("burn") or 0)) + 1
-            S.atomic_write(p, T.render(fm, tb))
-    finally:
-        fcntl.flock(lf, fcntl.LOCK_UN)
-        lf.close()
-    if a.send:
-        H.validate_name(a.send)
-        if not a.fresh:
-            for cp in sorted(f.claims_dir.glob("*.claim")) if f.claims_dir.exists() else []:
-                try:
-                    c = json.loads(cp.read_text())
-                except Exception:
-                    continue
-                if c.get("slot") == a.send and cp.stem != str(t["id"]):
-                    sys.exit(f"one ticket per session: slot {a.send!r} still holds ticket "
-                             f"{cp.stem} (epoch {c.get('epoch')}); finish or move it, or "
-                             "relaunch the slot with --fresh")
-            # #28: the claim is gone but the boot is not - a slot whose current
-            # boot already reported another ticket would do the whole second
-            # job and only then be refused its stamp, stranding finished work
-            boot = S.roster_load(f).get(a.send, {}).get("started", "")
-            other = _boot_conflict(f, a.send, boot, str(t["id"]))
-            if other and not getattr(a, "force", False):
-                sys.exit(f"slot {a.send!r} boot already reported ticket {other}; "
-                         "relaunch or use --fresh (--force overrides, the verdict "
-                         "or report will still be refused at stamp time)")
-    text = S.dispatch_render(f, t, a.delta, a.budget, a.send or "")
-    for msg in S.dispatch_check_size(f, text, "dispatch"):
-        sys.exit(msg)
-    out = f.dispatch_dir / f"{a.id}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.md"
-    S.atomic_write(out, text)
-    # record exactly what the agent was told (competitor take: instruction
-    # provenance) in the ticket's own evidence, not the ledger
-    ev = f.evidence_dir / a.id
-    ev.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
-    with open(ev / "dispatches.log", "a") as fh:
-        fh.write(f"{S.now_utc()} {a.send or 'file'} sha256={digest}"
-                 f" burn={int(str(t.get('burn') or 0)) + 1}\n")
+    p, t, text, out, digest = _dispatch_delivery(f, a)
     print(text)
     print(f"[saved {out.relative_to(f.root)}] sha256={digest} recorded in evidence/{a.id}/dispatches.log]")
     if a.send:
-        backend = H.get(f)
-        if a.fresh:
-            roster = S.roster_load(f)
-            if a.send in roster:
-                backend.stop(a.send, roster[a.send])
-                del roster[a.send]
-                S.roster_save(f, roster)
-            elif backend.list_agents().get(a.send):
-                sys.exit(f"{a.send} is live but not in the roster; `codic forget {a.send}` first")
-            else:
-                # a fresh dispatch onto a new name mints a slot, so the role
-                # cap applies here too (#34) - relaunch in place is exempt
-                cap = int(f.role_cfg(t["role"])["count"])
-                held = sorted(n for n, e in roster.items() if e.get("role") == t["role"])
-                if len(held) >= cap and not getattr(a, "force", False):
-                    sys.exit(f"cannot mint fresh slot {a.send!r}: role {t['role']!r} is at "
-                             f"its cap of {cap} slot(s): {', '.join(held)}; raise "
-                             f"[agents.{t['role']}].count (maintainer) or reuse a slot")
-            info, _ = _start_slot(f, backend, t["role"], a.send)
-            print(f"[fresh slot {a.send}: {info['target']}]")
-            released = []
-            for cp in sorted(f.claims_dir.glob("*.claim")) if f.claims_dir.exists() else []:
-                try:
-                    c = json.loads(cp.read_text())
-                except Exception:
-                    continue
-                if c.get("slot") == a.send and cp.stem != str(t["id"]):
-                    cp.unlink()
-                    released.append(cp.stem)
-            if released:
-                print(f"[released claim(s) {', '.join(released)}: the slot was relaunched; "
-                      "re-dispatch those tickets to a live slot]")
-        deliver_wake(f, backend, a.send, text)
         print(f"[dispatched to {a.send}]")
         epoch = _claim_ticket(f, a.id, a.send)
         print(f"[ticket {a.id} claimed by {a.send} epoch {epoch}; "
@@ -971,6 +876,125 @@ def cmd_dispatch(f: Codic, a) -> int:
             print(f"[watchdog {wid} armed: silent worker wakes the orchestrator "
                   f"in {int(f.cfg['watchdog']['after_secs'])}s; cancel when the report lands]")
     return 0
+
+
+def _dispatch_delivery(f: Codic, a) -> tuple[Path, dict, str, Path, str]:
+    """Hold the dispatch lock from budget admission through delivery and charge."""
+    import fcntl
+    lock = f.state / "dispatch.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock, "w")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    try:
+        return _dispatch_delivery_locked(f, a)
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def _dispatch_delivery_locked(f: Codic, a) -> tuple[Path, dict, str, Path, str]:
+    p = _find_ticket(f, a.id)
+    t = T.load(p)
+    t["_state"] = p.parent.name
+    # #65: a ticket blocked twice at the same contract is stuck at a wall a
+    # fresh session will hit too. Refuse the relaunch; the ask raised at the
+    # second block (or a changed contract) is the only way through.
+    if (int(str(t.get("blocks") or 0)) >= 2
+            and t.get("block-contract") == _contract_sha(t)):
+        sys.exit(f"ticket {t['id']} is blocked twice at an unchanged contract: "
+                 "re-dispatch would pay for another session to hit the same wall. "
+                 "Change the contract (question/acceptance/files) or answer the "
+                 "blocked-loop ask to release the gate (6.6).")
+    # The package pays for its own investigation. Keep admission, delivery,
+    # and accounting under one lock so concurrent dispatches cannot overcommit.
+    root, spent, grant = _package_burn(f, str(t["id"]))
+    budget = int(f.cfg["burn"]["package"]) + grant
+    if spent >= budget:
+        _burn_ask(f, root, spent, budget)
+        sys.exit(f"package {root} has spent {spent} dispatches (budget {budget}"
+                 + (f", {grant} granted" if grant else "") + f"): ticket {t['id']}"
+                 " would pay for another session on an investigation the "
+                 "lineage has already funded. Answer the burn-budget ask to "
+                 "authorize more, or close the package (6.13).")
+    if a.send:
+        H.validate_name(a.send)
+        if not a.fresh:
+            for cp in sorted(f.claims_dir.glob("*.claim")) if f.claims_dir.exists() else []:
+                try:
+                    c = json.loads(cp.read_text())
+                except Exception:
+                    continue
+                if c.get("slot") == a.send and cp.stem != str(t["id"]):
+                    sys.exit(f"one ticket per session: slot {a.send!r} still holds ticket "
+                             f"{cp.stem} (epoch {c.get('epoch')}); finish or move it, or "
+                             "relaunch the slot with --fresh")
+            # #28: the claim is gone but the boot is not - a slot whose current
+            # boot already reported another ticket would do the whole second
+            # job and only then be refused its stamp, stranding finished work
+            boot = S.roster_load(f).get(a.send, {}).get("started", "")
+            other = _boot_conflict(f, a.send, boot, str(t["id"]))
+            if other and not getattr(a, "force", False):
+                sys.exit(f"slot {a.send!r} boot already reported ticket {other}; "
+                         "relaunch or use --fresh (--force overrides, the verdict "
+                         "or report will still be refused at stamp time)")
+    text = S.dispatch_render(f, t, a.delta, a.budget, a.send or "")
+    for msg in S.dispatch_check_size(f, text, "dispatch"):
+        sys.exit(msg)
+    out = f.dispatch_dir / f"{a.id}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.md"
+    ev = f.evidence_dir / a.id
+    ev.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+
+    def _charge() -> None:
+        burn = int(str(t.get("burn") or 0)) + 1
+        with open(ev / "dispatches.log", "a") as fh:
+            fh.write(f"{S.now_utc()} {a.send or 'file'} sha256={digest}"
+                     f" burn={burn}\n")
+        if not _verdict_pins(f, str(t["id"]), p.read_bytes()):
+            fm, body = T.split(p)
+            fm["burn"] = int(str(fm.get("burn") or 0)) + 1
+            S.atomic_write(p, T.render(fm, body))
+
+    S.atomic_write(out, text)
+    if a.send:
+        backend = H.get(f)
+        if a.fresh:
+            roster = S.roster_load(f)
+            if a.send in roster:
+                backend.stop(a.send, roster[a.send])
+                del roster[a.send]
+                S.roster_save(f, roster)
+            elif backend.list_agents().get(a.send):
+                sys.exit(f"{a.send} is live but not in the roster; `codic forget {a.send}` first")
+            else:
+                # a fresh dispatch onto a new name mints a slot, so the role
+                # cap applies here too (#34) - relaunch in place is exempt
+                cap = int(f.role_cfg(t["role"])["count"])
+                held = sorted(n for n, e in roster.items() if e.get("role") == t["role"])
+                if len(held) >= cap and not getattr(a, "force", False):
+                    sys.exit(f"cannot mint fresh slot {a.send!r}: role {t['role']!r} is at "
+                             f"its cap of {cap} slot(s): {', '.join(held)}; raise "
+                             "[agents.<role>].count (maintainer) or reuse a slot")
+            info, _ = _start_slot(f, backend, t["role"], a.send)
+            print(f"[fresh slot {a.send}: {info['target']}]")
+            released = []
+            for cp in sorted(f.claims_dir.glob("*.claim")) if f.claims_dir.exists() else []:
+                try:
+                    c = json.loads(cp.read_text())
+                except Exception:
+                    continue
+                if c.get("slot") == a.send and cp.stem != str(t["id"]):
+                    cp.unlink()
+                    released.append(cp.stem)
+            if released:
+                print(f"[released claim(s) {', '.join(released)}: the slot was relaunched; "
+                      "re-dispatch those tickets to a live slot]")
+        deliver_wake(f, backend, a.send, text)
+        _charge()
+    else:
+        # A successful artifact write is delivery for a file-only dispatch.
+        _charge()
+    return p, t, text, out, digest
 
 
 # ---------------------------------------------------------------- verdict ----
@@ -2400,6 +2424,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--deadline", type=int, default=0, metavar="SECS",
                    help="wake the watcher with a log tail if the job has no result after SECS (6.5)")
     s.add_argument("cmd_args", nargs=argparse.REMAINDER)
+
 
     s = sub.add_parser("jobs", help="detached job records: exit, age, ticket, deadline (6.5)")
     s.add_argument("--ack", default="", metavar="JOB",
