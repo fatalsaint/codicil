@@ -19,7 +19,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from . import __version__, contracts, laws, model, projections
+from . import __version__, contracts, laws, model, projections, resources as res_mod
 from .controller import Controller, Outcome, Rejection
 from .journal import Journal, JournalError
 from .paths import Codic
@@ -219,6 +219,37 @@ def cmd_status(f: Codic, a) -> int:
     return 0
 
 
+def cmd_resources(f: Codic, a) -> int:
+    c = Controller(f)
+    state = c.state()
+    cap = c.capacity
+    out: dict[str, dict] = {}
+    for name in sorted(set(cap.resources) | set(state.resource_ledger)):
+        e = state.resource_ledger.get(name, {})
+        out[name] = {
+            "phase": e.get("phase", "free"),
+            "capacity": cap.resource_capacity(name),
+            "exclusive": cap.resource_exclusive(name),
+            "in_use": res_mod.in_use(state.resource_ledger, name),
+            "holders": e.get("holders", {}),
+            "drained": bool(e.get("drained")),
+            "sup": e.get("sup"),
+            "deadline": e.get("deadline", ""),
+            "reason": e.get("reason", ""),
+        }
+    print(json.dumps(out, sort_keys=True))
+    return 0
+
+
+def cmd_resource(f: Codic, a) -> int:
+    c = Controller(f)
+    if a.action == "drain":
+        return _emit(c.resource_drain(_op(a), a.name, actor=MAINT))
+    if a.action == "resume":
+        return _emit(c.resource_resume(_op(a), a.name, actor=MAINT))
+    return 2
+
+
 def cmd_events(f: Codic, a) -> int:
     for ev in Journal(f.events_dir).read():
         print(json.dumps(ev.to_dict(), sort_keys=True))
@@ -347,6 +378,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     b = sub.add_parser("board"); b.set_defaults(fn=cmd_board)
     st = sub.add_parser("status"); st.set_defaults(fn=cmd_status)
+    rs = sub.add_parser("resources"); rs.set_defaults(fn=cmd_resources)
+    rc = sub.add_parser("resource"); rc.add_argument("action", choices=["drain", "resume"])
+    rc.add_argument("name"); mut(rc); rc.set_defaults(fn=cmd_resource)
     ev = sub.add_parser("events"); ev.add_argument("--limit", type=int, default=0)
     ev.set_defaults(fn=cmd_events)
 
