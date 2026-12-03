@@ -343,3 +343,91 @@ def plan_from_spec(spec_paths: list[Path], cwd: Path) -> dict:
     if not data:
         raise SystemExit(f"planner agent returned no JSON proposals: {out.strip()[-800:]}")
     return data
+
+
+# -- native-agent finalization (controller side) ---------------------------
+DONE = "CODIC_DONE"
+
+
+def _g(repo, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args],
+                          capture_output=True, text=True)
+
+
+def _cli_at(root, binp, *args: str, op: str | None = None) -> subprocess.CompletedProcess:
+    argv = [sys.executable, binp, "--codic", str(root), *args]
+    if op:
+        argv += ["--op-id", op]
+    return subprocess.run(argv, capture_output=True, text=True)
+
+
+def _ticket_at(root, binp, tid: str) -> dict:
+    r = _cli_at(root, binp, "ticket", "show", tid)
+    try:
+        return json.loads(r.stdout)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+
+
+def implement_prompt(tid: str, t: dict, laws: str) -> str:
+    return _build_impl_prompt(tid, t, laws) + f"\n\nWhen you have finished, print {DONE} on its own line."
+
+
+def review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
+    return _build_review_prompt(tid, t, commit, diff, laws)
+
+
+def approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
+    return _build_approve_prompt(tid, t, commit, diff, laws)
+
+
+def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone) -> int:
+    """After the native implementer agent reports done, commit its clone,
+    enforce write scope, bring the commit into the repo, and submit."""
+    clone = Path(clone)
+    (clone / "opencode.json").unlink(missing_ok=True)
+    _g(clone, "add", "-A")
+    if _g(clone, "diff", "--cached", "--quiet").returncode != 0:
+        _g(clone, "commit", "-q", "-m", f"ticket {tid}")
+    sha = _g(clone, "rev-parse", "HEAD").stdout.strip()
+    tip = _g(repo, "rev-parse", "main").stdout.strip()
+    if not sha or sha == tip:
+        return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",
+                       str(epoch), "--reason", "agent produced no changes",
+                       op=f"af-{tid}-{epoch}").returncode
+    worktree.fetch_into(Path(repo), clone, tid, int(epoch))
+    t = _ticket_at(root, binp, tid)
+    viol = worktree.verify_scope(clone, sha, list(t.get("files", [])))
+    if viol:
+        return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",
+                       str(epoch), "--reason", f"write-scope violation: {viol}",
+                       op=f"af-{tid}-{epoch}").returncode
+    ev = f"model={model} commit={sha}"
+    return _cli_at(root, binp, "submit", tid, "--worker", worker, "--epoch", str(epoch),
+                   "--commit", sha, "--evidence", ev,
+                   op=f"submit-{tid}-{epoch}").returncode
+
+
+def _decision(text: str) -> tuple[str, list[str]]:
+    m = DECISION_RE.search(text or "")
+    if not m:
+        return "reject", [f"agent produced no decision: {(text or '').strip()[-400:]}"]
+    return m.group(1).lower(), [(text or "").strip()[-1000:]]
+
+
+def finalize_review(root, binp, tid, commit, reviewer, model, text) -> int:
+    decision, findings = _decision(text)
+    args = ["verdict", tid, decision, "--reviewer", reviewer, "--commit", commit,
+            "--model", model]
+    for f in findings:
+        args += ["--finding", f]
+    return _cli_at(root, binp, *args, op=f"verdict-{tid}-{commit[:8]}").returncode
+
+
+def finalize_approve(root, binp, tid, commit, approver, model, text) -> int:
+    decision, findings = _decision(text)
+    args = ["approve", tid, decision, "--approver", approver, "--commit", commit,
+            "--model", model]
+    for f in findings:
+        args += ["--finding", f]
+    return _cli_at(root, binp, *args, op=f"approve-{tid}-{commit[:8]}").returncode

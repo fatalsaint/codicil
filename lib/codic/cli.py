@@ -172,6 +172,10 @@ def cmd_run(f: Codic, a) -> int:
         if getattr(be, "name", "") != "herdr":
             print("run: herdr is not available in PATH", file=sys.stderr)
             return 2
+        from .harness import AgentBackend
+        hc = c.capacity.harness
+        be = AgentBackend(session=str(hc.get("herdr_session", "")),
+                          workspace=str(hc.get("workspace", "codic")))
         merge = GitMergeBackend(f.repo)
     else:
         be = backend_mod.get_backend(backend_name, f)
@@ -534,8 +538,51 @@ def cmd_decide(f: Codic, a) -> int:
     return 0
 
 
+def cmd_agents(f: Codic, a) -> int:
+    """List Codicil's native agents (role, ticket, model, status, pane) in its
+    own workspace; --focus brings one into view."""
+    from .harness import HerdrAgents
+    from .intents import Intents
+    c = Controller(f)
+    hc = c.capacity.harness
+    h = HerdrAgents(session=str(hc.get("herdr_session", "")),
+                    workspace=str(hc.get("workspace", "codic")))
+    if not h.available():
+        print("agents: herdr not available", file=sys.stderr)
+        return 2
+    intents = Intents(f.intents_dir).by_session()
+    try:
+        ws = h.workspace_id()
+    except Exception:  # noqa: BLE001
+        ws = None
+    rows = []
+    for name, ag in h.list().items():
+        if ws and ag.get("workspace_id") != ws:
+            continue
+        it = intents.get(name, {})
+        rows.append({"name": name, "role": it.get("kind"), "ticket": it.get("ticket"),
+                     "model": (it.get("env") or {}).get("model"),
+                     "status": ag.get("agent_status"), "pane": ag.get("pane_id"),
+                     "cwd": ag.get("cwd")})
+    print(json.dumps(rows, sort_keys=True))
+    if getattr(a, "focus", ""):
+        h.focus(a.focus)
+    return 0
+
+
+def cmd_watch(f: Codic, a) -> int:
+    """Print an agent's live viewport (safe while it is working)."""
+    from .harness import HerdrAgents
+    c = Controller(f)
+    hc = c.capacity.harness
+    h = HerdrAgents(session=str(hc.get("herdr_session", "")),
+                    workspace=str(hc.get("workspace", "codic")))
+    ok, text = h.observe(a.name, lines=a.lines, source=a.source)
+    print(text)
+    return 0 if ok else 1
+
+
 def cmd_runner(f: Codic, a) -> int:
-    """Background runner control (see `codic boot`)."""
     pidp = f.runner_pid_path
     if a.action == "status":
         pid = int(pidp.read_text().strip()) if pidp.exists() else None
@@ -836,6 +883,11 @@ def build_parser() -> argparse.ArgumentParser:
     dcd.set_defaults(fn=cmd_decide)
     rnr = sub.add_parser("runner"); rnr.add_argument("action", choices=["status", "stop"])
     rnr.set_defaults(fn=cmd_runner)
+    ag = sub.add_parser("agents"); ag.add_argument("--focus", default="")
+    ag.set_defaults(fn=cmd_agents)
+    wt = sub.add_parser("watch"); wt.add_argument("name")
+    wt.add_argument("--lines", type=int, default=60); wt.add_argument("--source", default="visible")
+    wt.set_defaults(fn=cmd_watch)
     for name in ("start", "pause", "drain", "stop"):
         sp = sub.add_parser(name); mut(sp)
         sp.set_defaults(fn=cmd_admission, admission=name)

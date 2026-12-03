@@ -23,6 +23,9 @@ leaks capacity, and never trusts a stray session.
 """
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -75,6 +78,12 @@ class Runner:
         # Real vs simulated execution is decided by the backend, never guessed
         # per worker: herdr panes run real agents; the mock backend runs mocks.
         self.execution = "real" if getattr(backend, "name", "") == "herdr" else "mock"
+        # Native Herdr agents (visible, named) when the backend provides them.
+        self.agents = getattr(backend, "agents", None) if self.execution == "real" else None
+        if self.execution == "real":
+            # agent_worker prompt builders read these; bind them for in-process use.
+            os.environ.setdefault("CODIC_ROOT", str(c.f.root))
+            os.environ.setdefault("CODIC_BIN", str(self.bin))
 
     def tick(self, *, now: str | None = None) -> dict:
         try:
@@ -82,6 +91,7 @@ class Runner:
         except Exception:  # noqa: BLE001 - a bad edit keeps the last good config
             pass
         report = reconcile(self.c, self.backend, now=now, supervisor=self.sup)
+        report["finalized"] = self._finalize_agents()
         report["scheduled"] = self._schedule()
         report["resources"] = self._resources()
         report["reviewed"] = self._dispatch_reviews()
@@ -101,6 +111,8 @@ class Runner:
 
     # -- schedule: claim + launch implementers ----------------------------
     def _schedule(self) -> list[str]:
+        if self.execution == "real" and self.agents is not None:
+            return self._schedule_native()
         state = self.c.state()
         if state.admission != "running":
             return []
@@ -139,6 +151,220 @@ class Runner:
             if self._launch(session, cmd, env):
                 launched.append(t.id)
         return launched
+
+    # -- native Herdr agents (visible, named) ----------------------------
+    def _laws_text(self) -> str:
+        d = self.c.f.laws_dir
+        if not d.exists():
+            return ""
+        return "\n\n".join(p.read_text() for p in sorted(d.glob("*.md")))
+
+    def _write_agent_model(self, cwd, model: str) -> None:
+        """Give the interactive agent its role model via a per-clone config,
+        removed before the controller commits."""
+        real = self.c.capacity.agent_model(model)
+        if real:
+            (Path(cwd) / "opencode.json").write_text(json.dumps({"model": real}))
+
+    def _schedule_native(self) -> list[str]:
+        from . import agent_worker, worktree
+        state = self.c.state()
+        if state.admission != "running":
+            return []
+        cap = self.c.capacity
+        launched: list[str] = []
+        for t in eligibility.claimable(state):
+            attempt = t.attempts + 1
+            slug = _slug(t.id)
+            agent = f"impl-{slug}-a{attempt}"[:32]
+            try:
+                out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
+                                   actor=IMPL, session=agent)
+            except Rejection:
+                continue
+            if out.deduped:
+                continue
+            model = out.result.get("model")
+            epoch = out.result["lease_epoch"]
+            try:
+                if not model:
+                    raise RuntimeError("no model selected for a real agent")
+                clone = worktree.ensure(self.c.f.repo, t.id, epoch, self.target)
+                self._write_agent_model(clone, model)
+                kind = cap.agent_kind(model)
+                self.agents.start(agent, kind, str(clone))
+                self.agents.prompt(agent, agent_worker.implement_prompt(
+                    t.id, t.projection(), self._laws_text()))
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.c.attempt_fail(f"af-{t.id}-{attempt}", t.id, worker=f"w-{slug}",
+                                        lease_epoch=epoch, reason=f"agent launch: {e}",
+                                        actor=IMPL)
+                except Rejection:
+                    pass
+                continue
+            self.intents.record(f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
+                                session=agent, cmd=[], cwd=str(clone),
+                                env={"model": model, "commit": ""}, lease_epoch=epoch)
+            launched.append(t.id)
+        return launched
+
+    def _dispatch_reviews_native(self) -> list[str]:
+        from . import agent_worker, worktree
+        state = self.c.state()
+        cap = self.c.capacity
+        launched: list[str] = []
+        for t in state.tickets.values():
+            if t.status != "review_ready" or not t.commit:
+                continue
+            c8 = t.commit[:8]
+            agent = f"rev-{_slug(t.id)}-{c8[:6]}"[:32]
+            if self.agents.live(agent):
+                continue
+            differ = ({cap.family(t.model)}
+                      if (cap.enabled and t.model and cap.strict_family_separation)
+                      else set())
+            model = cap.select_model("reviewer", usage_from(state), differ) if cap.enabled else None
+            if cap.enabled and model is None:
+                continue
+            try:
+                self.c.worker_start(f"wstart-{agent}", agent, role="reviewer",
+                                    ticket=t.id, kind="review", model=model, actor=REV)
+            except Rejection:
+                continue
+            clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
+            cwd = clone if (clone / ".git").exists() else self.c.f.repo
+            try:
+                reviewdir = worktree.checkout_at(self.c.f.repo, agent, t.commit)
+                self._write_agent_model(reviewdir, model)
+            except Exception:  # noqa: BLE001
+                reviewdir = cwd
+            diff = subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
+                                  capture_output=True, text=True).stdout
+            try:
+                self.agents.start(agent, cap.agent_kind(model), str(reviewdir))
+                self.agents.prompt(agent, agent_worker.review_prompt(
+                    t.id, t.projection(), t.commit, diff, self._laws_text()))
+            except Exception:  # noqa: BLE001
+                worktree.cleanup(reviewdir)
+                try:
+                    self.c.worker_end(f"wend-{agent}", agent, actor=REV)
+                except Rejection:
+                    pass
+                continue
+            self.intents.record(f"review-{t.id}-{c8}", kind="review", ticket=t.id,
+                                session=agent, cmd=[], cwd=str(reviewdir),
+                                env={"model": model, "commit": t.commit},
+                                lease_epoch=t.lease_epoch)
+            launched.append(t.id)
+        return launched
+
+    def _dispatch_approvals_native(self) -> list[str]:
+        from . import agent_worker, worktree
+        state = self.c.state()
+        cap = self.c.capacity
+        launched: list[str] = []
+        for t in state.tickets.values():
+            if t.status != "approval_ready" or not t.commit:
+                continue
+            c8 = t.commit[:8]
+            agent = f"appr-{_slug(t.id)}-{c8[:6]}"[:32]
+            if self.agents.live(agent):
+                continue
+            differ = set()
+            if cap.enabled and cap.strict_family_separation:
+                if t.impl_family:
+                    differ.add(t.impl_family)
+                if t.review.get("family"):
+                    differ.add(t.review["family"])
+            model = cap.select_model("approver", usage_from(state), differ) if cap.enabled else None
+            if cap.enabled and model is None:
+                continue
+            try:
+                self.c.worker_start(f"wstart-{agent}", agent, role="approver",
+                                    ticket=t.id, kind="approve", model=model, actor=APP)
+            except Rejection:
+                continue
+            clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
+            cwd = clone if (clone / ".git").exists() else self.c.f.repo
+            try:
+                reviewdir = worktree.checkout_at(self.c.f.repo, agent, t.commit)
+                self._write_agent_model(reviewdir, model)
+            except Exception:  # noqa: BLE001
+                reviewdir = cwd
+            diff = subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
+                                  capture_output=True, text=True).stdout
+            try:
+                self.agents.start(agent, cap.agent_kind(model), str(reviewdir))
+                self.agents.prompt(agent, agent_worker.approve_prompt(
+                    t.id, t.projection(), t.commit, diff, self._laws_text()))
+            except Exception:  # noqa: BLE001
+                worktree.cleanup(reviewdir)
+                try:
+                    self.c.worker_end(f"wend-{agent}", agent, actor=APP)
+                except Rejection:
+                    pass
+                continue
+            self.intents.record(f"approve-{t.id}-{c8}", kind="approve", ticket=t.id,
+                                session=agent, cmd=[], cwd=str(reviewdir),
+                                env={"model": model, "commit": t.commit},
+                                lease_epoch=t.lease_epoch)
+            launched.append(t.id)
+        return launched
+
+    def _finalize_agents(self) -> list[str]:
+        """Poll native agents; when one reports done (sentinel or DECISION), the
+        controller finalizes the commit/verdict/approval and closes the agent."""
+        if self.execution != "real" or self.agents is None:
+            return []
+        from . import agent_worker
+        acts: list[str] = []
+        for name, intent in list(self.intents.by_session().items()):
+            kind = intent.get("kind")
+            if kind not in ("worker", "review", "approve"):
+                continue
+            a = self.agents.get(name)
+            if not a or a.get("agent_status") not in ("idle", "done"):
+                continue
+            status = a.get("agent_status")
+            text = self.agents.read(name)
+            env = intent.get("env") or {}
+            model = env.get("model", "")
+            epoch = int(intent.get("lease_epoch") or 0)
+            tid = str(intent.get("ticket") or "")
+            clone = intent.get("cwd") or ""
+            if kind == "worker":
+                if status != "done" and agent_worker.DONE not in text:
+                    continue
+                agent_worker.finalize_implement(
+                    self.c.f.root, self.c.f.repo, self.bin, tid, epoch,
+                    f"w-{_slug(tid)}", model, clone)
+            elif kind == "review":
+                if status != "done" and "DECISION:" not in text.upper():
+                    continue
+                agent_worker.finalize_review(self.c.f.root, self.bin, tid,
+                                             env.get("commit", ""), f"r-{_slug(tid)}",
+                                             model, text)
+                try:
+                    self.c.worker_end(f"wend-{name}", name, actor=REV)
+                except Rejection:
+                    pass
+            else:
+                if status != "done" and "DECISION:" not in text.upper():
+                    continue
+                agent_worker.finalize_approve(self.c.f.root, self.bin, tid,
+                                              env.get("commit", ""), f"a-{_slug(tid)}",
+                                              model, text)
+                try:
+                    self.c.worker_end(f"wend-{name}", name, actor=APP)
+                except Rejection:
+                    pass
+            self.agents.stop(name)
+            if kind in ("review", "approve") and ".codic-review" in str(clone):
+                from . import worktree
+                worktree.cleanup(clone)
+            acts.append(name)
+        return acts
 
     # -- resources: acquire, deferred launch, restore, release ------------
     def _resources(self) -> list[str]:
@@ -204,6 +430,8 @@ class Runner:
 
     # -- dispatch: launch independent reviewers ---------------------------
     def _dispatch_reviews(self) -> list[str]:
+        if self.execution == "real" and self.agents is not None:
+            return self._dispatch_reviews_native()
         state = self.c.state()
         cap = self.c.capacity
         launched, held = [], []
@@ -239,6 +467,8 @@ class Runner:
 
     # -- dispatch: launch independent approvers ---------------------------
     def _dispatch_approvals(self) -> list[str]:
+        if self.execution == "real" and self.agents is not None:
+            return self._dispatch_approvals_native()
         state = self.c.state()
         cap = self.c.capacity
         launched, held = [], []

@@ -99,3 +99,26 @@ def verify_scope(repo: Path, commit: str, allowed: list[str]) -> list[str]:
 
 def remove(repo: Path, ticket: str, epoch: int) -> None:
     shutil.rmtree(path_for(Path(repo), ticket, epoch), ignore_errors=True)
+
+
+def checkout_at(repo: Path, tag: str, commit: str) -> Path:
+    """A fresh clone checked out at a specific commit for reviewer/approver
+    agents, so each gets its own opencode project/session and role model (a
+    shared clone made opencode reuse a previous agent's model)."""
+    repo = Path(repo)
+    path = repo.parent / f".{repo.name}.codic-review" / tag
+    if (path / ".git").exists():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["git", "clone", "--quiet", "--shared", str(repo), str(path)],
+                       capture_output=True, text=True, timeout=180)
+    if r.returncode != 0:
+        raise RuntimeError(f"clone failed: {r.stderr.strip()}")
+    c = _git(path, "checkout", "-q", commit)
+    if c.returncode != 0:
+        raise RuntimeError(f"checkout {commit} failed: {c.stderr.strip()}")
+    return path
+
+
+def cleanup(path: Path) -> None:
+    shutil.rmtree(Path(path), ignore_errors=True)
