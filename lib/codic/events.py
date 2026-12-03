@@ -24,7 +24,7 @@ ENVELOPE = ("v", "seq", "op_id", "type", "at", "actor", "ticket", "payload", "re
 # policy language and no free-form event.
 PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.add":       {"contract": True, "deps": False, "priority": False,
-                         "role": True, "title": True},
+                         "role": True, "title": True, "objective": False},
     "ticket.claim":     {"worker": True, "lease_epoch": True, "contract_digest": True,
                          "law_rev": True, "lease_deadline": False, "session": False,
                          "model": False, "provider": False, "resources": False,
@@ -41,6 +41,10 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.merge_complete": {"merge_commit": True},
     "ticket.merge_fail":    {"reason": True},
     "ticket.requeue":   {"reason": True},
+    "ticket.amend":     {"contract": True, "contract_digest": True,
+                         "contract_rev": True, "by": False, "deps": False,
+                         "priority": False},
+    "ticket.priority":  {"priority": True},
     "ticket.hold":      {"reason": True},
     "ticket.resume":    {},
     "ticket.cancel":    {"reason": True},
@@ -61,7 +65,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "resource.quarantine": {"resource": True, "reason": True},
     "resource.drain":     {"resource": True},
     "resource.resume":    {"resource": True},
-    "law.apply":        {"law_rev": True, "digest": True},
+    "law.apply":        {"law_rev": True, "digest": True, "laws": False},
     "fleet.control":    {"admission": True},
 }
 

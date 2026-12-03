@@ -5,11 +5,14 @@ prose. Only `kind: mechanical` laws are enforced by code here; judgment laws
 ride in the review contract and authority laws gate privileged actions
 elsewhere. Enforcement uses an allowlisted rule set: a law naming an
 unsupported enforcement rule is rejected at load, and a mechanical law that
-cannot be resolved fails closed. Prose never enforces anything.
+cannot be resolved fails closed. Prose never enforces anything, and no
+mechanically enforceable law is ever delegated to an LLM.
 
-M0 implements one concrete mechanical rule, `max_attempts`, to prove the
-fail-closed path end to end. Adding a rule means adding it to RULES and
-enforcing it; an unknown rule is refused, not ignored.
+`max_attempts` bounds UNSUCCESSFUL repair cycles (a failed attempt, a rejected
+review or approval, or a failed merge), not total lifetime dispatches: a
+maintainer requeue or a legitimate fresh attempt does not consume the repair
+budget. This is the "bounded unsuccessful repair cycle" of SPEC 8, kept
+separate from concurrency, provider quota and monetary budget.
 """
 from __future__ import annotations
 
@@ -78,3 +81,12 @@ def max_attempts(laws: list[dict]) -> int | None:
         if law["rule"] == "max_attempts":
             return law["params"].get("max")
     return None
+
+
+def summary(laws: list[dict]) -> list[dict]:
+    """An immutable, order-stable description of the law set, recorded on
+    apply so the audit history shows exactly which law revisions took effect."""
+    return sorted(
+        ({"id": l["id"], "revision": l["revision"], "kind": l["kind"],
+          "rule": l["rule"]} for l in laws),
+        key=lambda x: (x["id"], x["revision"]))

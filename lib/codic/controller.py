@@ -22,8 +22,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from . import capacity as capacity_mod
-from . import contracts, eligibility, laws, model, projections, resources as res_mod
+from . import contracts, eligibility, laws, model, policy as policy_mod, projections
+from . import resources as res_mod
 from . import evidence as evstore
+from . import objectives as obj_mod
 from .capacity import usage_from
 from .events import make
 from .fs import now_utc, single_writer
@@ -61,6 +63,7 @@ class Controller:
         self.journal = Journal(f.events_dir)
         self.lease_ttl = lease_ttl_secs
         self.capacity = capacity_mod.Capacity.load(f.capacity_path)
+        self.policy = policy_mod.Policy.load(f.policy_path)
 
     # -- read-only ---------------------------------------------------------
     def state(self) -> model.State:
@@ -86,7 +89,7 @@ class Controller:
 
     # -- planning ----------------------------------------------------------
     def add_ticket(self, op_id, tid, *, title, role, question, acceptance,
-                   files, deps, priority, actor) -> Outcome:
+                   files, deps, priority, actor, objective="") -> Outcome:
         contract = {"question": question, "acceptance": acceptance,
                     "files": list(files), "role": role}
 
@@ -97,7 +100,7 @@ class Controller:
             eligibility.check_deps(state, dep_ids)
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
             payload = {"contract": contract, "deps": dep_ids, "priority": int(priority),
-                       "role": role, "title": title}
+                       "role": role, "title": title, "objective": str(objective)}
             result = {"ticket": str(tid), "status": "proposed", "contract_digest": digest}
             return payload, result
         return self._transact(op_id, "ticket.add", str(tid), actor, build)
@@ -124,10 +127,12 @@ class Controller:
             if t.status != "proposed":
                 raise Rejection(f"ticket {tid} is {t.status}, not claimable")
             cap = laws.max_attempts(laws.load(self.f.laws_dir))
-            if cap is not None and t.attempts >= cap:
+            if cap is not None and t.repairs >= cap:
                 raise Rejection(
-                    f"ticket {tid} has {t.attempts} attempts, at the max_attempts law "
-                    f"limit of {cap}; failing closed — needs a maintainer decision")
+                    f"ticket {tid} has {t.repairs} unsuccessful repairs, at the "
+                    f"max_attempts law limit of {cap}; failing closed — needs a "
+                    f"maintainer decision (amend, requeue with new evidence, or "
+                    f"raise the law)")
             # dynamic worker pool: reserve a slot + resources atomically with the
             # lease, against the fresh replayed state, and pin the selection.
             provider = None
@@ -158,6 +163,15 @@ class Controller:
                 ok, why = self.capacity.admit(t.role, sel_model, res, usage)
                 if not ok:
                     raise Rejection(f"capacity: {why}")
+            # monetary authority + budget, separate from concurrency and quota:
+            # a metered model needs standing spend authority and budget headroom.
+            if self.capacity.enabled and sel_model and self.capacity.is_metered(sel_model):
+                ok, why = self.policy.authorize_spend(self.capacity.model_cost(sel_model))
+                if not ok:
+                    raise Rejection(f"authority: {why}")
+                ok, why = self.policy.budget_allows(True, self._metered_claims(state))
+                if not ok:
+                    raise Rejection(f"budget: {why}")
             family = self.capacity.family(sel_model) if (self.capacity.enabled and sel_model) else ""
             epoch = t.lease_epoch + 1
             deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
@@ -534,12 +548,59 @@ class Controller:
             return {"reason": reason}, {"ticket": str(tid), "status": "cancelled"}
         return self._transact(op_id, "ticket.cancel", str(tid), actor, build)
 
+    def amend_ticket(self, op_id, tid, *, question=None, acceptance=None,
+                     files=None, deps=None, priority=None, actor) -> Outcome:
+        """Amend a ticket contract. A maintainer may always amend; any other
+        actor needs standing in-scope amendment authority (policy.toml), else
+        the amendment is refused as an out-of-authority decision. The new
+        contract is stored as a new revision, the prior one is kept in history,
+        and any verdict bound to the superseded contract is invalidated (the
+        ticket returns to proposed if it had advanced)."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status in ("done", "cancelled"):
+                raise Rejection(f"ticket {tid} is {t.status}; cannot amend")
+            new_files = (list(files) if files is not None
+                         else list(t.contract.get("files", [])))
+            if actor.get("role") != "maintainer":
+                ok, why = self.policy.authorize_amend(new_files)
+                if not ok:
+                    raise Rejection(f"amendment authority: {why}")
+            contract = {
+                "question": question if question is not None else t.contract.get("question", ""),
+                "acceptance": acceptance if acceptance is not None else t.contract.get("acceptance", ""),
+                "files": new_files, "role": t.role}
+            dep_ids = ([str(d) for d in deps] if deps is not None else list(t.deps))
+            eligibility.check_deps(state, dep_ids)   # existence; cycles rechecked at claim
+            digest = contracts.store(self.f.contracts_dir, str(tid), contract)
+            payload = {"contract": contract, "contract_digest": digest,
+                       "contract_rev": t.contract_rev + 1, "by": actor.get("id", ""),
+                       "deps": dep_ids,
+                       "priority": int(priority) if priority is not None else t.priority}
+            return payload, {"ticket": str(tid), "contract_rev": t.contract_rev + 1,
+                             "contract_digest": digest,
+                             "verdict_invalidated": bool(t.review) or t.status != "proposed"}
+        return self._transact(op_id, "ticket.amend", str(tid), actor, build)
+
+    def set_priority(self, op_id, tid, *, priority, actor) -> Outcome:
+        """Maintainer prioritization: higher runs first among equally-unblocking
+        ready work (see eligibility ranking)."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status in ("done", "cancelled"):
+                raise Rejection(f"ticket {tid} is {t.status}; cannot reprioritize")
+            return ({"priority": int(priority)},
+                    {"ticket": str(tid), "priority": int(priority)})
+        return self._transact(op_id, "ticket.priority", str(tid), actor, build)
+
     # -- policy / fleet ----------------------------------------------------
-    def apply_law(self, op_id, *, law_rev, digest, actor) -> Outcome:
+    def apply_law(self, op_id, *, law_rev, digest, actor, laws_summary=None) -> Outcome:
         def build(state: model.State):
             if int(law_rev) <= state.law_rev:
                 raise Rejection(f"law revision {law_rev} is not newer than {state.law_rev}")
-            return {"law_rev": int(law_rev), "digest": digest}, {"law_rev": int(law_rev)}
+            return ({"law_rev": int(law_rev), "digest": digest,
+                     "laws": list(laws_summary or [])},
+                    {"law_rev": int(law_rev), "laws": list(laws_summary or [])})
         return self._transact(op_id, "law.apply", None, actor, build)
 
     def fleet_control(self, op_id, *, admission, actor) -> Outcome:
@@ -601,3 +662,12 @@ class Controller:
         if t.leased_to != worker:
             raise Rejection(f"ticket {tid} is leased to {t.leased_to!r}, not {worker!r}")
         return t
+
+    def _metered_claims(self, state: model.State) -> int:
+        """Conservatively reserved metered spend: active claims on metered
+        models. Derived from the journal, so a restart recomputes it exactly."""
+        if not self.capacity.enabled:
+            return 0
+        return sum(1 for t in state.tickets.values()
+                   if t.status == "implementing" and t.model
+                   and self.capacity.is_metered(t.model))

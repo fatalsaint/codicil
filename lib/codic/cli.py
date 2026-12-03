@@ -53,7 +53,19 @@ def cmd_ticket_add(f: Codic, a) -> int:
     return _emit(c.add_ticket(_op(a), a.id, title=a.title, role=a.role,
                               question=a.question, acceptance=a.accept,
                               files=a.file or [], deps=a.blocked_by or [],
-                              priority=a.priority, actor=MAINT))
+                              priority=a.priority, actor=MAINT,
+                              objective=a.objective or ""))
+
+
+def cmd_ticket_amend(f: Codic, a) -> int:
+    c = Controller(f)
+    return _emit(c.amend_ticket(_op(a), a.id, question=a.question,
+                                acceptance=a.accept, files=a.file,
+                                deps=a.blocked_by, priority=a.priority, actor=MAINT))
+
+
+def cmd_ticket_priority(f: Codic, a) -> int:
+    return _emit(Controller(f).set_priority(_op(a), a.id, priority=a.priority, actor=MAINT))
 
 
 def cmd_ticket_show(f: Codic, a) -> int:
@@ -250,6 +262,45 @@ def cmd_resource(f: Codic, a) -> int:
     return 2
 
 
+def cmd_policy(f: Codic, a) -> int:
+    from . import policy as policy_mod
+    p = policy_mod.Policy.load(f.policy_path)
+    print(json.dumps({"authority": {"spend_classes": p.spend_classes,
+                                    "auto_amend": p.auto_amend,
+                                    "scope_files": p.scope_files},
+                      "budget": {"metered": p.metered, "cap_claims": p.cap_claims}},
+                     sort_keys=True))
+    return 0
+
+
+def cmd_objectives(f: Codic, a) -> int:
+    from . import objectives as obj_mod
+    c = Controller(f)
+    declared = obj_mod.load(f.objectives_path)
+    print(json.dumps(obj_mod.report(c.state(), declared), sort_keys=True))
+    return 0
+
+
+def cmd_blockers(f: Codic, a) -> int:
+    from . import blockers, objectives as obj_mod
+    c = Controller(f)
+    state = c.state()
+    out = blockers.compute(state, capacity=c.capacity, policy=c.policy,
+                           laws_list=laws.load(f.laws_dir),
+                           objectives_declared=obj_mod.load(f.objectives_path))
+    print(json.dumps(out, sort_keys=True))
+    return 1 if out else 0
+
+
+def cmd_law_history(f: Codic, a) -> int:
+    for ev in Journal(f.events_dir).read():
+        if ev.type == "law.apply":
+            print(json.dumps({"seq": ev.seq, "at": ev.at, "law_rev": ev.payload["law_rev"],
+                              "digest": ev.payload["digest"],
+                              "laws": ev.payload.get("laws", [])}, sort_keys=True))
+    return 0
+
+
 def cmd_events(f: Codic, a) -> int:
     for ev in Journal(f.events_dir).read():
         print(json.dumps(ev.to_dict(), sort_keys=True))
@@ -261,11 +312,14 @@ def cmd_law(f: Codic, a) -> int:
         for law in laws.load(f.laws_dir):
             print(json.dumps(law, sort_keys=True))
         return 0
+    if a.action == "history":
+        return cmd_law_history(f, a)
     if a.action == "apply":
         loaded = laws.load(f.laws_dir)  # validates schema; fails closed
         rev = max((l["revision"] for l in loaded), default=0)
         digest = contracts.digest({"laws": sorted(l["id"] for l in loaded)})
-        return _emit(Controller(f).apply_law(_op(a), law_rev=rev, digest=digest, actor=MAINT))
+        return _emit(Controller(f).apply_law(_op(a), law_rev=rev, digest=digest,
+                                             actor=MAINT, laws_summary=laws.summary(loaded)))
     return 2
 
 
@@ -297,7 +351,14 @@ def build_parser() -> argparse.ArgumentParser:
     ta.add_argument("--role", required=True); ta.add_argument("--question", required=True)
     ta.add_argument("--accept", required=True); ta.add_argument("--file", action="append")
     ta.add_argument("--blocked-by", action="append"); ta.add_argument("--priority", type=int, default=0)
-    ta.set_defaults(fn=cmd_ticket_add)
+    ta.add_argument("--objective", default=""); ta.set_defaults(fn=cmd_ticket_add)
+    tam = t.add_parser("amend"); mut(tam)
+    tam.add_argument("id"); tam.add_argument("--question"); tam.add_argument("--accept")
+    tam.add_argument("--file", action="append"); tam.add_argument("--blocked-by", action="append")
+    tam.add_argument("--priority", type=int); tam.set_defaults(fn=cmd_ticket_amend)
+    tp = t.add_parser("priority"); mut(tp)
+    tp.add_argument("id"); tp.add_argument("priority", type=int)
+    tp.set_defaults(fn=cmd_ticket_priority)
     ts = t.add_parser("show"); ts.add_argument("id"); ts.set_defaults(fn=cmd_ticket_show)
     tm = t.add_parser("move"); tm.add_argument("id"); tm.add_argument("state")
     tm.set_defaults(fn=cmd_ticket_move)
@@ -381,10 +442,13 @@ def build_parser() -> argparse.ArgumentParser:
     rs = sub.add_parser("resources"); rs.set_defaults(fn=cmd_resources)
     rc = sub.add_parser("resource"); rc.add_argument("action", choices=["drain", "resume"])
     rc.add_argument("name"); mut(rc); rc.set_defaults(fn=cmd_resource)
+    po = sub.add_parser("policy"); po.set_defaults(fn=cmd_policy)
+    ob = sub.add_parser("objectives"); ob.set_defaults(fn=cmd_objectives)
+    bl = sub.add_parser("blockers"); bl.set_defaults(fn=cmd_blockers)
     ev = sub.add_parser("events"); ev.add_argument("--limit", type=int, default=0)
     ev.set_defaults(fn=cmd_events)
 
-    lw = sub.add_parser("law"); lw.add_argument("action", choices=["list", "apply"])
+    lw = sub.add_parser("law"); lw.add_argument("action", choices=["list", "apply", "history"])
     mut(lw); lw.set_defaults(fn=cmd_law)
 
     dc = sub.add_parser("doctor"); dc.add_argument("--now", default="")

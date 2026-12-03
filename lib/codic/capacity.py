@@ -133,6 +133,23 @@ class Capacity:
     def provider_of(self, model: str) -> str | None:
         return self.models.get(model, {}).get("provider")
 
+    def model_cost(self, model: str) -> str:
+        """Declared cost class for monetary authority/budget, separate from
+        concurrency and provider quota. 'free'/'local' need no spend authority;
+        'unknown' is never treated as free; any other class (prepaid, metered,
+        api, ...) is a metered class requiring standing spend authority."""
+        mc = self.models.get(model, {})
+        c = mc.get("cost")
+        if c is not None:
+            c = str(c)
+            return "free" if c in ("free", "local") else c
+        if mc.get("paid"):
+            return "metered"
+        return "free"
+
+    def is_metered(self, model: str) -> bool:
+        return self.model_cost(model) != "free"
+
     def model_usable(self, model: str) -> bool:
         mc = self.models.get(model)
         if not mc:

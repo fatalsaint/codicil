@@ -36,6 +36,10 @@ class Ticket:
     lease_epoch: int = 0
     leased_to: str | None = None
     attempts: int = 0
+    repairs: int = 0                       # unsuccessful repair cycles (law-bounded)
+    objective: str = ""                    # objective this ticket advances (optional)
+    contract_rev: int = 1                  # bumped by a maintainer amendment
+    contract_history: list = field(default_factory=list)  # {rev, digest, at, by}
     findings: list = field(default_factory=list)
     commit: str | None = None
     evidence: str | None = None
@@ -64,6 +68,8 @@ class Ticket:
             "priority": self.priority, "status": self.status, "held": self.held,
             "deps": list(self.deps), "lease_epoch": self.lease_epoch,
             "leased_to": self.leased_to, "attempts": self.attempts,
+            "repairs": self.repairs, "objective": self.objective,
+            "contract_rev": self.contract_rev,
             "contract_digest": self.contract_digest, "commit": self.commit,
             "evidence": self.evidence, "pinned_contract": self.pinned_contract,
             "pinned_law": self.pinned_law, "lease_deadline": self.lease_deadline,
@@ -83,6 +89,7 @@ class State:
     reservations: dict = field(default_factory=dict)  # session -> slot record
     resource_ledger: dict = field(default_factory=dict)  # resource -> lifecycle
     law_rev: int = 0
+    law_set: list = field(default_factory=list)   # last applied law summary (audit)
     admission: str = "running"
     seq: int = 0
     op_results: dict = field(default_factory=dict)  # op_id -> recorded result
@@ -141,6 +148,7 @@ def apply(state: State, ev: Event) -> State:
         state.tickets[cid] = Ticket(
             id=cid, title=p["title"], role=p["role"], priority=int(p.get("priority", 0)),
             contract=c, contract_digest=contracts.digest(c), deps=list(p.get("deps", [])),
+            objective=str(p.get("objective", "")),
             status="proposed", created_at=at, updated_at=at, created_seq=ev.seq)
     elif ev.type == "ticket.claim":
         t = state.tickets[str(ev.ticket)]
@@ -203,6 +211,7 @@ def apply(state: State, ev: Event) -> State:
                         "reviewer": p["reviewer"]}
         else:
             t.status = "proposed"
+            t.repairs += 1
             t.findings = list(p.get("findings", [])) + [{"rejected_commit": t.commit}]
             t.lease_epoch += 1        # fence the rejected attempt
             t.leased_to = None
@@ -217,6 +226,7 @@ def apply(state: State, ev: Event) -> State:
             t.status = "merge_ready"
         else:
             t.status = "proposed"
+            t.repairs += 1
             t.findings = list(p.get("findings", [])) + [{"rejected_commit": t.commit}]
             t.lease_epoch += 1
             t.leased_to = None
@@ -238,6 +248,7 @@ def apply(state: State, ev: Event) -> State:
     elif ev.type == "ticket.merge_fail":
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
+        t.repairs += 1
         t.findings = list(t.findings) + [{"merge_failure": p["reason"],
                                           "rejected_commit": t.commit}]
         t.lease_epoch += 1
@@ -262,6 +273,34 @@ def apply(state: State, ev: Event) -> State:
         t.held = False
         t.quarantined = False   # maintainer resolved the quarantine
         t.updated_at = at
+    elif ev.type == "ticket.amend":
+        t = state.tickets[str(ev.ticket)]
+        t.contract = p["contract"]
+        t.contract_digest = p["contract_digest"]
+        t.contract_rev = int(p["contract_rev"])
+        if "deps" in p:
+            t.deps = list(p["deps"])
+        if "priority" in p:
+            t.priority = int(p["priority"])
+        t.contract_history.append({"rev": int(p["contract_rev"]),
+                                   "digest": p["contract_digest"], "at": at,
+                                   "by": p.get("by", "")})
+        # a changed contract invalidates any verdict bound to the old revision
+        t.review = {}
+        if t.status in ("implementing", "review_ready", "approval_ready",
+                        "merge_ready", "merging"):
+            t.status = "proposed"
+            t.lease_epoch += 1        # fence any in-flight worker on the old contract
+            t.leased_to = None
+            t.lease_deadline = ""
+            t.model = t.provider = None
+            t.resources = []
+            _release(state, t)
+        t.updated_at = at
+    elif ev.type == "ticket.priority":
+        t = state.tickets[str(ev.ticket)]
+        t.priority = int(p["priority"])
+        t.updated_at = at
     elif ev.type == "ticket.cancel":
         t = state.tickets[str(ev.ticket)]
         t.status = "cancelled"
@@ -270,6 +309,7 @@ def apply(state: State, ev: Event) -> State:
     elif ev.type == "attempt.fail":
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
+        t.repairs += 1
         t.lease_epoch += 1
         t.leased_to = None
         t.lease_deadline = ""
@@ -346,6 +386,7 @@ def apply(state: State, ev: Event) -> State:
             e["holders"] = {}
     elif ev.type == "law.apply":
         state.law_rev = int(p["law_rev"])
+        state.law_set = list(p.get("laws", []))
     elif ev.type == "fleet.control":
         state.admission = p["admission"]
     else:  # events.from_dict already rejects unknown types; belt and braces

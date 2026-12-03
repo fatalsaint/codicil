@@ -263,17 +263,25 @@ def t_law_fail_closed(tmp):
     c = Controller(f)
     add(c, "1")
     full_cycle(c, "1", worker="w1")          # attempt 1 -> done via merge
-    # reset: use a fresh ticket to count attempts
+    # max_attempts bounds UNSUCCESSFUL repairs, not lifetime dispatches
     add(c, "2")
-    c.claim("a", "2", worker="w1", actor=MAINT)   # attempt 1
-    c.requeue("b", "2", reason="x", actor=MAINT)
-    c.claim("c", "2", worker="w1", actor=MAINT)   # attempt 2
-    c.requeue("d", "2", reason="x", actor=MAINT)
+    o = c.claim("a", "2", worker="w1", actor=MAINT)
+    c.attempt_fail("b", "2", worker="w1", lease_epoch=o.result["lease_epoch"],
+                   reason="x", actor=MAINT)          # repair 1
+    o = c.claim("c", "2", worker="w1", actor=MAINT)
+    c.attempt_fail("d", "2", worker="w1", lease_epoch=o.result["lease_epoch"],
+                   reason="x", actor=MAINT)          # repair 2
     try:
-        c.claim("e", "2", worker="w1", actor=MAINT)  # attempt 3 -> over cap
+        c.claim("e", "2", worker="w1", actor=MAINT)  # repairs=2 at cap -> refused
         raise AssertionError("claim over max_attempts should fail closed")
     except Rejection as e:
         assert "max_attempts" in str(e), str(e)
+    # a maintainer requeue is NOT an unsuccessful repair: it never consumes the
+    # repair budget, so a fresh ticket survives many requeues
+    add(c, "3")
+    for i in range(5):
+        o = c.claim(f"c3-{i}", "3", worker="w1", actor=MAINT)
+        c.requeue(f"r3-{i}", "3", reason="maintainer reprioritized", actor=MAINT)
     # an unsupported enforcement rule is refused at load
     (f.laws_dir / "bad.md").write_text(
         "---\nid: BAD-001\nrevision: 1\nkind: mechanical\nenforcement: quantum_tunage 5\n---\nx\n")

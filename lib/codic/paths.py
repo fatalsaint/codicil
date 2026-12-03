@@ -24,6 +24,14 @@ class Codic:
         return self.root / "capacity.toml"
 
     @property
+    def policy_path(self) -> Path:
+        return self.root / "policy.toml"
+
+    @property
+    def objectives_path(self) -> Path:
+        return self.root / "objectives.toml"
+
+    @property
     def contracts_dir(self) -> Path:
         return self.root / "contracts"
 
