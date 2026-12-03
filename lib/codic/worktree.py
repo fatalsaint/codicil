@@ -101,12 +101,18 @@ def remove(repo: Path, ticket: str, epoch: int) -> None:
     shutil.rmtree(path_for(Path(repo), ticket, epoch), ignore_errors=True)
 
 
+def review_path(repo: Path, tag: str) -> Path:
+    """Directory of a reviewer/approver clone (outside the repository)."""
+    repo = Path(repo)
+    return repo.parent / f".{repo.name}.codic-review" / tag
+
+
 def checkout_at(repo: Path, tag: str, commit: str) -> Path:
     """A fresh clone checked out at a specific commit for reviewer/approver
     agents, so each gets its own opencode project/session and role model (a
     shared clone made opencode reuse a previous agent's model)."""
     repo = Path(repo)
-    path = repo.parent / f".{repo.name}.codic-review" / tag
+    path = review_path(repo, tag)
     if (path / ".git").exists():
         return path
     path.parent.mkdir(parents=True, exist_ok=True)

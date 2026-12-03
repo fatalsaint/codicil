@@ -196,6 +196,10 @@ class Runner:
             try:
                 if not model:
                     raise RuntimeError("no model selected for a real agent")
+                # Fresh project directory per launch: opencode pins a project
+                # to the model chosen on first use, so a reused clone keeps a
+                # stale (often global) model even after opencode.json changes.
+                worktree.remove(self.c.f.repo, t.id, epoch)
                 clone = worktree.ensure(self.c.f.repo, t.id, epoch, self.target)
                 self._write_agent_model(clone, model)
                 kind = cap.agent_kind(model)
@@ -242,6 +246,7 @@ class Runner:
             clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
             cwd = clone if (clone / ".git").exists() else self.c.f.repo
             try:
+                worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 reviewdir = worktree.checkout_at(self.c.f.repo, agent, t.commit)
                 self._write_agent_model(reviewdir, model)
             except Exception:  # noqa: BLE001
@@ -295,6 +300,7 @@ class Runner:
             clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
             cwd = clone if (clone / ".git").exists() else self.c.f.repo
             try:
+                worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 reviewdir = worktree.checkout_at(self.c.f.repo, agent, t.commit)
                 self._write_agent_model(reviewdir, model)
             except Exception:  # noqa: BLE001
