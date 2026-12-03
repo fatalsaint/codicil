@@ -1,0 +1,194 @@
+"""codic.capacity — the dynamic generic worker-pool capacity model (SPEC 7).
+
+Worker slots are fungible execution capacity, never fixed per-role seats. This
+module loads the pool configuration and answers two questions used by the
+runner and the controller:
+
+  select_model(role, usage, differ_families)
+      the first eligible model for a role that has capacity, a usable provider,
+      satisfies spending authorization, and (for review/approval) whose model
+      family differs from the given families. None means "hold" — do not run
+      non-independently or on an unauthorized paid model.
+
+  admit(role, model, resources, usage)
+      whether a new worker for (role, model) with these resources fits every
+      independent concurrency limit and leaves its exclusive resources free.
+
+`usage` is always DERIVED from the journal's active leases (see usage_from),
+never from an in-memory counter, so a restart recomputes it and a failed or
+uncertain launch cannot leak capacity. Concurrency (global/role/model/provider)
+is kept strictly separate from provider availability, quota and spending
+authorization, which gate eligibility but are not concurrency. A quota that
+cannot be measured is "unknown"; it is never a fabricated balance and never a
+claim to enforce a limit the provider does not expose.
+
+If no capacity file is present the pool is unconfigured and unlimited: a
+deployment that has not declared limits still runs.
+"""
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+QUOTA_STATES = ("unknown", "available", "exhausted")
+
+
+class CapacityError(Exception):
+    pass
+
+
+@dataclass
+class Usage:
+    global_used: int = 0
+    role: dict = field(default_factory=dict)
+    model: dict = field(default_factory=dict)
+    provider: dict = field(default_factory=dict)
+    resources: dict = field(default_factory=dict)   # resource -> count held
+
+
+def usage_from(state) -> Usage:
+    """Derive current concurrency usage and held resources from the durable
+    reservation ledger (active worker slots), never from an in-memory counter.
+    A slot is held from worker.start / claim until worker.end / the ticket
+    leaving implementing / lease expiry, so a restart recomputes it exactly."""
+    u = Usage()
+    for r in state.reservations.values():
+        u.global_used += 1
+        role = r.get("role")
+        if role:
+            u.role[role] = u.role.get(role, 0) + 1
+        if r.get("model"):
+            u.model[r["model"]] = u.model.get(r["model"], 0) + 1
+        if r.get("provider"):
+            u.provider[r["provider"]] = u.provider.get(r["provider"], 0) + 1
+        for res in r.get("resources", []) or []:
+            u.resources[res] = u.resources.get(res, 0) + 1
+    return u
+
+
+@dataclass
+class Capacity:
+    global_limit: int | None = None
+    roles: dict = field(default_factory=dict)
+    models: dict = field(default_factory=dict)
+    providers: dict = field(default_factory=dict)
+    resources: dict = field(default_factory=dict)
+
+    @property
+    def enabled(self) -> bool:
+        return self.global_limit is not None or bool(self.roles)
+
+    @classmethod
+    def load(cls, path: Path) -> "Capacity":
+        path = Path(path)
+        if not path.exists():
+            return cls()   # unconfigured -> unlimited
+        with open(path, "rb") as fh:
+            raw = tomllib.load(fh)
+        pool = raw.get("pool", {})
+        gl = pool.get("global")
+        if gl is not None and int(gl) < 0:
+            raise CapacityError("pool.global must be >= 0")
+        cap = cls(global_limit=None if gl is None else int(gl))
+        cap.roles = {r: dict(v) for r, v in raw.get("roles", {}).items()}
+        cap.models = {m: dict(v) for m, v in raw.get("models", {}).items()}
+        cap.providers = {p: dict(v) for p, v in raw.get("providers", {}).items()}
+        cap.resources = {r: dict(v) for r, v in raw.get("resources", {}).items()}
+        cap._validate()
+        return cap
+
+    def _validate(self) -> None:
+        for role, rc in self.roles.items():
+            for m in rc.get("models", []):
+                if m not in self.models:
+                    raise CapacityError(f"role {role} references unknown model {m!r}")
+        for m, mc in self.models.items():
+            prov = mc.get("provider")
+            if prov and prov not in self.providers:
+                raise CapacityError(f"model {m} references unknown provider {prov!r}")
+        for p, pc in self.providers.items():
+            q = pc.get("quota", "unknown")
+            if q not in QUOTA_STATES:
+                raise CapacityError(f"provider {p} quota must be one of {QUOTA_STATES}")
+
+    # -- model / provider eligibility -------------------------------------
+    def family(self, model: str) -> str:
+        return self.models.get(model, {}).get("family", model)
+
+    def provider_of(self, model: str) -> str | None:
+        return self.models.get(model, {}).get("provider")
+
+    def model_usable(self, model: str) -> bool:
+        mc = self.models.get(model)
+        if not mc:
+            return False
+        prov = self.providers.get(mc.get("provider", ""), {})
+        if prov.get("available", True) is False:
+            return False
+        if prov.get("quota", "unknown") == "exhausted":
+            return False
+        if mc.get("paid") and not prov.get("spend_authorized", False):
+            return False   # no automatic escalation to unauthorized paid
+        return True
+
+    def role_models(self, role: str) -> list[str]:
+        return list(self.roles.get(role, {}).get("models", []))
+
+    def role_resources(self, role: str) -> list[str]:
+        return list(self.roles.get(role, {}).get("resources", []))
+
+    def independent_of(self, role: str) -> list[str]:
+        return list(self.roles.get(role, {}).get("independent_of", []))
+
+    def select_model(self, role: str, usage: Usage,
+                     differ_families: set[str] | None = None) -> str | None:
+        differ_families = differ_families or set()
+        for m in self.role_models(role):
+            if not self.model_usable(m):
+                continue
+            if self.family(m) in differ_families:
+                continue
+            ok, _ = self._model_capacity(m, usage)
+            if not ok:
+                continue
+            return m
+        return None
+
+    # -- concurrency admission --------------------------------------------
+    def _model_capacity(self, model: str, usage: Usage):
+        mc = self.models.get(model, {})
+        if mc.get("limit") is not None and usage.model.get(model, 0) >= int(mc["limit"]):
+            return False, f"model {model} at concurrency limit {mc['limit']}"
+        prov = self.provider_of(model)
+        pc = self.providers.get(prov, {}) if prov else {}
+        if pc.get("limit") is not None and usage.provider.get(prov, 0) >= int(pc["limit"]):
+            return False, f"provider {prov} at shared concurrency limit {pc['limit']}"
+        return True, ""
+
+    def admit(self, role: str, model: str, resources: list[str], usage: Usage):
+        if self.global_limit is not None and usage.global_used >= self.global_limit:
+            return False, f"global worker limit {self.global_limit} reached"
+        rc = self.roles.get(role, {})
+        used = usage.role.get(role, 0)
+        if rc.get("limit") is not None and used >= int(rc["limit"]):
+            return False, f"role {role} at concurrency limit {rc['limit']}"
+        if self.global_limit is not None:
+            reserved = int(rc.get("reserved", 0))
+            total_reserved = sum(int(r.get("reserved", 0)) for r in self.roles.values())
+            shared = max(0, self.global_limit - total_reserved)
+            shared_used = sum(max(0, usage.role.get(n, 0) - int(r.get("reserved", 0)))
+                              for n, r in self.roles.items())
+            if used >= reserved and shared_used >= shared:
+                return False, (f"role {role} reserved capacity {reserved} used and "
+                               f"shared pool ({shared}) full")
+        if model is not None:
+            if not self.model_usable(model):
+                return False, f"model {model} not usable (provider/quota/spend)"
+            ok, why = self._model_capacity(model, usage)
+            if not ok:
+                return False, why
+        for r in resources or []:
+            if self.resources.get(r, {}).get("exclusive") and usage.resources.get(r, 0) > 0:
+                return False, f"exclusive resource {r} already held"
+        return True, ""

@@ -80,7 +80,9 @@ def cmd_claim(f: Codic, a) -> int:
             print("no claimable work", file=sys.stderr)
             return 1
         tid = ready[0]
-    return _emit(c.claim(_op(a), tid, worker=a.worker, actor={"role": a.role, "id": a.worker}))
+    op = _op(a)
+    return _emit(c.claim(op, tid, worker=a.worker, actor={"role": a.role, "id": a.worker},
+                         model_id=a.model or None, session=f"m-{tid}-{op[:12]}"))
 
 
 def cmd_submit(f: Codic, a) -> int:
@@ -259,7 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
     cl = sub.add_parser("claim"); mut(cl)
     cl.add_argument("id", nargs="?"); cl.add_argument("--next", action="store_true")
     cl.add_argument("--worker", required=True); cl.add_argument("--role", default="implementer")
-    cl.set_defaults(fn=cmd_claim)
+    cl.add_argument("--model", default=""); cl.set_defaults(fn=cmd_claim)
 
     sb = sub.add_parser("submit"); mut(sb)
     sb.add_argument("id"); sb.add_argument("--worker", required=True)

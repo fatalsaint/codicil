@@ -138,29 +138,48 @@ External actions (Herdr launch, Git merge, remote device windows) cannot be atom
 
 Maintain dependency DAG, priorities, role capabilities, active assignments, resource reservations and scope locks in memory. Validate missing dependencies and cycles at plan/amend time. Ready work is dependency-satisfied, contract-valid, policy-authorized and compatible with available resources and worker capabilities. Rank by priority, critical path and age; avoid starvation. Implementers may choose among eligible tickets or claim the recommended one. Eligibility is rechecked on atomic claim. Reserve the necessary resources and write scopes in the same logical transition. Parallel scopes may overlap only under an explicitly supported coordination policy; serialize integration of shared manifests/lockfiles.
 
-Lifecycle:
+Lifecycle (canonical, always enabled — no approval/merge bypass modes):
 
 ```text
-proposed -> ready -> implementing -> review_ready -> reviewing
-  review accept -> window_ready (if required) -> validating
-  review accept / validation pass -> approval_ready -> approving
-  approval accept -> merge_ready -> merging -> done
-  reject / validation fail / integration fail -> ready (with findings)
-  blocked -> ready when prerequisites resolve
-  ambiguous / repeated failure -> needs_decision or architect/planner task
+proposed -> implementing -> review_ready -> approval_ready -> merge_ready -> merging -> done
+  review reject    -> proposed   (rejected commit + structured findings preserved)
+  approval reject  -> proposed   (findings preserved)
+  merge / integration fail -> proposed   (findings preserved; rebase and retry)
+  blocked -> proposed when prerequisites resolve
+  ambiguous / repeated failure -> needs_decision (M4) or architect/planner task (M5)
+  window_ready -> validating (external qualification) is layered in M3
 ```
+
+`review_ready` means submitted and awaiting review; an in-flight review session is
+external state, not a distinct ticket stage (avoiding an ambiguous "reviewing"
+state that cannot be reconciled if the reviewer dies). Review acceptance moves
+the ticket to `approval_ready`; final approval is a separate, independent gate
+that moves it to `merge_ready`. Persisting merge intent moves it to `merging`;
+only a verified integration moves it to `done`. Review acceptance and final
+approval are therefore always distinguishable.
 
 Distinct states may be represented differently in existing CLI. The semantics matter. `done` means the approved revision has been integrated and required gates passed, not merely that code exists. Distinguish implementation-complete, reviewed, externally qualified and release-qualified. A ticket may explicitly defer qualification to a linked ticket if the contract permits; the controller must not represent deferred validation as passed.
 
-On claim, pin contract/law revisions, base commit, worktree identity, worker identity, lease epoch and required gates. On submission, record immutable commit and evidence; release the worker slot and queue the next role automatically. On rejection, retain the rejected commit and structured findings (severity, witness, reproduction, expected fix); requeue using a new attempt, preserving useful work. Do not force a fresh rewrite. Rotate the agent after its bounded task, not after every tool call. Fresh contexts contain the applicable laws, role skill, contract, relevant source and prior findings, not the entire fleet history. If context exhaustion occurs before submission, checkpoint and rotate safely; an incomplete attempt is not accepted.
+On claim, pin contract/law revisions, base commit, worktree identity, worker identity, lease epoch, the selected model/provider, reserved resources and required gates. On submission, record the immutable commit and a content-addressed evidence digest; release the worker slot and queue the next role automatically. On rejection, retain the rejected commit and structured findings (severity, witness, reproduction, expected fix); requeue using a new attempt, preserving useful work. Do not force a fresh rewrite. Rotate the agent after its bounded task, not after every tool call. Fresh contexts contain the applicable laws, role skill, contract, relevant source and prior findings, not the entire fleet history. If context exhaustion occurs before submission, checkpoint and rotate safely; an incomplete attempt is not accepted.
 
-Review and approval are bound to exact revision and gate evidence. A rebase or merge changes the candidate tree: run required integration gates and re-review substantive changes or invalidated evidence. Serialize integration on a merge lock; no agent pushes directly to the protected integration branch. Crash during merge requires reconciliation with Git history and recorded intent. Preserve independent review, gate immutability, holdouts and provenance. Do not let implementers mark their own work done.
+Review and approval are bound to the exact submitted commit, the contract identity and the evidence digest. A rebase, amend or merge changes the candidate tree and invalidates any verdict bound to a superseded commit or contract; the controller re-checks the binding at approval and merge and refuses to advance on a stale verdict. Serialize integration on a merge lock; no agent pushes directly to the protected integration branch. Persist merge intent before the Git operation and reconcile an interrupted merge against actual Git history, never an assumption. Preserve independent review, gate immutability, holdouts and provenance. Do not let implementers mark their own work done.
 
 ## 7. Resource and worker lifecycle management
 
-The controller owns worker pools and Herdr launch/rotation/reconciliation, not a prompt loop. A role's concurrency, model cost class, provider quota, execution environment and dependencies are configurable. When work arrives, wake or launch eligible workers; when none remains, park them without polling a model. Agent outputs must be validated structured commands/verdicts, not interpreted from terminal chatter alone. Use heartbeat/lease deadlines and stable external session IDs; avoid duplicate launches on restart.
+The controller owns a pool of fungible worker slots and Herdr launch/rotation/reconciliation, not a prompt loop and not fixed per-role agent seats. A worker slot is generic execution capacity that never permanently belongs to a role; the runner decides which role needs capacity, launches an appropriate fresh session through Herdr, and reclaims the slot on completion, failure or safe cancellation. Agent outputs must be validated structured commands/verdicts, not interpreted from terminal chatter alone. Use heartbeat/lease deadlines and stable external session IDs; a stable session identity must encode the assignment epoch so terminating a stale session can never touch a newer assignment.
 
-Resources include worker slots, source scopes, Git integration, compute devices, remote hosts, inference services, and configured build capacity. Model-provider outage or rate limit blocks dependent work and triggers bounded retry or an explicitly authorized fallback, never uncontrolled spending. Jobs declare resources; grant the entire required set atomically or wait. Prevent deadlocks and use bounded waits.
+Concurrency limits are represented independently and are all derived from durable journal state (active leases), never from in-memory counters, so a restart recomputes usage and a failed or uncertain launch cannot leak capacity or create duplicate ownership:
+
+- a global concurrent worker limit;
+- optional per-role concurrency limits and reserved capacity (capacity guaranteed to a role that other roles may not consume);
+- per-model concurrency limits;
+- shared provider/account concurrency limits (several models on one account share a ceiling).
+
+Each role has a configurable ordered list of eligible models. The runner selects the first eligible model that satisfies every applicable concurrency limit, the model-family independence rule for review/approval, and spending authorization; it never auto-escalates to an unauthorized paid model. Model-family independence is enforced mechanically where configured: a reviewer's or approver's model family must differ from the implementer's (and, for approval, from the reviewer's); if no independent model has capacity, the review/approval is held with a precise reason rather than run non-independently.
+
+Provider availability, quota state and spending authorization are tracked separately from concurrency and gate model eligibility without being conflated with it. A provider that is unavailable or exhausted blocks its models; spending authorization gates paid models independently. A quota that cannot be measured reliably is recorded as unknown — never a fabricated balance, and never a claim to enforce a provider limit the provider does not expose. Provider quota observation and monetary accounting land in the policy milestones (M4/M8); the worker-pool concurrency controls are implemented first with deterministic mock workers.
+
+Jobs declare resource dependencies (source scopes, Git integration, compute devices, remote hosts, local inference services, build capacity); the entire required set is reserved atomically with the claim, or the work waits. Model-provider outage or rate limit blocks dependent work and triggers bounded retry or an explicitly authorized fallback, never uncontrolled spending. Prevent deadlocks and use bounded waits. All reservations are recoverable from the journal: an active lease holds its slot and resources until it is released by submit, failure, cancellation or lease expiry.
 
 Device example: a configured inference service owns a GPU and supports some worker roles. Before a validation window, stop admitting affected work, drain/checkpoint affected workers, reserve the device under an approved bounded plan, stop the service, execute commands with timeouts, capture evidence, restore the service and verify readiness before releasing the lease. Unrelated workers continue. The supervisor runner must operate independently of all models that depend on the service. Failure/timeout/cancellation also invokes restoration. Controller restart reconciles the detached job and resource ownership; if restoration cannot be verified, quarantine the resource and raise one actionable incident. Do not implement GPU-specific policy in the generic ticket scheduler.
 
@@ -189,8 +208,8 @@ Inspect the actual repository first, map reuse and gaps, then implement in small
 | Milestone | Demonstrable result |
 |---|---|
 | M0: State and CLI | Existing or new text-first state replay, single-writer locking, atomic claims, structured commands, dependency eligibility; no LLM required |
-| M1: Worker lifecycle | Herdr integration, pull-based claims, leases, checkpoints, automatic rotation; restart reconciliation |
-| M2: Verification and integration | Review, reject/requeue, approval, serialized merge and immutable evidence, with independence rules |
+| M1: Worker lifecycle | Dynamic generic worker pool (fungible slots; global/role/model/provider concurrency limits derived from the journal), Herdr integration, pull-based atomic fenced claims, leases, checkpoints, automatic rotation; restart reconciliation |
+| M2: Verification and integration | Canonical lifecycle review_ready→approval_ready→merge_ready→merging→done; verdicts bound to commit+contract+evidence; mechanical reviewer/approver model-family independence; stale-verdict invalidation; serialized merge with intent-before-git and Git-verified completion; immutable content-addressed evidence |
 | M3: Resources | Exclusive external windows, service drain/restore, detached supervisor recovery, concurrent unrelated work |
 | M4: Maintainer laws and policy | Validated law changes, standing authority, ticket amendments, objective progress and exceptional decisions via CLI; mechanical safeguards needed earlier must already be present |
 | M5: Bootstrap and adaptation | Bounded planning and architecture agents; validated dependency-linked ticket proposals and replanning |

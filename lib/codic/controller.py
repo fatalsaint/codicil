@@ -21,7 +21,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from . import capacity as capacity_mod
 from . import contracts, eligibility, laws, model, projections
+from .capacity import usage_from
 from .events import make
 from .fs import now_utc, single_writer
 from .journal import Journal
@@ -57,6 +59,7 @@ class Controller:
         self.f = f
         self.journal = Journal(f.events_dir)
         self.lease_ttl = lease_ttl_secs
+        self.capacity = capacity_mod.Capacity.load(f.capacity_path)
 
     # -- read-only ---------------------------------------------------------
     def state(self) -> model.State:
@@ -99,7 +102,8 @@ class Controller:
         return self._transact(op_id, "ticket.add", str(tid), actor, build)
 
     # -- worker pull / submit ---------------------------------------------
-    def claim(self, op_id, tid, *, worker, actor) -> Outcome:
+    def claim(self, op_id, tid, *, worker, actor, model_id=None, resources=None,
+              session=None) -> Outcome:
         def build(state: model.State):
             if state.admission != "running":
                 raise Rejection(f"admission is {state.admission}; no new claims")
@@ -123,14 +127,34 @@ class Controller:
                 raise Rejection(
                     f"ticket {tid} has {t.attempts} attempts, at the max_attempts law "
                     f"limit of {cap}; failing closed — needs a maintainer decision")
+            # dynamic worker pool: reserve a slot + resources atomically with the
+            # lease, against the fresh replayed state, and pin the selection.
+            provider = None
+            res: list[str] = list(resources or [])
+            sel_model = model_id
+            if self.capacity.enabled:
+                usage = usage_from(state)
+                if sel_model is None:
+                    sel_model = self.capacity.select_model(t.role, usage)
+                    if sel_model is None:
+                        raise Rejection(f"no eligible model with capacity for role "
+                                        f"{t.role!r} (limits, provider or spend)")
+                if not res:
+                    res = self.capacity.role_resources(t.role)
+                ok, why = self.capacity.admit(t.role, sel_model, res, usage)
+                if not ok:
+                    raise Rejection(f"capacity: {why}")
+                provider = self.capacity.provider_of(sel_model)
             epoch = t.lease_epoch + 1
             deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
             payload = {"worker": worker, "lease_epoch": epoch,
                        "contract_digest": t.contract_digest, "law_rev": state.law_rev,
-                       "lease_deadline": deadline}
+                       "lease_deadline": deadline, "model": sel_model,
+                       "provider": provider, "resources": res, "session": session}
             result = {"ticket": str(tid), "lease_epoch": epoch,
                       "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,
-                      "lease_deadline": deadline, "attempts": t.attempts + 1}
+                      "lease_deadline": deadline, "model": sel_model, "provider": provider,
+                      "resources": res, "attempts": t.attempts + 1}
             return payload, result
         return self._transact(op_id, "ticket.claim", str(tid), actor, build)
 
@@ -188,6 +212,39 @@ class Controller:
             return ({"reason": reason},
                     {"ticket": str(tid), "quarantined": True, "held": True})
         return self._transact(op_id, "ticket.quarantine", str(tid), actor, build)
+
+    # -- pool slots for review/approval (non-claim workers) ---------------
+    def worker_start(self, op_id, session, *, role, ticket, kind, model=None,
+                     resources=None, actor) -> Outcome:
+        """Reserve a fungible worker slot for a reviewer/approver (a worker not
+        created by a ticket claim). Capacity is checked atomically against the
+        fresh replayed ledger, so a launch cannot exceed a limit or double-hold
+        an exclusive resource."""
+        def build(state: model.State):
+            if session in state.reservations:
+                raise Rejection(f"session {session!r} already holds a slot")
+            res = list(resources or [])
+            provider = None
+            if self.capacity.enabled:
+                ok, why = self.capacity.admit(role, model, res, usage_from(state))
+                if not ok:
+                    raise Rejection(f"capacity: {why}")
+                provider = self.capacity.provider_of(model) if model else None
+            payload = {"session": session, "role": role, "kind": kind,
+                       "ticket": str(ticket), "model": model, "provider": provider,
+                       "resources": res}
+            return payload, {"session": session, "role": role, "kind": kind,
+                             "model": model, "provider": provider}
+        return self._transact(op_id, "worker.start", str(ticket), actor, build)
+
+    def worker_end(self, op_id, session, *, actor) -> Outcome:
+        """Release a worker slot (completion, failure, cancellation, or a dead
+        session observed by reconciliation). Idempotent: releasing an unknown
+        session is a no-op result, never an error."""
+        def build(state: model.State):
+            held = session in state.reservations
+            return {"session": session}, {"session": session, "released": held}
+        return self._transact(op_id, "worker.end", None, actor, build)
 
     # -- verification / integration ---------------------------------------
     def verdict(self, op_id, tid, *, reviewer, decision, findings, review_of, actor) -> Outcome:

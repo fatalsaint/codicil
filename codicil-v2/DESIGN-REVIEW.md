@@ -133,18 +133,32 @@ day one.
 
 ## Milestone-aligned sequence
 
-- M0 State and CLI: versioned event journal + deterministic reducer,
-  single-writer lock, atomic dependency-ready claims with fencing epoch,
-  reject/requeue, crash recovery. Daemonless. No LLM. Tests for competing
-  claims, stale lease submissions, duplicate events, restart.
-- M1 Worker lifecycle: Herdr pull-based claims, leases, checkpoints,
-  rotation, restart reconciliation.
-- M2 Verification and integration: review, reject/requeue, approval,
-  serialized merge, immutable evidence, independence rules.
+Amendment (2026-12-03): fixed role seats are replaced by a dynamic generic
+worker pool (fungible slots; global/role/model/provider concurrency limits
+derived from the journal; ordered model eligibility; model-family independence
+for review/approval; provider availability/quota/spend tracked separately from
+concurrency; no auto-escalation to unauthorized paid models). The full
+lifecycle is the canonical always-enabled state machine; no approval/merge
+bypass modes. SPEC §6/§7/§10 updated to match.
+
+- M0 State and CLI: DONE (`f75c8a0`). Versioned event journal + deterministic
+  reducer, single-writer lock, atomic dependency-ready claims with fencing
+  epoch, reject/requeue, crash recovery. Daemonless. No LLM. 17 checks green.
+- M1 Worker lifecycle: DONE (`65b8ed8`). Runner loop, backends, intent journal,
+  reconciler, leases, checkpoints, quarantine. 13 checks green.
+- M2 Verification and integration: IN PROGRESS. Canonical lifecycle
+  review_ready→approval_ready→merge_ready→merging→done; verdicts bound to
+  commit+contract+evidence; mechanical reviewer/approver model-family
+  independence; stale-verdict invalidation; serialized merge with
+  intent-before-git and Git-verified completion; immutable content-addressed
+  evidence; dynamic generic worker pool scheduling (global/role/model/provider
+  limits, model selection, independence-aware dispatch, atomic resource
+  reservation) with deterministic mock workers.
 - M3 Resources: exclusive external windows, service drain/restore, detached
   supervisor recovery, concurrent unrelated work.
 - M4 Maintainer laws and policy: validated law changes, standing authority,
-  amendments, objective progress, exceptional decisions via CLI.
+  amendments, objective progress, exceptional decisions via CLI; provider quota
+  observation and monetary accounting.
 - M5 Bootstrap and adaptation: bounded planner/architect, validated
   dependency-linked proposals.
 - M6 Usability and migration: optional TUI, docs, migration dry run/export,

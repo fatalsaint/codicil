@@ -38,6 +38,10 @@ class Ticket:
     evidence: str | None = None
     pinned_contract: str | None = None
     pinned_law: int | None = None
+    model: str | None = None
+    provider: str | None = None
+    resources: list = field(default_factory=list)
+    session: str = ""
     lease_deadline: str = ""
     quarantined: bool = False
     checkpoints: list = field(default_factory=list)
@@ -54,6 +58,8 @@ class Ticket:
             "contract_digest": self.contract_digest, "commit": self.commit,
             "evidence": self.evidence, "pinned_contract": self.pinned_contract,
             "pinned_law": self.pinned_law, "lease_deadline": self.lease_deadline,
+            "model": self.model, "provider": self.provider,
+            "resources": list(self.resources),
             "quarantined": self.quarantined, "checkpoints": list(self.checkpoints),
             "created_at": self.created_at, "updated_at": self.updated_at,
         }
@@ -62,6 +68,7 @@ class Ticket:
 @dataclass
 class State:
     tickets: dict = field(default_factory=dict)   # id -> Ticket
+    reservations: dict = field(default_factory=dict)  # session -> slot record
     law_rev: int = 0
     admission: str = "running"
     seq: int = 0
@@ -85,6 +92,13 @@ def is_blocked(state: State, t: Ticket) -> bool:
     return t.status == "proposed" and not t.held and not deps_done(state, t)
 
 
+def _release(state: "State", t: "Ticket") -> None:
+    """Free the worker slot held by a ticket's current assignment."""
+    if t.session:
+        state.reservations.pop(t.session, None)
+        t.session = ""
+
+
 def apply(state: State, ev: Event) -> State:
     """Apply one event. Assumes the controller already validated the
     transition; the reducer records the effect deterministically."""
@@ -105,6 +119,14 @@ def apply(state: State, ev: Event) -> State:
         t.pinned_contract = p["contract_digest"]
         t.pinned_law = int(p["law_rev"])
         t.lease_deadline = p.get("lease_deadline", "")
+        t.model = p.get("model")
+        t.provider = p.get("provider")
+        t.resources = list(p.get("resources", []))
+        t.session = p.get("session", "")
+        if t.session:
+            state.reservations[t.session] = {
+                "role": t.role, "model": t.model, "provider": t.provider,
+                "resources": list(t.resources), "ticket": t.id, "kind": "implement"}
         t.attempts += 1
         t.updated_at = at
     elif ev.type == "ticket.heartbeat":
@@ -131,6 +153,9 @@ def apply(state: State, ev: Event) -> State:
         t.evidence = p["evidence"]
         t.leased_to = None
         t.lease_deadline = ""
+        t.model = t.provider = None
+        t.resources = []
+        _release(state, t)
         t.updated_at = at
     elif ev.type == "verdict.record":
         t = state.tickets[str(ev.ticket)]
@@ -142,6 +167,9 @@ def apply(state: State, ev: Event) -> State:
             t.lease_epoch += 1        # fence the rejected attempt
             t.leased_to = None
             t.lease_deadline = ""
+            t.model = t.provider = None
+            t.resources = []
+            _release(state, t)
         t.updated_at = at
     elif ev.type == "ticket.integrate":
         t = state.tickets[str(ev.ticket)]
@@ -156,6 +184,9 @@ def apply(state: State, ev: Event) -> State:
         t.lease_epoch += 1
         t.leased_to = None
         t.lease_deadline = ""
+        t.model = t.provider = None
+        t.resources = []
+        _release(state, t)
         t.updated_at = at
     elif ev.type == "ticket.hold":
         state.tickets[str(ev.ticket)].held = True
@@ -176,6 +207,9 @@ def apply(state: State, ev: Event) -> State:
         t.lease_epoch += 1
         t.leased_to = None
         t.lease_deadline = ""
+        t.model = t.provider = None
+        t.resources = []
+        _release(state, t)
         t.updated_at = at
     elif ev.type == "lease.expire":
         t = state.tickets[str(ev.ticket)]
@@ -184,7 +218,17 @@ def apply(state: State, ev: Event) -> State:
             t.lease_epoch += 1
             t.leased_to = None
             t.lease_deadline = ""
+            t.model = t.provider = None
+            t.resources = []
+            _release(state, t)
             t.updated_at = at
+    elif ev.type == "worker.start":
+        state.reservations[p["session"]] = {
+            "role": p["role"], "model": p.get("model"), "provider": p.get("provider"),
+            "resources": list(p.get("resources", [])), "ticket": str(ev.ticket),
+            "kind": p["kind"]}
+    elif ev.type == "worker.end":
+        state.reservations.pop(p["session"], None)
     elif ev.type == "law.apply":
         state.law_rev = int(p["law_rev"])
     elif ev.type == "fleet.control":

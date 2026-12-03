@@ -42,7 +42,28 @@ def check_deps(state: model.State, deps: list[str]) -> None:
             raise EligibilityError(f"unknown dependency {d}")
 
 
+def unblocks(state: model.State, tid: str) -> int:
+    """Count not-yet-done tickets that transitively depend on tid. Work that
+    unblocks more of the graph is scheduled first (SPEC 6: rank by critical
+    path)."""
+    dependents: dict[str, set[str]] = {}
+    for t in state.tickets.values():
+        for d in t.deps:
+            dependents.setdefault(str(d), set()).add(t.id)
+    seen: set[str] = set()
+    stack = [str(tid)]
+    while stack:
+        node = stack.pop()
+        for child in dependents.get(node, ()):
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return sum(1 for c in seen
+               if state.get(c) is not None and state.get(c).status != "done")
+
+
 def claimable(state: model.State) -> list[model.Ticket]:
     ready = [t for t in state.tickets.values() if model.is_ready(state, t)]
-    ready.sort(key=lambda t: (-t.priority, t.created_seq, int(t.id)))
+    ready.sort(key=lambda t: (-unblocks(state, t.id), -t.priority,
+                              t.created_seq, int(t.id)))
     return ready

@@ -78,7 +78,7 @@ def reconcile(c: Controller, backend, *, now: str | None = None) -> dict:
                 backend.terminate(name)
                 report["stale_terminated"].append(name)
         elif (t is not None and t.status == "implementing"
-              and t.lease_epoch == int(intent.get("lease_epoch", -1))):
+              and t.lease_epoch == int(intent.get("lease_epoch") or -1)):
             report["busy"].append(name)
         else:
             # The session's lease is superseded. Always stop the wasted
@@ -100,7 +100,7 @@ def reconcile(c: Controller, backend, *, now: str | None = None) -> dict:
         if t.status != "implementing":
             continue
         has_live = any(intents.get(n, {}).get("ticket") == t.id
-                       and int(intents.get(n, {}).get("lease_epoch", -1)) == t.lease_epoch
+                       and int(intents.get(n, {}).get("lease_epoch") or -1) == t.lease_epoch
                        for n in live)
         if has_live:
             continue
@@ -114,4 +114,14 @@ def reconcile(c: Controller, backend, *, now: str | None = None) -> dict:
                 pass  # superseded by a concurrent transition
         else:
             report["pending"].append(t.id)
+
+    # 3. release slots held by review/approval workers that are no longer
+    #    live. These have no ticket lease, so reconciliation is what prevents
+    #    a finished or crashed reviewer/approver from leaking capacity.
+    for session, r in list(state.reservations.items()):
+        if r.get("kind") in ("review", "approve") and session not in live:
+            try:
+                c.worker_end(f"wend-{session}", session, actor=ACTOR)
+            except Rejection:
+                pass
     return report

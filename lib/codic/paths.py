@@ -20,6 +20,10 @@ class Codic:
         return self.root / "laws"
 
     @property
+    def capacity_path(self) -> Path:
+        return self.root / "capacity.toml"
+
+    @property
     def contracts_dir(self) -> Path:
         return self.root / "contracts"
 
