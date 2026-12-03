@@ -3,3 +3,5 @@ fleet.toml
 state/
 __pycache__/
 *.pyc
+*.egg-info/
+__pycache__/

@@ -65,5 +65,5 @@ def unblocks(state: model.State, tid: str) -> int:
 def claimable(state: model.State) -> list[model.Ticket]:
     ready = [t for t in state.tickets.values() if model.is_ready(state, t)]
     ready.sort(key=lambda t: (-unblocks(state, t.id), -t.priority,
-                              t.created_seq, int(t.id)))
+                              t.created_seq, str(t.id)))
     return ready
