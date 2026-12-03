@@ -75,6 +75,9 @@ class Capacity:
     providers: dict = field(default_factory=dict)
     resources: dict = field(default_factory=dict)
     integration_branch: str = "main"
+    harness: dict = field(default_factory=dict)
+    strict_family_separation: bool = True
+    pairings: list = field(default_factory=list)
 
     @property
     def enabled(self) -> bool:
@@ -97,6 +100,10 @@ class Capacity:
         cap.providers = {p: dict(v) for p, v in raw.get("providers", {}).items()}
         cap.resources = {r: dict(v) for r, v in raw.get("resources", {}).items()}
         cap.integration_branch = raw.get("integration", {}).get("branch", "main")
+        cap.harness = dict(raw.get("harness", {}))
+        cap.strict_family_separation = bool(
+            raw.get("policy", {}).get("strict_family_separation", True))
+        cap.pairings = [dict(x) for x in raw.get("pairings", [])]
         cap._validate()
         return cap
 
@@ -113,6 +120,11 @@ class Capacity:
             q = pc.get("quota", "unknown")
             if q not in QUOTA_STATES:
                 raise CapacityError(f"provider {p} quota must be one of {QUOTA_STATES}")
+        for pr in self.pairings:
+            if pr.get("decision") not in ("permitted", "prohibited"):
+                raise CapacityError("pairing decision must be 'permitted' or 'prohibited'")
+            if "actor" not in pr or "target" not in pr:
+                raise CapacityError("pairing needs 'actor' and 'target'")
 
     # -- model / provider eligibility -------------------------------------
     def family(self, model: str) -> str:
@@ -142,6 +154,25 @@ class Capacity:
 
     def independent_of(self, role: str) -> list[str]:
         return list(self.roles.get(role, {}).get("independent_of", []))
+
+    @staticmethod
+    def _match(pattern: str, model: str | None, family_of) -> bool:
+        if pattern in ("*", None, ""):
+            return True
+        if pattern.startswith("family:"):
+            fam = pattern.split(":", 1)[1]
+            return bool(model) and family_of(model) == fam
+        return bool(model) and model == pattern
+
+    def pairing(self, actor_model: str | None, target_model: str | None) -> str | None:
+        """Explicit maintainer decision for an (actor, target) pairing:
+        'permitted', 'prohibited', or None when no rule matches. The first
+        matching rule wins; a prohibited rule is never overridden."""
+        for pr in self.pairings:
+            if (self._match(pr.get("actor"), actor_model, self.family)
+                    and self._match(pr.get("target"), target_model, self.family)):
+                return pr.get("decision")
+        return None
 
     def select_model(self, role: str, usage: Usage,
                      differ_families: set[str] | None = None) -> str | None:

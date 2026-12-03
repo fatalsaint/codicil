@@ -150,13 +150,26 @@ class MockBackend(Backend):
 
 
 class HerdrBackend(Backend):
-    """Thin adapter over the `herdr` CLI. Sessions are Herdr agents addressed
-    by name; liveness is Herdr's own reported state. Reuses V1's Herdr
-    integration shape (agent list / start / prompt / read / stop)."""
+    """Adapter over the `herdr` CLI for the real fleet demonstration.
+
+    Targeting rule (the whole point): an agent is ALWAYS launched into an
+    explicit pane inside a dedicated Codicil workspace, never into whatever
+    pane happens to be focused. Herdr places an agent in the focused pane when
+    no target is given, so a runner that omits `--pane` drops agents into the
+    operator's active workspace — the exact failure this backend prevents.
+
+    Flow per launch: find-or-create the named workspace (no focus steal) ->
+    create a tab in THAT workspace with the agent's cwd and env (no focus) ->
+    `agent start --kind --pane <that pane>`. Liveness is Herdr's own agent
+    lifecycle state; termination stops only agents we started.
+    """
     name = "herdr"
 
-    def __init__(self, session: str = ""):
+    def __init__(self, session: str = "", workspace: str = "codic", kind: str = "omp"):
         self.session = session
+        self.workspace = workspace or "codic"
+        self.kind = kind or "omp"
+        self._ws_id: str | None = None
 
     def available(self) -> bool:
         return shutil.which("herdr") is not None
@@ -168,6 +181,20 @@ class HerdrBackend(Backend):
         return subprocess.run(self._prefix() + argv, capture_output=True,
                               text=True, timeout=timeout)
 
+    def _json(self, argv: list[str], timeout: int = 120) -> dict:
+        cp = self._run(argv, timeout)
+        if cp.returncode != 0:
+            raise BackendError(f"herdr {' '.join(argv)} failed: "
+                               f"{(cp.stderr or cp.stdout).strip()}")
+        try:
+            return json.loads(cp.stdout)
+        except (json.JSONDecodeError, ValueError) as e:
+            raise BackendError(f"herdr {' '.join(argv)} returned non-JSON: {e}")
+
+    @staticmethod
+    def _result(data: dict) -> dict:
+        return data.get("result", data) if isinstance(data, dict) else {}
+
     def _agents(self) -> dict:
         cp = self._run(["agent", "list"], timeout=30)
         if cp.returncode != 0:
@@ -176,7 +203,7 @@ class HerdrBackend(Backend):
             data = json.loads(cp.stdout)
         except (json.JSONDecodeError, ValueError):
             return {}
-        agents = data.get("result", {}).get("agents", data) if isinstance(data, dict) else data
+        agents = self._result(data).get("agents", data) if isinstance(data, dict) else data
         out = {}
         for a in agents if isinstance(agents, list) else []:
             if isinstance(a, dict) and "name" in a:
@@ -189,18 +216,67 @@ class HerdrBackend(Backend):
     def live(self, name: str) -> bool:
         return self._agents().get(name) not in (None, "stopped", "exited", "dead")
 
+    def _find_workspace(self) -> str | None:
+        data = self._json(["workspace", "list"], timeout=30)
+        for w in self._result(data).get("workspaces", []):
+            if isinstance(w, dict) and w.get("label") == self.workspace:
+                return w.get("workspace_id") or w.get("id")
+        return None
+
+    def _ensure_workspace(self, cwd: str) -> str:
+        """Return the dedicated workspace id, creating it (unfocused) once.
+        Never touches the operator's active workspace."""
+        if self._ws_id:
+            return self._ws_id
+        ws = self._find_workspace()
+        if not ws:
+            r = self._json(["workspace", "create", "--label", self.workspace,
+                            "--cwd", cwd, "--no-focus"])
+            ws = self._result(r).get("workspace", {}).get("workspace_id")
+            if not ws:
+                raise BackendError("herdr workspace create returned no workspace id")
+        self._ws_id = ws
+        return ws
+
+    def _new_pane(self, cwd: str, env: dict | None) -> str:
+        """Create a tab in the dedicated workspace and return its root pane id.
+        --no-focus keeps the operator's view where it was; --cwd/--env bind the
+        pane to the project and the Codicil context."""
+        ws = self._ensure_workspace(cwd)
+        envargs: list[str] = []
+        for k, v in (env or {}).items():
+            envargs += ["--env", f"{k}={v}"]
+        r = self._json(["tab", "create", "--workspace", ws, "--cwd", cwd,
+                        "--no-focus", *envargs])
+        pane = self._result(r).get("root_pane", {}).get("pane_id")
+        if not pane:
+            raise BackendError("herdr tab create returned no root pane")
+        return pane
+
     def launch(self, name: str, cmd: list[str], cwd: str, env: dict | None = None) -> dict:
         validate_name(name)
         if self.live(name):
             raise BackendError(f"herdr agent {name!r} is already live")
-        envargs = []
-        for k, v in (env or {}).items():
-            envargs += ["--env", f"{k}={v}"]
-        cp = self._run(["agent", "start", name, "--cwd", cwd, "--timeout", "600000"]
-                       + envargs + ["--", *cmd], timeout=180)
+        pane = self._new_pane(cwd, env)
+        args = ["agent", "start", name, "--kind", self.kind, "--pane", pane]
+        if cmd:
+            args += ["--", *cmd]
+        cp = self._run(args, timeout=180)
         if cp.returncode != 0:
+            # the pane exists but the agent did not come up: close what we made
+            self._run(["pane", "close", pane], timeout=30)
             raise BackendError(f"herdr agent start failed: {(cp.stderr or cp.stdout).strip()}")
-        return {"name": name}
+        return {"name": name, "pane": pane, "workspace": self._ws_id}
+
+    def prompt(self, name: str, text: str, *, timeout_ms: int = 120000) -> dict:
+        """Deliver work to a running agent and wait for it to settle."""
+        return self._json(["agent", "prompt", name, text, "--wait",
+                           "--timeout", str(timeout_ms)], timeout=timeout_ms / 1000 + 30)
+
+    def read(self, name: str, lines: int = 120) -> str:
+        cp = self._run(["agent", "read", name, "--source", "recent-unwrapped",
+                        "--lines", str(lines)], timeout=60)
+        return cp.stdout if cp.returncode == 0 else (cp.stderr or "")
 
     def terminate(self, name: str) -> None:
         self._run(["agent", "stop", name], timeout=60)
@@ -210,7 +286,14 @@ def get_backend(name: str, f) -> Backend:
     if name == "mock":
         return MockBackend(f.sessions_dir)
     if name == "herdr":
-        be = HerdrBackend((getattr(f, "cfg", {}) or {}).get("harness", {}).get("herdr_session", "")
-                          if isinstance(getattr(f, "cfg", None), dict) else "")
+        harness = {}
+        try:
+            from .capacity import Capacity
+            harness = Capacity.load(f.capacity_path).harness
+        except Exception:  # noqa: BLE001 - config is best-effort for the backend
+            harness = {}
+        be = HerdrBackend(session=str(harness.get("herdr_session", "")),
+                          workspace=str(harness.get("workspace", "codic")),
+                          kind=str(harness.get("kind", "omp")))
         return be if be.available() else NoneBackend()
     return NoneBackend()
