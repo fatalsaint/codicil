@@ -109,6 +109,11 @@ class HerdrAgents:
                 return self._ws
         return None
 
+    def ensure_workspace(self, cwd: str = ".") -> str:
+        """Resolve (creating if needed) the dedicated workspace. Run this
+        before any reconciliation so a sweep is never unscoped."""
+        return self._ensure_workspace(cwd)
+
     def start(self, name: str, kind: str, cwd: str, args: list[str] | None = None) -> str:
         """Create a tab (no focus) in the dedicated workspace and start a named
         agent in its pane. Returns the pane id."""

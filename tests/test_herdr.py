@@ -180,6 +180,31 @@ def t_session_prefix(tmp):
         assert c[:2] == ["--session", "codic-demo"], c
 
 
+def t_backend_scoping_fails_safe(tmp):
+    from codic.harness import AgentBackend
+
+    class FakeAgents:
+        def __init__(self, ws):
+            self.ws = ws
+        def list(self):
+            return {"orchestrator": {"workspace_id": "w1"},
+                    "impl-a": {"workspace_id": "w1"},
+                    "impl-b": {"workspace_id": "w2"},
+                    "mine": {"workspace_id": "wF"}}
+        def workspace_id(self):
+            return self.ws
+        def live(self, n):
+            return True
+        def terminate(self, n):
+            raise AssertionError(f"must not terminate {n}")
+
+    be = AgentBackend(workspace="codic")
+    be.agents = FakeAgents(None)
+    assert be.list_sessions() == [], "an unresolved workspace must match NOTHING"
+    be.agents = FakeAgents("wF")
+    assert be.list_sessions() == ["mine"], be.list_sessions()
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("launch targets explicit pane", t_launch_targets_explicit_pane),
@@ -188,6 +213,7 @@ if __name__ == "__main__":
         ("liveness from foreground process", t_live_is_foreground_process),
         ("terminate closes only our pane", t_terminate_closes_only_our_pane),
         ("session prefix on every call", t_session_prefix),
+        ("backend scoping fails safe", t_backend_scoping_fails_safe),
     ]:
         check(name, fn)
     print()

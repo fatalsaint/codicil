@@ -101,6 +101,13 @@ class Runner:
         return report
 
     def run(self, *, interval: float = 1.0, max_ticks: int = 0) -> None:
+        if self.agents is not None:
+            # Resolve our workspace BEFORE the first reconcile. An unresolved
+            # workspace must never become an unscoped sweep of the session.
+            try:
+                self.agents.ensure_workspace(str(self.c.f.repo))
+            except Exception:  # noqa: BLE001
+                pass
         ticks = 0
         while True:
             self.tick()
