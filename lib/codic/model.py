@@ -46,6 +46,8 @@ class Ticket:
     resources: list = field(default_factory=list)
     session: str = ""
     impl_family: str = ""
+    impl_model: str | None = None
+    impl_worker: str | None = None
     review: dict = field(default_factory=dict)   # accepted review binding
     merge_commit: str | None = None
     lease_deadline: str = ""
@@ -67,6 +69,7 @@ class Ticket:
             "model": self.model, "provider": self.provider,
             "resources": list(self.resources),
             "impl_family": self.impl_family, "review": dict(self.review),
+            "impl_model": self.impl_model, "impl_worker": self.impl_worker,
             "merge_commit": self.merge_commit,
             "quarantined": self.quarantined, "checkpoints": list(self.checkpoints),
             "created_at": self.created_at, "updated_at": self.updated_at,
@@ -131,6 +134,7 @@ def apply(state: State, ev: Event) -> State:
         t.provider = p.get("provider")
         t.resources = list(p.get("resources", []))
         t.impl_family = p.get("family", "") or ""
+        t.impl_model = p.get("model")
         t.session = p.get("session", "")
         if t.session:
             state.reservations[t.session] = {
@@ -160,6 +164,7 @@ def apply(state: State, ev: Event) -> State:
         t.status = "review_ready"
         t.commit = p["commit"]
         t.evidence = p["evidence"]
+        t.impl_worker = p["worker"]
         t.leased_to = None
         t.lease_deadline = ""
         t.model = t.provider = None

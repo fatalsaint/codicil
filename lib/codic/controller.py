@@ -252,25 +252,53 @@ class Controller:
         return self._transact(op_id, "worker.end", None, actor, build)
 
     # -- verification / integration ---------------------------------------
-    def _check_independence(self, role: str, actor_family: str, t: model.Ticket) -> None:
-        """Mechanically enforce model-family independence where configured.
-        Fails closed: if independence is required but the actor's family is
-        unknown, or matches a forbidden family, the transition is refused."""
+    def _check_independence(self, role, actor_model, actor_family, actor_identity,
+                            t: model.Ticket) -> None:
+        """Mechanical independence policy, in precedence order:
+
+        1. Self-review / self-approval is ALWAYS refused, regardless of config:
+           an agent may never review or approve its own implementation, and an
+           approver may never approve its own review. Identity is the agent
+           name, distinct from the model and the session.
+        2. An explicit maintainer pairing decides next. A prohibited pairing is
+           refused; a permitted pairing authorizes the review WITHOUT requiring
+           inferred model ancestry (no family check).
+        3. Otherwise, if strict model-family separation is configured, the
+           actor's family must differ from each party it must be independent
+           of; this fails closed when the actor's family is unknown.
+        """
+        if actor_identity:
+            if t.impl_worker and actor_identity == t.impl_worker:
+                raise Rejection(f"{role} independence violated: refuses to review "
+                                f"its own implementation (agent {actor_identity!r})")
+            if (role == "approver" and t.review.get("reviewer")
+                    and actor_identity == t.review["reviewer"]):
+                raise Rejection(f"{role} independence violated: refuses to approve "
+                                f"its own review (agent {actor_identity!r})")
         if not self.capacity.enabled:
             return
-        forbidden: set[str] = set()
         indep = self.capacity.independent_of(role)
-        if "implementer" in indep and t.impl_family:
-            forbidden.add(t.impl_family)
-        if "reviewer" in indep and t.review.get("family"):
-            forbidden.add(t.review["family"])
         if not indep:
             return
-        if not actor_family:
-            raise Rejection(f"cannot verify {role} independence: actor model family unknown")
-        if actor_family in forbidden:
-            raise Rejection(f"{role} independence violated: model family {actor_family!r} "
-                            f"matches a party it must be independent of {sorted(forbidden)}")
+        targets = []
+        if "implementer" in indep:
+            targets.append(("implementer", t.impl_model, t.impl_family))
+        if "reviewer" in indep and t.review:
+            targets.append(("reviewer", t.review.get("model"), t.review.get("family")))
+        for tname, t_model, t_family in targets:
+            decision = self.capacity.pairing(actor_model, t_model)
+            if decision == "prohibited":
+                raise Rejection(f"{role} independence violated: pairing against "
+                                f"{tname} model {t_model!r} is prohibited")
+            if decision == "permitted":
+                continue   # explicit authorization: no ancestry inference required
+            if self.capacity.strict_family_separation:
+                if not actor_family:
+                    raise Rejection(f"cannot verify {role} independence: "
+                                    f"actor model family unknown")
+                if t_family and actor_family == t_family:
+                    raise Rejection(f"{role} independence violated: strict family "
+                                    f"separation, {actor_family!r} matches {tname}")
 
     def _resolve_family(self, model_id, family) -> str:
         if family:
@@ -293,7 +321,7 @@ class Controller:
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract to bind")
             fam = self._resolve_family(model_id, family)
-            self._check_independence("reviewer", fam, t)
+            self._check_independence("reviewer", model_id, fam, reviewer, t)
             payload = {"reviewer": reviewer, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
                        "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
@@ -326,7 +354,7 @@ class Controller:
             if t.review.get("evidence") != t.evidence:
                 raise Rejection("evidence changed since review; verdict invalidated")
             fam = self._resolve_family(model_id, family)
-            self._check_independence("approver", fam, t)
+            self._check_independence("approver", model_id, fam, approver, t)
             payload = {"approver": approver, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
                        "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
