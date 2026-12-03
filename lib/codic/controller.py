@@ -22,7 +22,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from . import capacity as capacity_mod
-from . import contracts, eligibility, laws, model, projections
+from . import contracts, eligibility, laws, model, projections, resources as res_mod
 from . import evidence as evstore
 from .capacity import usage_from
 from .events import make
@@ -140,12 +140,24 @@ class Controller:
                     if sel_model is None:
                         raise Rejection(f"no eligible model with capacity for role "
                                         f"{t.role!r} (limits, provider or spend)")
-                if not res:
-                    res = self.capacity.role_resources(t.role)
+                provider = self.capacity.provider_of(sel_model)
+            if not res:
+                res = self.capacity.role_resources(t.role)
+            if res:
+                # reserve the resource dependency closure atomically with the
+                # lease; a resource that is drained, fenced or full refuses.
+                res = self.capacity.resource_closure(res)
+                ok, why = res_mod.admit(self.capacity, state.resource_ledger, res)
+                if not ok:
+                    raise Rejection(f"resource: {why}")
+                if self.capacity.enabled:
+                    ok, why = self.capacity.admit(t.role, sel_model, res, usage)
+                    if not ok:
+                        raise Rejection(f"capacity: {why}")
+            elif self.capacity.enabled:
                 ok, why = self.capacity.admit(t.role, sel_model, res, usage)
                 if not ok:
                     raise Rejection(f"capacity: {why}")
-                provider = self.capacity.provider_of(sel_model)
             family = self.capacity.family(sel_model) if (self.capacity.enabled and sel_model) else ""
             epoch = t.lease_epoch + 1
             deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
@@ -153,7 +165,9 @@ class Controller:
                        "contract_digest": t.contract_digest, "law_rev": state.law_rev,
                        "lease_deadline": deadline, "model": sel_model,
                        "provider": provider, "resources": res, "session": session,
-                       "family": family}
+                       "family": family,
+                       "resource_restore": {r: self.capacity.resource_needs_restore(r)
+                                            for r in res}}
             result = {"ticket": str(tid), "lease_epoch": epoch,
                       "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,
                       "lease_deadline": deadline, "model": sel_model, "provider": provider,
@@ -230,6 +244,11 @@ class Controller:
                 raise Rejection(f"session {session!r} already holds a slot")
             res = list(resources or [])
             provider = None
+            if res:
+                res = self.capacity.resource_closure(res)
+                ok, why = res_mod.admit(self.capacity, state.resource_ledger, res)
+                if not ok:
+                    raise Rejection(f"resource: {why}")
             if self.capacity.enabled:
                 ok, why = self.capacity.admit(role, model, res, usage_from(state))
                 if not ok:
@@ -250,6 +269,86 @@ class Controller:
             held = session in state.reservations
             return {"session": session}, {"session": session, "released": held}
         return self._transact(op_id, "worker.end", None, actor, build)
+
+    # -- external resource lifecycle (SPEC 8) -----------------------------
+    def resource_acquire(self, op_id, resource, *, session, deadline, actor) -> Outcome:
+        """Begin bringing a reserved resource up for its holder: run pre-exec
+        hooks via a detached supervisor. Only a held, free resource acquires."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if not e["holders"]:
+                raise Rejection(f"resource {resource!r} has no holder to acquire for")
+            if e["phase"] != res_mod.FREE:
+                raise Rejection(f"resource {resource!r} is {e['phase']}, not free")
+            return ({"resource": resource, "session": session, "deadline": deadline},
+                    {"resource": resource, "phase": "acquiring", "sup": session})
+        return self._transact(op_id, "resource.acquire", None, actor, build)
+
+    def resource_ready(self, op_id, resource, *, actor) -> Outcome:
+        """Pre-exec hooks verified; the holder may execute on the resource."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if e["phase"] != res_mod.ACQUIRING:
+                raise Rejection(f"resource {resource!r} is {e['phase']}, not acquiring")
+            return {"resource": resource}, {"resource": resource, "phase": "ready"}
+        return self._transact(op_id, "resource.ready", None, actor, build)
+
+    def resource_release(self, op_id, resource, *, session, deadline=None, sup=None,
+                         actor) -> Outcome:
+        """A holder finishes. If it is the last and the resource needs
+        restoration, enter draining (capacity stays held, fenced) and run the
+        restore/health supervisor; otherwise free it now."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if session not in e["holders"]:
+                raise Rejection(f"session {session!r} does not hold {resource!r}")
+            return ({"resource": resource, "session": session,
+                     "deadline": deadline or "", "sup": sup or ""},
+                    {"resource": resource})
+        return self._transact(op_id, "resource.release", None, actor, build)
+
+    def resource_restore(self, op_id, resource, *, session, deadline, actor) -> Outcome:
+        """Attach a restore/health supervisor to a draining resource so the
+        reconciler can verify safe restoration before freeing it."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if e["phase"] != res_mod.DRAINING:
+                raise Rejection(f"resource {resource!r} is {e['phase']}, not draining")
+            return ({"resource": resource, "session": session, "deadline": deadline},
+                    {"resource": resource, "phase": "draining", "sup": session})
+        return self._transact(op_id, "resource.restore", None, actor, build)
+
+    def resource_free(self, op_id, resource, *, actor) -> Outcome:
+        """Release ONLY after restoration + health verification succeed."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if e["phase"] != res_mod.DRAINING:
+                raise Rejection(f"resource {resource!r} is {e['phase']}, not draining")
+            return {"resource": resource}, {"resource": resource, "phase": "free"}
+        return self._transact(op_id, "resource.free", None, actor, build)
+
+    def resource_quarantine(self, op_id, resource, *, reason, actor) -> Outcome:
+        """Uncertain resource state (crash mid-hook, hook failure, recovery
+        deadline exceeded): fence it and stop admitting until a maintainer."""
+        def build(state: model.State):
+            res_mod.entry(state.resource_ledger, resource)
+            return ({"resource": resource, "reason": reason},
+                    {"resource": resource, "phase": "quarantined", "reason": reason})
+        return self._transact(op_id, "resource.quarantine", None, actor, build)
+
+    def resource_drain(self, op_id, resource, *, actor) -> Outcome:
+        """Suspend admission: no NEW reservations, current holders finish."""
+        def build(state: model.State):
+            res_mod.entry(state.resource_ledger, resource)
+            return {"resource": resource}, {"resource": resource, "drained": True}
+        return self._transact(op_id, "resource.drain", None, actor, build)
+
+    def resource_resume(self, op_id, resource, *, actor) -> Outcome:
+        """Lift a drain or clear a quarantine, returning the resource to free."""
+        def build(state: model.State):
+            res_mod.entry(state.resource_ledger, resource)
+            return {"resource": resource}, {"resource": resource, "drained": False}
+        return self._transact(op_id, "resource.resume", None, actor, build)
 
     # -- verification / integration ---------------------------------------
     def _check_independence(self, role, actor_model, actor_family, actor_identity,

@@ -48,7 +48,7 @@ def _quarantine(c: Controller, tid, salt: str, reason: str) -> None:
         pass  # already quarantined or terminal; nothing to do
 
 
-def reconcile(c: Controller, backend, *, now: str | None = None) -> dict:
+def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None) -> dict:
     now = now or now_utc()
     now_dt = _parse(now)
     state = c.state()
@@ -125,4 +125,42 @@ def reconcile(c: Controller, backend, *, now: str | None = None) -> dict:
                 c.worker_end(f"wend-{session}", session, actor=ACTOR)
             except Rejection:
                 pass
+
+    # 4. reconcile resource hook phases against the supervisor's actual result
+    #    and the independent recovery deadline. A hook that reported success
+    #    advances the phase; a failure or an expired deadline quarantines the
+    #    resource (uncertain), never assuming the external action completed.
+    if supervisor is not None:
+        state = c.state()
+        for name, e in list(state.resource_ledger.items()):
+            phase = e.get("phase")
+            sup = e.get("sup")
+            if phase not in ("acquiring", "draining") or not sup:
+                # no supervisor attached yet: the runner will start one; nothing
+                # external to reconcile, and the resource stays fenced meanwhile
+                continue
+            res = supervisor.result(sup) if sup else None
+            expired = bool(e.get("deadline")) and _parse(e["deadline"]) <= now_dt
+            if res is not None:
+                if res.get("ok"):
+                    if phase == "acquiring":
+                        c.resource_ready(f"rready-{name}-{sup}", name, actor=ACTOR)
+                    else:
+                        c.resource_free(f"rfree-{name}-{sup}", name, actor=ACTOR)
+                    if sup:
+                        supervisor.clear(sup)
+                else:
+                    c.resource_quarantine(f"rq-{name}-{sup}", name,
+                                          reason=f"hook failed for {name}", actor=ACTOR)
+                continue
+            alive = supervisor.live(sup) if sup else False
+            if expired or not alive:
+                # uncertain: the hook never reported (crashed) or blew past its
+                # independent recovery deadline. Fence it; never assume success.
+                if sup:
+                    supervisor.terminate(sup)
+                why = ("recovery deadline exceeded" if expired
+                       else "supervisor died without a result")
+                c.resource_quarantine(f"rq-{name}-{sup or 'x'}", name,
+                                      reason=f"{why} for {name}", actor=ACTOR)
     return report

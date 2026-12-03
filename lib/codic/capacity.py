@@ -155,6 +155,49 @@ class Capacity:
     def independent_of(self, role: str) -> list[str]:
         return list(self.roles.get(role, {}).get("independent_of", []))
 
+    # -- resource policy (generic; no GPU/provider specifics hardcoded) ----
+    def resource_capacity(self, name: str) -> int:
+        rc = self.resources.get(name, {})
+        if rc.get("exclusive"):
+            return 1
+        return int(rc.get("capacity", 1))
+
+    def resource_exclusive(self, name: str) -> bool:
+        return bool(self.resources.get(name, {}).get("exclusive"))
+
+    def resource_deps(self, name: str) -> list[str]:
+        return list(self.resources.get(name, {}).get("depends_on", []))
+
+    def resource_hooks(self, name: str) -> dict:
+        return dict(self.resources.get(name, {}).get("hooks", {}))
+
+    def resource_needs_restore(self, name: str) -> bool:
+        h = self.resource_hooks(name)
+        return bool(h.get("restore") or h.get("health"))
+
+    def resource_recovery_deadline(self, name: str) -> int:
+        return int(self.resources.get(name, {}).get("recovery_deadline_secs", 300))
+
+    def resource_closure(self, names: list[str]) -> list[str]:
+        """Transitive dependency closure of the requested resources, deps
+        first, deduped. Reserving a resource reserves what it depends on."""
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def visit(n: str, stack: set[str]):
+            if n in seen:
+                return
+            if n in stack:
+                raise CapacityError(f"resource dependency cycle at {n!r}")
+            stack = stack | {n}
+            for d in self.resource_deps(n):
+                visit(d, stack)
+            seen.add(n)
+            out.append(n)
+        for n in names:
+            visit(n, set())
+        return out
+
     @staticmethod
     def _match(pattern: str, model: str | None, family_of) -> bool:
         if pattern in ("*", None, ""):
@@ -221,7 +264,4 @@ class Capacity:
             ok, why = self._model_capacity(model, usage)
             if not ok:
                 return False, why
-        for r in resources or []:
-            if self.resources.get(r, {}).get("exclusive") and usage.resources.get(r, 0) > 0:
-                return False, f"exclusive resource {r} already held"
         return True, ""

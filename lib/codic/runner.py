@@ -27,23 +27,33 @@ import sys
 import time
 from pathlib import Path
 
+from datetime import datetime, timedelta, timezone
+
 from . import eligibility
 from .backend import BackendError
 from .capacity import usage_from
-from .controller import Controller, Rejection
+from .controller import Controller, Rejection, _fmt, _parse
+from .fs import now_utc
 from .intents import Intents
 from .merge import MockMergeBackend
 from .reconciler import reconcile
+from .supervisor import Supervisor
+
+
+def _plus(seconds: int) -> str:
+    return _fmt(_parse(now_utc()) + timedelta(seconds=int(seconds)))
 
 IMPL = {"role": "implementer", "id": "runner"}
 REV = {"role": "reviewer", "id": "runner"}
 APP = {"role": "approver", "id": "runner"}
 MERGE = {"role": "controller", "id": "runner"}
+RES = {"role": "supervisor", "id": "runner"}
 
 
 class Runner:
     def __init__(self, c: Controller, backend, *, control: str = "", cwd: str = "",
-                 max_workers: int = 3, bin_path: str = "", merge_backend=None):
+                 max_workers: int = 3, bin_path: str = "", merge_backend=None,
+                 supervisor=None):
         self.c = c
         self.backend = backend
         self.intents = Intents(c.f.intents_dir)
@@ -52,11 +62,13 @@ class Runner:
         self.max_workers = max_workers   # fallback global when no capacity file
         self.bin = bin_path or str(Path(__file__).resolve().parents[2] / "bin" / "codic")
         self.merge = merge_backend or MockMergeBackend(c.f.sessions_dir / "refs")
+        self.sup = supervisor or Supervisor(c.f.state / "supervisors")
         self.target = c.capacity.integration_branch
 
     def tick(self, *, now: str | None = None) -> dict:
-        report = reconcile(self.c, self.backend, now=now)
+        report = reconcile(self.c, self.backend, now=now, supervisor=self.sup)
         report["scheduled"] = self._schedule()
+        report["resources"] = self._resources()
         report["reviewed"] = self._dispatch_reviews()
         report["approved"] = self._dispatch_approvals()
         report["merged"] = self._merge()
@@ -100,9 +112,78 @@ class Runner:
             self.intents.record(f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
                                 session=session, cmd=cmd, cwd=self.cwd, env=env,
                                 lease_epoch=out.result["lease_epoch"])
+            # If the ticket needs a resource with pre-execution hooks, the
+            # worker waits until that resource is ready (driven by _resources);
+            # otherwise launch immediately.
+            res = out.result.get("resources") or []
+            needs_pre = any(self.c.capacity.resource_hooks(r).get("pre_exec") for r in res)
+            if needs_pre:
+                continue
             if self._launch(session, cmd, env):
                 launched.append(t.id)
         return launched
+
+    # -- resources: acquire, deferred launch, restore, release ------------
+    def _resources(self) -> list[str]:
+        c = self.c
+        cap = c.capacity
+        state = c.state()
+        acts: list[str] = []
+        by_sess = self.intents.by_session()
+
+        # 1. bring reserved-but-free resources up: run pre-exec hooks detached.
+        for name, e in list(state.resource_ledger.items()):
+            if e["phase"] == "free" and e["holders"]:
+                hooks = cap.resource_hooks(name).get("pre_exec") or []
+                if not hooks:
+                    continue
+                sup = f"sup-{name}-acq"
+                deadline = _plus(cap.resource_recovery_deadline(name))
+                try:
+                    c.resource_acquire(f"racq-{name}-{deadline}", name, session=sup,
+                                       deadline=deadline, actor=RES)
+                    self.sup.launch(sup, hooks,
+                                    timeout=cap.resource_recovery_deadline(name))
+                    acts.append(f"acquire:{name}")
+                except Rejection:
+                    pass
+
+        # 2. launch workers deferred behind pre-exec readiness.
+        for t in state.tickets.values():
+            if t.status != "implementing" or not t.session:
+                continue
+            if self.backend.live(t.session):
+                continue
+            intent = by_sess.get(t.session)
+            if not intent:
+                continue
+            res = t.resources or []
+            ready = all(state.resource_ledger.get(r, {}).get("phase") in
+                        ("ready", "free") for r in res)
+            needs_pre = any(cap.resource_hooks(r).get("pre_exec") for r in res)
+            if needs_pre and not ready:
+                continue
+            if self._launch(t.session, intent["cmd"], intent.get("env") or {}):
+                acts.append(f"launch:{t.id}")
+
+        # 3. run restoration for draining resources that have no supervisor
+        #    yet (the worker's completion put them here); free happens only
+        #    after the reconciler verifies the restore/health hooks.
+        for name, e in list(state.resource_ledger.items()):
+            if e["phase"] == "draining" and not e.get("sup"):
+                hooks = (cap.resource_hooks(name).get("restore") or []) + \
+                        (cap.resource_hooks(name).get("health") or [])
+                sup = f"sup-{name}-rel"
+                deadline = _plus(cap.resource_recovery_deadline(name))
+                try:
+                    c.resource_restore(f"rrst-{name}-{deadline}", name, session=sup,
+                                       deadline=deadline, actor=RES)
+                    self.sup.launch(sup, hooks,
+                                    timeout=cap.resource_recovery_deadline(name))
+                    acts.append(f"restore:{name}")
+                except Rejection:
+                    pass
+        return acts
 
     # -- dispatch: launch independent reviewers ---------------------------
     def _dispatch_reviews(self) -> list[str]:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from . import contracts
+from . import contracts, resources
 from .events import Event
 
 # Lifecycle stages (stored). `held` is an orthogonal flag; `blocked` and
@@ -44,6 +44,7 @@ class Ticket:
     model: str | None = None
     provider: str | None = None
     resources: list = field(default_factory=list)
+    resource_restore: dict = field(default_factory=dict)  # name -> needs restore
     session: str = ""
     impl_family: str = ""
     impl_model: str | None = None
@@ -80,6 +81,7 @@ class Ticket:
 class State:
     tickets: dict = field(default_factory=dict)   # id -> Ticket
     reservations: dict = field(default_factory=dict)  # session -> slot record
+    resource_ledger: dict = field(default_factory=dict)  # resource -> lifecycle
     law_rev: int = 0
     admission: str = "running"
     seq: int = 0
@@ -104,9 +106,27 @@ def is_blocked(state: State, t: Ticket) -> bool:
 
 
 def _release(state: "State", t: "Ticket") -> None:
-    """Free the worker slot held by a ticket's current assignment."""
+    """Free the worker slot held by a ticket's current assignment and release
+    the external resources it held. A resource that needs restoration is not
+    freed: it enters draining (still fenced, capacity held) until the runner
+    verifies safe restoration; a resource with no restoration frees now."""
     if t.session:
-        state.reservations.pop(t.session, None)
+        r = state.reservations.pop(t.session, None)
+        held = list((r or {}).get("resources", [])) or list(t.resources)
+        for name in held:
+            e = state.resource_ledger.get(name)
+            if not e:
+                continue
+            e["holders"].pop(t.session, None)
+            if not e["holders"]:
+                if t.resource_restore.get(name):
+                    e["phase"] = resources.DRAINING
+                    e["sup"] = None
+                    e["deadline"] = ""
+                else:
+                    e["phase"] = resources.FREE
+                    e["sup"] = None
+                    e["deadline"] = ""
         t.session = ""
 
 
@@ -133,6 +153,7 @@ def apply(state: State, ev: Event) -> State:
         t.model = p.get("model")
         t.provider = p.get("provider")
         t.resources = list(p.get("resources", []))
+        t.resource_restore = dict(p.get("resource_restore", {}))
         t.impl_family = p.get("family", "") or ""
         t.impl_model = p.get("model")
         t.session = p.get("session", "")
@@ -140,6 +161,7 @@ def apply(state: State, ev: Event) -> State:
             state.reservations[t.session] = {
                 "role": t.role, "model": t.model, "provider": t.provider,
                 "resources": list(t.resources), "ticket": t.id, "kind": "implement"}
+            resources.reserve(state.resource_ledger, t.resources, t.session, t.id)
         t.attempts += 1
         t.updated_at = at
     elif ev.type == "ticket.heartbeat":
@@ -271,8 +293,57 @@ def apply(state: State, ev: Event) -> State:
             "role": p["role"], "model": p.get("model"), "provider": p.get("provider"),
             "resources": list(p.get("resources", [])), "ticket": str(ev.ticket),
             "kind": p["kind"]}
+        resources.reserve(state.resource_ledger, p.get("resources", []),
+                          p["session"], str(ev.ticket))
     elif ev.type == "worker.end":
         state.reservations.pop(p["session"], None)
+    elif ev.type == "resource.acquire":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["phase"] = resources.ACQUIRING
+        e["sup"] = p["session"]
+        e["deadline"] = p["deadline"]
+        e["reason"] = ""
+    elif ev.type == "resource.ready":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["phase"] = resources.READY
+        e["sup"] = None
+        e["deadline"] = ""
+    elif ev.type == "resource.release":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["holders"].pop(p["session"], None)
+        if not e["holders"]:
+            if p.get("deadline"):
+                e["phase"] = resources.DRAINING
+                e["sup"] = p.get("sup") or p["session"]
+                e["deadline"] = p["deadline"]
+            else:
+                e["phase"] = resources.FREE
+                e["sup"] = None
+                e["deadline"] = ""
+    elif ev.type == "resource.restore":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["phase"] = resources.DRAINING
+        e["sup"] = p["session"]
+        e["deadline"] = p["deadline"]
+    elif ev.type == "resource.free":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["phase"] = resources.FREE
+        e["holders"] = {}
+        e["sup"] = None
+        e["deadline"] = ""
+    elif ev.type == "resource.quarantine":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["phase"] = resources.QUARANTINED
+        e["reason"] = p["reason"]
+    elif ev.type == "resource.drain":
+        resources.entry(state.resource_ledger, p["resource"])["drained"] = True
+    elif ev.type == "resource.resume":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["drained"] = False
+        if e["phase"] == resources.QUARANTINED:
+            e["phase"] = resources.FREE
+            e["reason"] = ""
+            e["holders"] = {}
     elif ev.type == "law.apply":
         state.law_rev = int(p["law_rev"])
     elif ev.type == "fleet.control":
