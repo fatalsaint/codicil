@@ -10,7 +10,7 @@ quarantined resource, or a stagnant objective.
 """
 from __future__ import annotations
 
-from . import laws, model, objectives
+from . import laws, model, objectives, planning
 
 
 def compute(state, *, capacity, policy, laws_list, objectives_declared) -> list[dict]:
@@ -51,6 +51,17 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared) -> list[
                         "detail": f"{p['remaining']} of {p['total']} tickets remain with no "
                                   f"active or eligible work (blocked/held/missing)",
                         "action": f"unblock, amend or replan the tickets of objective {p['id']}"})
+
+    # genuine exhaustion with no prior trigger for this exact state: a planner
+    # is warranted. A prior identical trigger means we already asked (loop guard).
+    report = objectives.report(state, objectives_declared)
+    if planning.exhausted(state, report):
+        sig = planning.trigger_signature(state, report)
+        if sig != state.plan_sig:
+            out.append({"kind": "needs_planning", "subject": "fleet",
+                        "detail": "objectives are unmet with no claimable and no active work",
+                        "action": "invoke a planner (codic plan apply) or add work; "
+                                  "codic plan trigger to acknowledge this state"})
 
     # dedup by (kind, subject), keeping the first occurrence
     seen: set[tuple] = set()

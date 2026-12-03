@@ -1,0 +1,66 @@
+"""codic.planning — genuine exhaustion detection and proposal validation (SPEC 8).
+
+The planner and architect are short-lived external agents; the controller never
+runs a model. What the controller owns is deciding WHEN planning is genuinely
+needed and validating what a planner proposes.
+
+Exhaustion is narrow on purpose: an objective is unmet AND there is no
+claimable work AND nothing is active. A resource wait, a held ticket or an
+in-flight worker is NOT exhaustion — the fleet is still progressing and must
+not be sent to a planner. The trigger signature lets the caller deduplicate:
+re-planning the same unmet state without new evidence is a loop, so the same
+signature must not re-fire.
+
+Proposal validation is mechanical: dependency existence and acyclicity, and
+write-scope conflicts against open work. Overlapping write scopes are refused
+unless the same ticket owns them (SPEC 6: parallel scopes overlap only under an
+explicitly supported coordination policy).
+"""
+from __future__ import annotations
+
+import json
+
+from . import eligibility
+from .fs import sha256_bytes
+
+ACTIVE = ("implementing", "review_ready", "approval_ready", "merge_ready", "merging")
+
+
+def exhausted(state, objectives_report) -> bool:
+    """True only when objectives are unmet and the fleet has literally nothing
+    to run and nothing running. Resource waits and active work are excluded."""
+    if not any((not p["met"]) and p["total"] > 0 for p in objectives_report):
+        return False
+    if eligibility.claimable(state):
+        return False
+    if any(t.status in ACTIVE for t in state.tickets.values()):
+        return False
+    return True
+
+
+def trigger_signature(state, objectives_report) -> str:
+    """A stable digest of the exhaustion context. It changes only when the
+    facts a planner would act on change (which objectives are unmet, how much
+    remains, how many tickets exist, how many repairs have failed) — so an
+    identical re-trigger carries no new evidence and must be suppressed."""
+    unmet = sorted((p["id"], p["remaining"]) for p in objectives_report
+                   if not p["met"] and p["total"] > 0)
+    repairs = sum(t.repairs for t in state.tickets.values())
+    blob = json.dumps({"unmet": unmet, "tickets": len(state.tickets),
+                       "repairs": repairs}, sort_keys=True, separators=(",", ":"))
+    return sha256_bytes(blob.encode())
+
+
+def write_conflict(state, files, exclude=None):
+    """Return (ticket_id, [overlapping files]) if these files collide with an
+    open (not done/cancelled) ticket other than `exclude`; else None."""
+    want = set(files or [])
+    for t in state.tickets.values():
+        if exclude is not None and t.id == str(exclude):
+            continue
+        if t.status in ("done", "cancelled"):
+            continue
+        overlap = want & set(t.contract.get("files", []))
+        if overlap:
+            return t.id, sorted(overlap)
+    return None

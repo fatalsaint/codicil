@@ -67,6 +67,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "resource.resume":    {"resource": True},
     "law.apply":        {"law_rev": True, "digest": True, "laws": False},
     "fleet.control":    {"admission": True},
+    "plan.apply":       {"adds": True, "amends": True},
+    "plan.trigger":     {"sig": True},
 }
 
 ACTOR_ROLES = ("maintainer", "controller", "implementer", "reviewer",

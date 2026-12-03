@@ -292,6 +292,33 @@ def cmd_blockers(f: Codic, a) -> int:
     return 1 if out else 0
 
 
+def cmd_plan(f: Codic, a) -> int:
+    from . import objectives as obj_mod, planning
+    c = Controller(f)
+    actor = {"role": a.role, "id": a.actor_id or "planner"}
+    if a.action == "apply":
+        raw = Path(a.file).read_text() if a.file else sys.stdin.read()
+        data = json.loads(raw)
+        return _emit(c.propose(_op(a), adds=data.get("add", []),
+                               amends=data.get("amend", []), actor=actor))
+    if a.action == "status":
+        st = c.state()
+        report = obj_mod.report(st, obj_mod.load(f.objectives_path))
+        needs, sig = c.needs_planning(st)
+        print(json.dumps({"exhausted": planning.exhausted(st, report),
+                          "needs_planning": needs, "signature": sig,
+                          "last_sig": st.plan_sig, "objectives": report},
+                         sort_keys=True))
+        return 0
+    if a.action == "trigger":
+        needs, sig = c.needs_planning()
+        if not sig:
+            print(json.dumps({"triggered": False, "reason": "not exhausted"}))
+            return 0
+        return _emit(c.plan_trigger(_op(a), sig=sig, actor=actor))
+    return 2
+
+
 def cmd_law_history(f: Codic, a) -> int:
     for ev in Journal(f.events_dir).read():
         if ev.type == "law.apply":
@@ -445,6 +472,9 @@ def build_parser() -> argparse.ArgumentParser:
     po = sub.add_parser("policy"); po.set_defaults(fn=cmd_policy)
     ob = sub.add_parser("objectives"); ob.set_defaults(fn=cmd_objectives)
     bl = sub.add_parser("blockers"); bl.set_defaults(fn=cmd_blockers)
+    pl = sub.add_parser("plan"); pl.add_argument("action", choices=["apply", "status", "trigger"])
+    pl.add_argument("--file", default=""); pl.add_argument("--role", default="planner")
+    pl.add_argument("--actor-id", default=""); mut(pl); pl.set_defaults(fn=cmd_plan)
     ev = sub.add_parser("events"); ev.add_argument("--limit", type=int, default=0)
     ev.set_defaults(fn=cmd_events)
 

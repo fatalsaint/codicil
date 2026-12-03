@@ -90,6 +90,7 @@ class State:
     resource_ledger: dict = field(default_factory=dict)  # resource -> lifecycle
     law_rev: int = 0
     law_set: list = field(default_factory=list)   # last applied law summary (audit)
+    plan_sig: str = ""                            # last planning trigger (loop guard)
     admission: str = "running"
     seq: int = 0
     op_results: dict = field(default_factory=dict)  # op_id -> recorded result
@@ -135,6 +136,31 @@ def _release(state: "State", t: "Ticket") -> None:
                     e["sup"] = None
                     e["deadline"] = ""
         t.session = ""
+
+
+def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
+           deps, priority, by: str, at: str) -> None:
+    """Apply a contract amendment and invalidate any verdict bound to the
+    superseded contract. Shared by ticket.amend and a plan batch."""
+    t.contract = contract
+    t.contract_digest = digest
+    t.contract_rev = int(rev)
+    if deps is not None:
+        t.deps = list(deps)
+    if priority is not None:
+        t.priority = int(priority)
+    t.contract_history.append({"rev": int(rev), "digest": digest, "at": at, "by": by})
+    t.review = {}
+    if t.status in ("implementing", "review_ready", "approval_ready",
+                    "merge_ready", "merging"):
+        t.status = "proposed"
+        t.lease_epoch += 1        # fence any in-flight worker on the old contract
+        t.leased_to = None
+        t.lease_deadline = ""
+        t.model = t.provider = None
+        t.resources = []
+        _release(state, t)
+    t.updated_at = at
 
 
 def apply(state: State, ev: Event) -> State:
@@ -275,28 +301,8 @@ def apply(state: State, ev: Event) -> State:
         t.updated_at = at
     elif ev.type == "ticket.amend":
         t = state.tickets[str(ev.ticket)]
-        t.contract = p["contract"]
-        t.contract_digest = p["contract_digest"]
-        t.contract_rev = int(p["contract_rev"])
-        if "deps" in p:
-            t.deps = list(p["deps"])
-        if "priority" in p:
-            t.priority = int(p["priority"])
-        t.contract_history.append({"rev": int(p["contract_rev"]),
-                                   "digest": p["contract_digest"], "at": at,
-                                   "by": p.get("by", "")})
-        # a changed contract invalidates any verdict bound to the old revision
-        t.review = {}
-        if t.status in ("implementing", "review_ready", "approval_ready",
-                        "merge_ready", "merging"):
-            t.status = "proposed"
-            t.lease_epoch += 1        # fence any in-flight worker on the old contract
-            t.leased_to = None
-            t.lease_deadline = ""
-            t.model = t.provider = None
-            t.resources = []
-            _release(state, t)
-        t.updated_at = at
+        _amend(state, t, p["contract"], p["contract_digest"], int(p["contract_rev"]),
+               p.get("deps"), p.get("priority"), p.get("by", ""), at)
     elif ev.type == "ticket.priority":
         t = state.tickets[str(ev.ticket)]
         t.priority = int(p["priority"])
@@ -389,6 +395,23 @@ def apply(state: State, ev: Event) -> State:
         state.law_set = list(p.get("laws", []))
     elif ev.type == "fleet.control":
         state.admission = p["admission"]
+    elif ev.type == "plan.apply":
+        for a in p["adds"]:
+            cid = str(a["id"])
+            c = a["contract"]
+            state.tickets[cid] = Ticket(
+                id=cid, title=a["title"], role=a["role"],
+                priority=int(a.get("priority", 0)), contract=c,
+                contract_digest=contracts.digest(c), deps=list(a.get("deps", [])),
+                objective=str(a.get("objective", "")), status="proposed",
+                created_at=at, updated_at=at, created_seq=ev.seq)
+        for m in p["amends"]:
+            t = state.tickets[str(m["id"])]
+            _amend(state, t, m["contract"], m["contract_digest"],
+                   int(m["contract_rev"]), m.get("deps"), m.get("priority"),
+                   m.get("by", ""), at)
+    elif ev.type == "plan.trigger":
+        state.plan_sig = p["sig"]
     else:  # events.from_dict already rejects unknown types; belt and braces
         raise ValueError(f"reducer: unhandled event type {ev.type}")
     state.op_results[ev.op_id] = ev.result

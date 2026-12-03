@@ -22,7 +22,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from . import capacity as capacity_mod
-from . import contracts, eligibility, laws, model, policy as policy_mod, projections
+from . import contracts, eligibility, laws, model, planning, policy as policy_mod, projections
 from . import resources as res_mod
 from . import evidence as evstore
 from . import objectives as obj_mod
@@ -593,6 +593,106 @@ class Controller:
                     {"ticket": str(tid), "priority": int(priority)})
         return self._transact(op_id, "ticket.priority", str(tid), actor, build)
 
+    # -- planning / adaptation (SPEC 8) -----------------------------------
+    def propose(self, op_id, *, adds, amends, actor) -> Outcome:
+        """Apply a planner/architect proposal atomically. Every new ticket and
+        amendment is validated for dependency existence, acyclicity and
+        write-scope conflicts against open work. A maintainer may propose
+        anything; any other actor needs standing in-scope amendment authority
+        for every touched file, else the whole batch is refused with the
+        out-of-scope items listed so they go to the maintainer."""
+        adds = list(adds or [])
+        amends = list(amends or [])
+
+        def build(state: model.State):
+            if not adds and not amends:
+                raise Rejection("empty proposal")
+            is_maint = actor.get("role") == "maintainer"
+            add_ids = {str(a["id"]) for a in adds}
+            out_of_scope: list[str] = []
+            new_deps: dict[str, list[str]] = {}
+            for a in adds:
+                tid = str(a["id"])
+                if tid in state.tickets:
+                    raise Rejection(f"proposal adds existing ticket {tid}")
+                files = list(a.get("files", []))
+                dep_ids = [str(d) for d in a.get("deps", [])]
+                eligibility.check_deps(state, [d for d in dep_ids if d not in add_ids])
+                conflict = planning.write_conflict(state, files)
+                if conflict:
+                    raise Rejection(f"proposal ticket {tid} write-conflicts with open "
+                                    f"ticket {conflict[0]} on {conflict[1]}")
+                if not is_maint and not self.policy.authorize_amend(files)[0]:
+                    out_of_scope.append(tid)
+                new_deps[tid] = dep_ids
+            for m in amends:
+                t = self._need(state, str(m["id"]))
+                if t.status in ("done", "cancelled"):
+                    raise Rejection(f"proposal amends {t.id} which is {t.status}")
+                new_files = (list(m["files"]) if m.get("files") is not None
+                             else list(t.contract.get("files", [])))
+                dep_ids = ([str(d) for d in m["deps"]] if m.get("deps") is not None
+                           else list(t.deps))
+                eligibility.check_deps(state, dep_ids)
+                conflict = planning.write_conflict(state, new_files, exclude=t.id)
+                if conflict:
+                    raise Rejection(f"proposal amend of {t.id} write-conflicts with open "
+                                    f"ticket {conflict[0]} on {conflict[1]}")
+                if not is_maint and not self.policy.authorize_amend(new_files)[0]:
+                    out_of_scope.append(str(m["id"]))
+            if out_of_scope:
+                raise Rejection(f"proposal out of standing authority for "
+                                f"{sorted(set(out_of_scope))}; needs a maintainer decision")
+            self._check_plan_acyclic(state, new_deps)
+            p_adds = []
+            for a in adds:
+                contract = {"question": a.get("question", ""),
+                            "acceptance": a.get("acceptance", ""),
+                            "files": list(a.get("files", [])), "role": a["role"]}
+                digest = contracts.store(self.f.contracts_dir, str(a["id"]), contract)
+                p_adds.append({"id": str(a["id"]), "title": a.get("title", str(a["id"])),
+                               "role": a["role"], "priority": int(a.get("priority", 0)),
+                               "objective": str(a.get("objective", "")),
+                               "deps": [str(d) for d in a.get("deps", [])],
+                               "contract": contract, "contract_digest": digest})
+            p_amends = []
+            for m in amends:
+                t = state.tickets[str(m["id"])]
+                contract = {
+                    "question": m.get("question") if m.get("question") is not None else t.contract.get("question", ""),
+                    "acceptance": m.get("acceptance") if m.get("acceptance") is not None else t.contract.get("acceptance", ""),
+                    "files": (list(m["files"]) if m.get("files") is not None
+                              else list(t.contract.get("files", []))),
+                    "role": t.role}
+                digest = contracts.store(self.f.contracts_dir, str(m["id"]), contract)
+                p_amends.append({"id": str(m["id"]), "contract": contract,
+                                 "contract_digest": digest, "contract_rev": t.contract_rev + 1,
+                                 "deps": ([str(d) for d in m["deps"]] if m.get("deps") is not None else None),
+                                 "priority": (int(m["priority"]) if m.get("priority") is not None else None),
+                                 "by": actor.get("id", "")})
+            return ({"adds": p_adds, "amends": p_amends},
+                    {"added": [a["id"] for a in p_adds],
+                     "amended": [m["id"] for m in p_amends]})
+        return self._transact(op_id, "plan.apply", None, actor, build)
+
+    def needs_planning(self, state: model.State | None = None):
+        """(needs, signature): planning is needed only when the fleet is
+        genuinely exhausted AND the exhaustion context differs from the last
+        recorded trigger — so the same unmet state never re-fires a planner."""
+        state = state if state is not None else self.state()
+        report = obj_mod.report(state, obj_mod.load(self.f.objectives_path))
+        if not planning.exhausted(state, report):
+            return False, ""
+        sig = planning.trigger_signature(state, report)
+        return (sig != state.plan_sig), sig
+
+    def plan_trigger(self, op_id, *, sig, actor) -> Outcome:
+        """Record that a planning pass ran for this exhaustion signature, so an
+        identical state without new evidence does not loop the planner."""
+        def build(state: model.State):
+            return {"sig": sig}, {"sig": sig, "previous": state.plan_sig}
+        return self._transact(op_id, "plan.trigger", None, actor, build)
+
     # -- policy / fleet ----------------------------------------------------
     def apply_law(self, op_id, *, law_rev, digest, actor, laws_summary=None) -> Outcome:
         def build(state: model.State):
@@ -671,3 +771,24 @@ class Controller:
         return sum(1 for t in state.tickets.values()
                    if t.status == "implementing" and t.model
                    and self.capacity.is_metered(t.model))
+
+    def _check_plan_acyclic(self, state: model.State, new_deps: dict) -> None:
+        """DFS over existing tickets plus the proposed tickets' deps; refuse a
+        proposal that introduces a dependency cycle (including among new ones)."""
+        graph = {tid: [str(d) for d in t.deps] for tid, t in state.tickets.items()}
+        graph.update({str(k): [str(d) for d in v] for k, v in new_deps.items()})
+        seen: set[str] = set()
+        stack: set[str] = set()
+
+        def visit(n: str) -> None:
+            if n in stack:
+                raise Rejection(f"proposal introduces a dependency cycle at {n}")
+            if n in seen:
+                return
+            seen.add(n)
+            stack.add(n)
+            for d in graph.get(n, []):
+                visit(d)
+            stack.discard(n)
+        for n in graph:
+            visit(n)
