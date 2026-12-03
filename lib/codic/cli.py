@@ -1,7 +1,7 @@
 """codic.cli — the maintainer and worker command surface.
 
 V1 command names are kept where their V2 semantics match (ticket, board,
-status, verdict, claim, submit, integrate, hold/resume/cancel). Free ticket
+status, verdict, claim, submit, approve, hold/resume/cancel). Free ticket
 movement is gone: lifecycle advances only through validated transitions.
 Fleet admission is explicit (start/pause/resume/drain/stop). Laws are edited
 as files and applied directly, with no LLM in the loop.
@@ -66,7 +66,7 @@ def cmd_ticket_show(f: Codic, a) -> int:
 
 
 def cmd_ticket_move(f: Codic, a) -> int:
-    print("free ticket movement is removed; use claim/submit/verdict/integrate/"
+    print("free ticket movement is removed; use claim/submit/verdict/approve/"
           "requeue/hold/resume/cancel (validated transitions)", file=sys.stderr)
     return 2
 
@@ -143,16 +143,36 @@ def cmd_reviewer(f: Codic, a) -> int:
     return run_reviewer()
 
 
+def cmd_approver(f: Codic, a) -> int:
+    from .mock_worker import run_approver
+    return run_approver()
+
+
 def cmd_verdict(f: Codic, a) -> int:
     c = Controller(f)
     return _emit(c.verdict(_op(a), a.id, reviewer=a.reviewer, decision=a.decision,
                            findings=a.finding or [], review_of=a.commit,
+                           model_id=a.model or None,
                            actor={"role": "reviewer", "id": a.reviewer}))
 
 
-def cmd_integrate(f: Codic, a) -> int:
+def cmd_approve(f: Codic, a) -> int:
     c = Controller(f)
-    return _emit(c.integrate(_op(a), a.id, commit=a.commit, evidence=a.evidence, actor=MAINT))
+    return _emit(c.approve(_op(a), a.id, approver=a.approver, decision=a.decision,
+                           findings=a.finding or [], review_of=a.commit,
+                           model_id=a.model or None,
+                           actor={"role": "approver", "id": a.approver}))
+
+
+def cmd_merge(f: Codic, a) -> int:
+    """Record an integration the operator has performed out-of-band: move the
+    approved ticket through merging and, once done, to done. The autonomous
+    runner performs the git-verified path itself; this is the manual entry."""
+    c = Controller(f)
+    base = _op(a)
+    c.merge_start(base + ":start", a.id, actor=MAINT)
+    mc = a.merge_commit or f"merge-{a.id}"
+    return _emit(c.merge_complete(base + ":done", a.id, merge_commit=mc, actor=MAINT))
 
 
 def cmd_requeue(f: Codic, a) -> int:
@@ -303,15 +323,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     wk = sub.add_parser("worker"); wk.set_defaults(fn=cmd_worker)
     rv = sub.add_parser("reviewer"); rv.set_defaults(fn=cmd_reviewer)
+    ap = sub.add_parser("approver"); ap.set_defaults(fn=cmd_approver)
 
     vd = sub.add_parser("verdict"); mut(vd)
     vd.add_argument("id"); vd.add_argument("decision", choices=["accept", "reject"])
     vd.add_argument("--reviewer", required=True); vd.add_argument("--commit", required=True)
-    vd.add_argument("--finding", action="append"); vd.set_defaults(fn=cmd_verdict)
+    vd.add_argument("--finding", action="append"); vd.add_argument("--model", default="")
+    vd.set_defaults(fn=cmd_verdict)
 
-    it = sub.add_parser("integrate"); mut(it)
-    it.add_argument("id"); it.add_argument("--commit", required=True)
-    it.add_argument("--evidence", default=""); it.set_defaults(fn=cmd_integrate)
+    apv = sub.add_parser("approve"); mut(apv)
+    apv.add_argument("id"); apv.add_argument("decision", choices=["accept", "reject"])
+    apv.add_argument("--approver", required=True); apv.add_argument("--commit", required=True)
+    apv.add_argument("--finding", action="append"); apv.add_argument("--model", default="")
+    apv.set_defaults(fn=cmd_approve)
+
+    mg = sub.add_parser("merge"); mut(mg)
+    mg.add_argument("id"); mg.add_argument("--merge-commit", default="")
+    mg.set_defaults(fn=cmd_merge)
 
     fl = sub.add_parser("fleet"); mut(fl)
     fl.add_argument("action", choices=["start", "pause", "resume", "drain", "stop"])

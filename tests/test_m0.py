@@ -59,14 +59,17 @@ def add(c: Controller, tid, deps=(), role="implementer", prio=0):
                         deps=list(deps), priority=prio, actor=MAINT)
 
 
-def full_cycle(c: Controller, tid, worker="w1", reviewer="r1"):
+def full_cycle(c: Controller, tid, worker="w1", reviewer="r1", approver="a1"):
     cl = c.claim(f"c-{tid}", tid, worker=worker, actor={"role": "implementer", "id": worker})
     ep = cl.result["lease_epoch"]
     c.submit(f"s-{tid}", tid, worker=worker, lease_epoch=ep, commit=f"commit-{tid}",
              evidence=f"ev-{tid}", actor={"role": "implementer", "id": worker})
     c.verdict(f"v-{tid}", tid, reviewer=reviewer, decision="accept", findings=[],
               review_of=f"commit-{tid}", actor={"role": "reviewer", "id": reviewer})
-    c.integrate(f"i-{tid}", tid, commit=f"commit-{tid}", evidence=f"ev-{tid}", actor=MAINT)
+    c.approve(f"ap-{tid}", tid, approver=approver, decision="accept", findings=[],
+              review_of=f"commit-{tid}", actor={"role": "approver", "id": approver})
+    c.merge_start(f"ms-{tid}", tid, actor=MAINT)
+    c.merge_complete(f"mc-{tid}", tid, merge_commit=f"merge-{tid}", actor=MAINT)
 
 
 # -- happy path ------------------------------------------------------------
@@ -152,7 +155,9 @@ def t_reject_requeue(tmp):
     c.verdict("v1", "1", reviewer="r1", decision="reject",
               findings=["missing test"], review_of="c1", actor=MAINT)
     t = c.state().get("1")
-    assert t.status == "proposed" and t.findings == ["missing test"], t.projection()
+    assert t.status == "proposed", t.projection()
+    assert "missing test" in t.findings, t.findings
+    assert {"rejected_commit": "c1"} in t.findings, t.findings
     assert t.lease_epoch == 2, "reject must fence the rejected attempt"
     # the rejected worker cannot resubmit on the old epoch
     try:
@@ -257,7 +262,7 @@ def t_law_fail_closed(tmp):
         "At most two attempts.\n")
     c = Controller(f)
     add(c, "1")
-    full_cycle(c, "1", worker="w1")          # attempt 1 -> done? no, integrate makes done
+    full_cycle(c, "1", worker="w1")          # attempt 1 -> done via merge
     # reset: use a fresh ticket to count attempts
     add(c, "2")
     c.claim("a", "2", worker="w1", actor=MAINT)   # attempt 1
@@ -361,7 +366,8 @@ def t_cli_end_to_end(tmp):
     ep = out["lease_epoch"]
     codic("submit", "1", "--worker", "w1", "--epoch", str(ep), "--commit", "c1", "--evidence", "e1")
     codic("verdict", "1", "accept", "--reviewer", "r1", "--commit", "c1")
-    codic("integrate", "1", "--commit", "c1")
+    codic("approve", "1", "accept", "--approver", "a1", "--commit", "c1")
+    codic("merge", "1")
     # now 2 is ready; claim it with a stable intent id
     out = json.loads(codic("claim", "2", "--worker", "w2", "--op-id", "n2").stdout)
     assert out["ticket"] == "2" and out["op"] == "committed", out

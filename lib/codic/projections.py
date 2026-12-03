@@ -44,7 +44,7 @@ def render(f: Codic, state: model.State) -> None:
 
 
 def _board(state: model.State) -> str:
-    cols = ("implementing", "review_ready", "approved", "done")
+    cols = ("implementing", "review_ready", "approval_ready", "merge_ready", "merging", "done")
     out = [BOARD_HEADER, f"admission: {state.admission}  law_rev: {state.law_rev}  seq: {state.seq}", ""]
     ready = [t for t in state.tickets.values() if model.is_ready(state, t)]
     ready.sort(key=lambda t: (-t.priority, t.created_seq, int(t.id)))

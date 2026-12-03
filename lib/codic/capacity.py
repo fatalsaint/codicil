@@ -74,6 +74,7 @@ class Capacity:
     models: dict = field(default_factory=dict)
     providers: dict = field(default_factory=dict)
     resources: dict = field(default_factory=dict)
+    integration_branch: str = "main"
 
     @property
     def enabled(self) -> bool:
@@ -95,6 +96,7 @@ class Capacity:
         cap.models = {m: dict(v) for m, v in raw.get("models", {}).items()}
         cap.providers = {p: dict(v) for p, v in raw.get("providers", {}).items()}
         cap.resources = {r: dict(v) for r, v in raw.get("resources", {}).items()}
+        cap.integration_branch = raw.get("integration", {}).get("branch", "main")
         cap._validate()
         return cap
 

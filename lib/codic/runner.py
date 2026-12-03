@@ -32,15 +32,18 @@ from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection
 from .intents import Intents
+from .merge import MockMergeBackend
 from .reconciler import reconcile
 
 IMPL = {"role": "implementer", "id": "runner"}
 REV = {"role": "reviewer", "id": "runner"}
+APP = {"role": "approver", "id": "runner"}
+MERGE = {"role": "controller", "id": "runner"}
 
 
 class Runner:
     def __init__(self, c: Controller, backend, *, control: str = "", cwd: str = "",
-                 max_workers: int = 3, bin_path: str = ""):
+                 max_workers: int = 3, bin_path: str = "", merge_backend=None):
         self.c = c
         self.backend = backend
         self.intents = Intents(c.f.intents_dir)
@@ -48,11 +51,15 @@ class Runner:
         self.cwd = cwd or str(c.f.root)
         self.max_workers = max_workers   # fallback global when no capacity file
         self.bin = bin_path or str(Path(__file__).resolve().parents[2] / "bin" / "codic")
+        self.merge = merge_backend or MockMergeBackend(c.f.sessions_dir / "refs")
+        self.target = c.capacity.integration_branch
 
     def tick(self, *, now: str | None = None) -> dict:
         report = reconcile(self.c, self.backend, now=now)
         report["scheduled"] = self._schedule()
         report["reviewed"] = self._dispatch_reviews()
+        report["approved"] = self._dispatch_approvals()
+        report["merged"] = self._merge()
         return report
 
     def run(self, *, interval: float = 1.0, max_ticks: int = 0) -> None:
@@ -128,6 +135,86 @@ class Runner:
                 launched.append(t.id)
         self._held_reviews = held
         return launched
+
+    # -- dispatch: launch independent approvers ---------------------------
+    def _dispatch_approvals(self) -> list[str]:
+        state = self.c.state()
+        cap = self.c.capacity
+        launched, held = [], []
+        for t in state.tickets.values():
+            if t.status != "approval_ready" or not t.commit:
+                continue
+            c8 = t.commit[:8]
+            session = f"a-{t.id}-{c8}"
+            if self.backend.live(session):
+                continue
+            differ = set()
+            if cap.enabled:
+                if t.impl_family:
+                    differ.add(t.impl_family)
+                if t.review.get("family"):
+                    differ.add(t.review["family"])
+            model = cap.select_model("approver", usage_from(state), differ) if cap.enabled else None
+            if cap.enabled and model is None:
+                held.append(t.id)   # no independent approver capacity: hold
+                continue
+            try:
+                self.c.worker_start(f"wstart-{session}", session, role="approver",
+                                    ticket=t.id, kind="approve", model=model, actor=APP)
+            except Rejection:
+                continue
+            env = self._env(t.id, ticket_extra={"CODIC_COMMIT": t.commit,
+                                                "CODIC_APPROVER": f"a-{t.id}"}, model=model)
+            cmd = [sys.executable, self.bin, "approver"]
+            self.intents.record(f"approve-{t.id}-{c8}", kind="approve", ticket=t.id,
+                                session=session, cmd=cmd, cwd=self.cwd, env=env)
+            if self._launch(session, cmd, env):
+                launched.append(t.id)
+        self._held_approvals = held
+        return launched
+
+    # -- merge: serialize integration, verify before done -----------------
+    def _merge(self) -> list[str]:
+        state = self.c.state()
+        merged = []
+        # 1. move approved tickets into merging (re-checks the reviewed revision)
+        for t in state.tickets.values():
+            if t.status == "merge_ready":
+                try:
+                    self.c.merge_start(f"ms-{t.id}-{t.commit[:8]}", t.id, actor=MERGE)
+                except Rejection:
+                    continue
+        # 2. integrate every merging ticket; verify against actual external state
+        state = self.c.state()
+        for t in state.tickets.values():
+            if t.status != "merging" or not t.commit:
+                continue
+            c8 = t.commit[:8]
+            self.intents.record(f"merge-{t.id}-{c8}", kind="merge", ticket=t.id,
+                                session=f"merge-{t.id}-{c8}", cmd=["merge", t.commit],
+                                cwd=self.cwd, env={})
+            if self.merge.contains(t.commit, self.target):
+                # a prior attempt already landed it (crash after integrate):
+                # reconcile to done from actual state, never re-merge blindly
+                self._complete(t.id, c8, f"merge-{t.commit}")
+                merged.append(t.id)
+                continue
+            res = self.merge.integrate(t.id, t.commit, self.target)
+            if res.ok and self.merge.contains(t.commit, self.target):
+                self._complete(t.id, c8, res.merge_commit)
+                merged.append(t.id)
+            elif not res.ok:
+                try:
+                    self.c.merge_fail(f"mf-{t.id}-{c8}", t.id, reason=res.reason, actor=MERGE)
+                except Rejection:
+                    pass
+        return merged
+
+    def _complete(self, tid, c8, merge_commit) -> None:
+        try:
+            self.c.merge_complete(f"mc-{tid}-{c8}", tid, merge_commit=merge_commit, actor=MERGE)
+        except Rejection:
+            pass
 
     def _env(self, tid, *, ticket_extra, model=None) -> dict:
         env = {"CODIC_ROOT": str(self.c.f.root), "CODIC_TICKET": tid,

@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import capacity as capacity_mod
 from . import contracts, eligibility, laws, model, projections
+from . import evidence as evstore
 from .capacity import usage_from
 from .events import make
 from .fs import now_utc, single_writer
@@ -145,12 +146,14 @@ class Controller:
                 if not ok:
                     raise Rejection(f"capacity: {why}")
                 provider = self.capacity.provider_of(sel_model)
+            family = self.capacity.family(sel_model) if (self.capacity.enabled and sel_model) else ""
             epoch = t.lease_epoch + 1
             deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
             payload = {"worker": worker, "lease_epoch": epoch,
                        "contract_digest": t.contract_digest, "law_rev": state.law_rev,
                        "lease_deadline": deadline, "model": sel_model,
-                       "provider": provider, "resources": res, "session": session}
+                       "provider": provider, "resources": res, "session": session,
+                       "family": family}
             result = {"ticket": str(tid), "lease_epoch": epoch,
                       "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,
                       "lease_deadline": deadline, "model": sel_model, "provider": provider,
@@ -163,10 +166,12 @@ class Controller:
             t = self._fence(state, tid, worker, lease_epoch)
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract")
+            digest = evstore.store(self.f.evidence_dir, evidence)
             payload = {"worker": worker, "lease_epoch": int(lease_epoch),
-                       "commit": commit, "evidence": evidence,
+                       "commit": commit, "evidence": digest,
                        "contract_digest": t.pinned_contract}
-            return payload, {"ticket": str(tid), "status": "review_ready", "commit": commit}
+            return payload, {"ticket": str(tid), "status": "review_ready",
+                             "commit": commit, "evidence_digest": digest}
         return self._transact(op_id, "ticket.submit", str(tid), actor, build)
 
     def attempt_fail(self, op_id, tid, *, worker, lease_epoch, reason, actor) -> Outcome:
@@ -247,7 +252,35 @@ class Controller:
         return self._transact(op_id, "worker.end", None, actor, build)
 
     # -- verification / integration ---------------------------------------
-    def verdict(self, op_id, tid, *, reviewer, decision, findings, review_of, actor) -> Outcome:
+    def _check_independence(self, role: str, actor_family: str, t: model.Ticket) -> None:
+        """Mechanically enforce model-family independence where configured.
+        Fails closed: if independence is required but the actor's family is
+        unknown, or matches a forbidden family, the transition is refused."""
+        if not self.capacity.enabled:
+            return
+        forbidden: set[str] = set()
+        indep = self.capacity.independent_of(role)
+        if "implementer" in indep and t.impl_family:
+            forbidden.add(t.impl_family)
+        if "reviewer" in indep and t.review.get("family"):
+            forbidden.add(t.review["family"])
+        if not indep:
+            return
+        if not actor_family:
+            raise Rejection(f"cannot verify {role} independence: actor model family unknown")
+        if actor_family in forbidden:
+            raise Rejection(f"{role} independence violated: model family {actor_family!r} "
+                            f"matches a party it must be independent of {sorted(forbidden)}")
+
+    def _resolve_family(self, model_id, family) -> str:
+        if family:
+            return family
+        if self.capacity.enabled and model_id:
+            return self.capacity.family(model_id)
+        return ""
+
+    def verdict(self, op_id, tid, *, reviewer, decision, findings, review_of, actor,
+                model_id=None, family=None) -> Outcome:
         def build(state: model.State):
             t = state.get(tid)
             if t is None:
@@ -257,31 +290,94 @@ class Controller:
             if review_of != t.commit:
                 raise Rejection(f"verdict is bound to {review_of!r} but the submitted "
                                 f"commit is {t.commit!r}; review the exact revision")
+            if t.pinned_contract is None:
+                raise Rejection(f"ticket {tid} has no pinned contract to bind")
+            fam = self._resolve_family(model_id, family)
+            self._check_independence("reviewer", fam, t)
             payload = {"reviewer": reviewer, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
-                       "contract_digest": t.pinned_contract}
-            status = "approved" if decision == "accept" else "proposed"
+                       "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
+                       "model": model_id, "family": fam}
+            status = "approval_ready" if decision == "accept" else "proposed"
             return payload, {"ticket": str(tid), "status": status}
         return self._transact(op_id, "verdict.record", str(tid), actor, build)
 
-    def integrate(self, op_id, tid, *, commit, evidence, actor) -> Outcome:
+    def approve(self, op_id, tid, *, approver, decision, findings, review_of, actor,
+                model_id=None, family=None) -> Outcome:
+        """Final approval, independent of review. Binds the exact reviewed
+        revision; refuses if the source, contract or evidence changed since the
+        accepted review (a stale verdict cannot be approved)."""
         def build(state: model.State):
             t = state.get(tid)
             if t is None:
                 raise Rejection(f"no ticket {tid}")
-            if t.status != "approved":
-                raise Rejection(f"ticket {tid} is {t.status}, not approved")
-            if commit != t.commit:
-                raise Rejection(f"cannot integrate {commit!r}; approved commit is {t.commit!r}")
-            payload = {"commit": commit, "evidence": evidence}
-            return payload, {"ticket": str(tid), "status": "done", "commit": commit}
-        return self._transact(op_id, "ticket.integrate", str(tid), actor, build)
+            if t.status != "approval_ready":
+                raise Rejection(f"ticket {tid} is {t.status}, not approval_ready")
+            if not t.review:
+                raise Rejection(f"ticket {tid} has no accepted review to approve")
+            if review_of != t.commit:
+                raise Rejection(f"approval bound to {review_of!r} but current commit is "
+                                f"{t.commit!r}")
+            if t.review.get("commit") != t.commit:
+                raise Rejection(f"reviewed commit {t.review.get('commit')!r} no longer "
+                                f"current ({t.commit!r}); re-review required")
+            if t.review.get("contract") != t.pinned_contract:
+                raise Rejection("contract changed since review; verdict invalidated")
+            if t.review.get("evidence") != t.evidence:
+                raise Rejection("evidence changed since review; verdict invalidated")
+            fam = self._resolve_family(model_id, family)
+            self._check_independence("approver", fam, t)
+            payload = {"approver": approver, "decision": decision,
+                       "findings": list(findings or []), "review_of": review_of,
+                       "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
+                       "model": model_id, "family": fam}
+            status = "merge_ready" if decision == "accept" else "proposed"
+            return payload, {"ticket": str(tid), "status": status}
+        return self._transact(op_id, "ticket.approve", str(tid), actor, build)
+
+    def merge_start(self, op_id, tid, *, actor) -> Outcome:
+        """Move an approved ticket into merging after re-checking that the
+        reviewed revision is still current. Merge intent is persisted by the
+        runner before the external Git action."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status != "merge_ready":
+                raise Rejection(f"ticket {tid} is {t.status}, not merge_ready")
+            if t.review.get("commit") != t.commit:
+                raise Rejection(f"reviewed commit {t.review.get('commit')!r} no longer "
+                                f"current ({t.commit!r}); re-review before merge")
+            if t.review.get("contract") != t.pinned_contract:
+                raise Rejection("contract changed since approval; re-review before merge")
+            if t.review.get("evidence") != t.evidence:
+                raise Rejection("evidence changed since approval; re-review before merge")
+            return {}, {"ticket": str(tid), "status": "merging"}
+        return self._transact(op_id, "ticket.merge_start", str(tid), actor, build)
+
+    def merge_complete(self, op_id, tid, *, merge_commit, actor) -> Outcome:
+        """Only after the integration is VERIFIED against actual external state
+        does the ticket become done and its dependents become satisfied."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status != "merging":
+                raise Rejection(f"ticket {tid} is {t.status}, not merging")
+            return ({"merge_commit": merge_commit},
+                    {"ticket": str(tid), "status": "done", "merge_commit": merge_commit})
+        return self._transact(op_id, "ticket.merge_complete", str(tid), actor, build)
+
+    def merge_fail(self, op_id, tid, *, reason, actor) -> Outcome:
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status != "merging":
+                raise Rejection(f"ticket {tid} is {t.status}, not merging")
+            return {"reason": reason}, {"ticket": str(tid), "status": "proposed"}
+        return self._transact(op_id, "ticket.merge_fail", str(tid), actor, build)
 
     # -- maintainer lifecycle ---------------------------------------------
     def requeue(self, op_id, tid, *, reason, actor) -> Outcome:
         def build(state: model.State):
             t = self._need(state, tid)
-            if t.status not in ("implementing", "review_ready"):
+            if t.status not in ("implementing", "review_ready", "approval_ready",
+                                "merge_ready"):
                 raise Rejection(f"ticket {tid} is {t.status}; nothing to requeue")
             return {"reason": reason}, {"ticket": str(tid), "status": "proposed",
                                         "lease_epoch": t.lease_epoch + 1}

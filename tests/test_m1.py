@@ -76,20 +76,12 @@ def runner_for(f: Codic, ctrl: str, *, max_workers=3, ttl=3600):
     return Runner(c, b, control=ctrl, cwd=str(f.root), max_workers=max_workers, bin_path=BIN)
 
 
-def drive(runner: Runner, *, max_ticks=400, settle=0.02, integrate=True):
-    """Tick until quiescent. Workers and reviewers are real subprocesses;
-    ticks reap and advance. `integrate` stands in for the M2 merge step so a
-    dependency graph flows to done; with it off the runner's own terminal
-    state is `approved`."""
+def drive(runner: Runner, *, max_ticks=400, settle=0.02):
+    """Tick until quiescent. Workers, reviewers and approvers are real
+    subprocesses; the runner drives review, approval and merge to done."""
     for _ in range(max_ticks):
         runner.tick()
         st = runner.c.state()
-        if integrate:
-            for t in st.tickets.values():
-                if t.status == "approved":
-                    runner.c.integrate(f"int-{t.id}", t.id, commit=t.commit,
-                                       evidence="merged", actor=MAINT)
-            st = runner.c.state()
         if st.tickets and all(t.status in ("done", "cancelled") for t in st.tickets.values()):
             return st
         time.sleep(settle)
@@ -126,11 +118,12 @@ def t_concurrency(tmp):
         r.tick()
         peak = max(peak, sum(1 for t in r.c.state().tickets.values()
                              if t.status == "implementing"))
-        if all(t.status in ("approved", "done") for t in r.c.state().tickets.values()):
+        if all(t.status in ("done", "cancelled") for t in r.c.state().tickets.values()):
             break
         time.sleep(0.02)
     assert peak <= 2, f"exceeded concurrency: {peak}"
-    assert all(t.status == "approved" for t in r.c.state().tickets.values())
+    assert all(t.status == "done" for t in r.c.state().tickets.values()), \
+        {t.id: t.status for t in r.c.state().tickets.values()}
 
 
 # -- reject and repair -----------------------------------------------------

@@ -15,8 +15,11 @@ from . import contracts
 from .events import Event
 
 # Lifecycle stages (stored). `held` is an orthogonal flag; `blocked` and
-# `ready` are derived, not stored.
-STAGES = ("proposed", "implementing", "review_ready", "approved", "done", "cancelled")
+# `ready` are derived, not stored. review_ready = submitted awaiting review;
+# approval_ready = review accepted awaiting final approval; merge_ready =
+# approved awaiting integration; merging = merge intent persisted, in flight.
+STAGES = ("proposed", "implementing", "review_ready", "approval_ready",
+          "merge_ready", "merging", "done", "cancelled")
 
 
 @dataclass
@@ -42,6 +45,9 @@ class Ticket:
     provider: str | None = None
     resources: list = field(default_factory=list)
     session: str = ""
+    impl_family: str = ""
+    review: dict = field(default_factory=dict)   # accepted review binding
+    merge_commit: str | None = None
     lease_deadline: str = ""
     quarantined: bool = False
     checkpoints: list = field(default_factory=list)
@@ -60,6 +66,8 @@ class Ticket:
             "pinned_law": self.pinned_law, "lease_deadline": self.lease_deadline,
             "model": self.model, "provider": self.provider,
             "resources": list(self.resources),
+            "impl_family": self.impl_family, "review": dict(self.review),
+            "merge_commit": self.merge_commit,
             "quarantined": self.quarantined, "checkpoints": list(self.checkpoints),
             "created_at": self.created_at, "updated_at": self.updated_at,
         }
@@ -122,6 +130,7 @@ def apply(state: State, ev: Event) -> State:
         t.model = p.get("model")
         t.provider = p.get("provider")
         t.resources = list(p.get("resources", []))
+        t.impl_family = p.get("family", "") or ""
         t.session = p.get("session", "")
         if t.session:
             state.reservations[t.session] = {
@@ -160,10 +169,14 @@ def apply(state: State, ev: Event) -> State:
     elif ev.type == "verdict.record":
         t = state.tickets[str(ev.ticket)]
         if p["decision"] == "accept":
-            t.status = "approved"
+            t.status = "approval_ready"
+            t.review = {"commit": p["review_of"], "contract": p["contract_digest"],
+                        "evidence": p.get("evidence_digest", ""),
+                        "family": p.get("family", ""), "model": p.get("model", ""),
+                        "reviewer": p["reviewer"]}
         else:
             t.status = "proposed"
-            t.findings = list(p.get("findings", []))
+            t.findings = list(p.get("findings", [])) + [{"rejected_commit": t.commit}]
             t.lease_epoch += 1        # fence the rejected attempt
             t.leased_to = None
             t.lease_deadline = ""
@@ -171,12 +184,37 @@ def apply(state: State, ev: Event) -> State:
             t.resources = []
             _release(state, t)
         t.updated_at = at
-    elif ev.type == "ticket.integrate":
+    elif ev.type == "ticket.approve":
+        t = state.tickets[str(ev.ticket)]
+        if p["decision"] == "accept":
+            t.status = "merge_ready"
+        else:
+            t.status = "proposed"
+            t.findings = list(p.get("findings", [])) + [{"rejected_commit": t.commit}]
+            t.lease_epoch += 1
+            t.leased_to = None
+            t.lease_deadline = ""
+            t.model = t.provider = None
+            t.resources = []
+            t.review = {}
+            _release(state, t)
+        t.updated_at = at
+    elif ev.type == "ticket.merge_start":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "merging"
+        t.updated_at = at
+    elif ev.type == "ticket.merge_complete":
         t = state.tickets[str(ev.ticket)]
         t.status = "done"
-        t.commit = p["commit"]
-        if p.get("evidence"):
-            t.evidence = p["evidence"]
+        t.merge_commit = p["merge_commit"]
+        t.updated_at = at
+    elif ev.type == "ticket.merge_fail":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "proposed"
+        t.findings = list(t.findings) + [{"merge_failure": p["reason"],
+                                          "rejected_commit": t.commit}]
+        t.lease_epoch += 1
+        t.review = {}
         t.updated_at = at
     elif ev.type == "ticket.requeue":
         t = state.tickets[str(ev.ticket)]
@@ -186,6 +224,7 @@ def apply(state: State, ev: Event) -> State:
         t.lease_deadline = ""
         t.model = t.provider = None
         t.resources = []
+        t.review = {}   # any accepted verdict is invalidated by a new attempt
         _release(state, t)
         t.updated_at = at
     elif ev.type == "ticket.hold":

@@ -92,15 +92,39 @@ def run_reviewer() -> int:
     tid = _env("CODIC_TICKET")
     commit = _env("CODIC_COMMIT")
     reviewer = _env("CODIC_REVIEWER")
+    model = os.environ.get("CODIC_MODEL", "")
     decision = _pick(_load(os.environ.get("CODIC_CONTROL", "")).get("review", {}),
                      tid, commit[:8], "accept")
     args = ["verdict", tid, decision, "--reviewer", reviewer, "--commit", commit]
+    if model:
+        args += ["--model", model]
     if decision == "reject":
         args += ["--finding", f"simulated rejection of {tid}@{commit[:8]}"]
     r = _cli(root, *args, op=f"verdict-{tid}-{commit[:8]}")
     return r.returncode
 
 
+def run_approver() -> int:
+    root = _env("CODIC_ROOT")
+    tid = _env("CODIC_TICKET")
+    commit = _env("CODIC_COMMIT")
+    approver = _env("CODIC_APPROVER")
+    model = os.environ.get("CODIC_MODEL", "")
+    decision = _pick(_load(os.environ.get("CODIC_CONTROL", "")).get("approver", {}),
+                     tid, commit[:8], "accept")
+    args = ["approve", tid, decision, "--approver", approver, "--commit", commit]
+    if model:
+        args += ["--model", model]
+    if decision == "reject":
+        args += ["--finding", f"simulated approval rejection of {tid}@{commit[:8]}"]
+    r = _cli(root, *args, op=f"approve-{tid}-{commit[:8]}")
+    return r.returncode
+
+
 if __name__ == "__main__":
     role = sys.argv[1] if len(sys.argv) > 1 else "worker"
-    sys.exit(run_reviewer() if role == "reviewer" else run_worker())
+    if role == "reviewer":
+        sys.exit(run_reviewer())
+    if role == "approver":
+        sys.exit(run_approver())
+    sys.exit(run_worker())

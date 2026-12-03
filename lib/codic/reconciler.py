@@ -71,8 +71,9 @@ def reconcile(c: Controller, backend, *, now: str | None = None) -> dict:
             if tid:
                 _quarantine(c, tid, name, f"orphan session {name} with no recorded intent")
             report["orphan_quarantined"].append(name)
-        elif kind == "review":
-            if t is not None and t.status == "review_ready":
+        elif kind in ("review", "approve"):
+            expected = "review_ready" if kind == "review" else "approval_ready"
+            if t is not None and t.status == expected:
                 report["busy"].append(name)
             else:
                 backend.terminate(name)
