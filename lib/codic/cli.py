@@ -96,6 +96,51 @@ def cmd_attempt_fail(f: Codic, a) -> int:
                                 reason=a.reason, actor={"role": a.role, "id": a.worker}))
 
 
+def cmd_heartbeat(f: Codic, a) -> int:
+    c = Controller(f, lease_ttl_secs=a.lease_ttl)
+    return _emit(c.heartbeat(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
+                             actor={"role": a.role, "id": a.worker}))
+
+
+def cmd_checkpoint(f: Codic, a) -> int:
+    c = Controller(f)
+    return _emit(c.checkpoint(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
+                              note=a.note, actor={"role": a.role, "id": a.worker}))
+
+
+def cmd_quarantine(f: Codic, a) -> int:
+    return _emit(Controller(f).quarantine(_op(a), a.id, reason=a.reason, actor=MAINT))
+
+
+def cmd_reconcile(f: Codic, a) -> int:
+    from . import backend as backend_mod
+    from .reconciler import reconcile
+    c = Controller(f, lease_ttl_secs=a.lease_ttl)
+    report = reconcile(c, backend_mod.get_backend(a.backend, f), now=a.now or None)
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+def cmd_run(f: Codic, a) -> int:
+    from . import backend as backend_mod
+    from .runner import Runner
+    c = Controller(f, lease_ttl_secs=a.lease_ttl)
+    r = Runner(c, backend_mod.get_backend(a.backend, f), control=a.control,
+               cwd=a.cwd, max_workers=a.max_workers)
+    r.run(interval=a.interval, max_ticks=a.max_ticks)
+    return 0
+
+
+def cmd_worker(f: Codic, a) -> int:
+    from .mock_worker import run_worker
+    return run_worker()
+
+
+def cmd_reviewer(f: Codic, a) -> int:
+    from .mock_worker import run_reviewer
+    return run_reviewer()
+
+
 def cmd_verdict(f: Codic, a) -> int:
     c = Controller(f)
     return _emit(c.verdict(_op(a), a.id, reviewer=a.reviewer, decision=a.decision,
@@ -226,6 +271,36 @@ def build_parser() -> argparse.ArgumentParser:
     af.add_argument("id"); af.add_argument("--worker", required=True)
     af.add_argument("--epoch", type=int, required=True); af.add_argument("--reason", required=True)
     af.add_argument("--role", default="implementer"); af.set_defaults(fn=cmd_attempt_fail)
+
+    hb = sub.add_parser("heartbeat"); mut(hb)
+    hb.add_argument("id"); hb.add_argument("--worker", required=True)
+    hb.add_argument("--epoch", type=int, required=True); hb.add_argument("--role", default="implementer")
+    hb.add_argument("--lease-ttl", type=int, default=3600); hb.set_defaults(fn=cmd_heartbeat)
+
+    ck = sub.add_parser("checkpoint"); mut(ck)
+    ck.add_argument("id"); ck.add_argument("--worker", required=True)
+    ck.add_argument("--epoch", type=int, required=True); ck.add_argument("--note", required=True)
+    ck.add_argument("--role", default="implementer"); ck.set_defaults(fn=cmd_checkpoint)
+
+    qz = sub.add_parser("quarantine"); mut(qz)
+    qz.add_argument("id"); qz.add_argument("--reason", required=True)
+    qz.set_defaults(fn=cmd_quarantine)
+
+    rc = sub.add_parser("reconcile")
+    rc.add_argument("--backend", default="mock", choices=["mock", "herdr", "none"])
+    rc.add_argument("--now", default=""); rc.add_argument("--lease-ttl", type=int, default=3600)
+    rc.set_defaults(fn=cmd_reconcile)
+
+    rn = sub.add_parser("run")
+    rn.add_argument("--backend", default="mock", choices=["mock", "herdr", "none"])
+    rn.add_argument("--control", default=""); rn.add_argument("--cwd", default="")
+    rn.add_argument("--max-workers", type=int, default=3)
+    rn.add_argument("--interval", type=float, default=1.0)
+    rn.add_argument("--max-ticks", type=int, default=0)
+    rn.add_argument("--lease-ttl", type=int, default=3600); rn.set_defaults(fn=cmd_run)
+
+    wk = sub.add_parser("worker"); wk.set_defaults(fn=cmd_worker)
+    rv = sub.add_parser("reviewer"); rv.set_defaults(fn=cmd_reviewer)
 
     vd = sub.add_parser("verdict"); mut(vd)
     vd.add_argument("id"); vd.add_argument("decision", choices=["accept", "reject"])

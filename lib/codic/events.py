@@ -26,7 +26,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.add":       {"contract": True, "deps": False, "priority": False,
                          "role": True, "title": True},
     "ticket.claim":     {"worker": True, "lease_epoch": True, "contract_digest": True,
-                         "law_rev": True},
+                         "law_rev": True, "lease_deadline": False},
     "ticket.submit":    {"worker": True, "lease_epoch": True, "commit": True,
                          "evidence": True, "contract_digest": True},
     "verdict.record":   {"reviewer": True, "decision": True, "findings": False,
@@ -38,6 +38,9 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.cancel":    {"reason": True},
     "attempt.fail":     {"worker": True, "lease_epoch": True, "reason": True},
     "lease.expire":     {"lease_epoch": True},
+    "ticket.heartbeat":  {"worker": True, "lease_epoch": True, "deadline": True},
+    "ticket.checkpoint": {"worker": True, "lease_epoch": True, "note": True},
+    "ticket.quarantine": {"reason": True},
     "law.apply":        {"law_rev": True, "digest": True},
     "fleet.control":    {"admission": True},
 }

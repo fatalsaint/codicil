@@ -38,6 +38,9 @@ class Ticket:
     evidence: str | None = None
     pinned_contract: str | None = None
     pinned_law: int | None = None
+    lease_deadline: str = ""
+    quarantined: bool = False
+    checkpoints: list = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
     created_seq: int = 0
@@ -50,8 +53,9 @@ class Ticket:
             "leased_to": self.leased_to, "attempts": self.attempts,
             "contract_digest": self.contract_digest, "commit": self.commit,
             "evidence": self.evidence, "pinned_contract": self.pinned_contract,
-            "pinned_law": self.pinned_law, "created_at": self.created_at,
-            "updated_at": self.updated_at,
+            "pinned_law": self.pinned_law, "lease_deadline": self.lease_deadline,
+            "quarantined": self.quarantined, "checkpoints": list(self.checkpoints),
+            "created_at": self.created_at, "updated_at": self.updated_at,
         }
 
 
@@ -100,7 +104,25 @@ def apply(state: State, ev: Event) -> State:
         t.leased_to = p["worker"]
         t.pinned_contract = p["contract_digest"]
         t.pinned_law = int(p["law_rev"])
+        t.lease_deadline = p.get("lease_deadline", "")
         t.attempts += 1
+        t.updated_at = at
+    elif ev.type == "ticket.heartbeat":
+        t = state.tickets[str(ev.ticket)]
+        if t.status == "implementing" and t.lease_epoch == int(p["lease_epoch"]):
+            t.lease_deadline = p["deadline"]
+            t.updated_at = at
+    elif ev.type == "ticket.checkpoint":
+        t = state.tickets[str(ev.ticket)]
+        if t.status == "implementing" and t.lease_epoch == int(p["lease_epoch"]):
+            t.checkpoints.append({"at": at, "worker": p["worker"], "note": p["note"]})
+            t.updated_at = at
+    elif ev.type == "ticket.quarantine":
+        t = state.tickets[str(ev.ticket)]
+        t.quarantined = True
+        t.held = True
+        t.leased_to = None
+        t.findings.append({"quarantine": p["reason"], "at": at})
         t.updated_at = at
     elif ev.type == "ticket.submit":
         t = state.tickets[str(ev.ticket)]
@@ -108,6 +130,7 @@ def apply(state: State, ev: Event) -> State:
         t.commit = p["commit"]
         t.evidence = p["evidence"]
         t.leased_to = None
+        t.lease_deadline = ""
         t.updated_at = at
     elif ev.type == "verdict.record":
         t = state.tickets[str(ev.ticket)]
@@ -118,6 +141,7 @@ def apply(state: State, ev: Event) -> State:
             t.findings = list(p.get("findings", []))
             t.lease_epoch += 1        # fence the rejected attempt
             t.leased_to = None
+            t.lease_deadline = ""
         t.updated_at = at
     elif ev.type == "ticket.integrate":
         t = state.tickets[str(ev.ticket)]
@@ -131,13 +155,16 @@ def apply(state: State, ev: Event) -> State:
         t.status = "proposed"
         t.lease_epoch += 1
         t.leased_to = None
+        t.lease_deadline = ""
         t.updated_at = at
     elif ev.type == "ticket.hold":
         state.tickets[str(ev.ticket)].held = True
         state.tickets[str(ev.ticket)].updated_at = at
     elif ev.type == "ticket.resume":
-        state.tickets[str(ev.ticket)].held = False
-        state.tickets[str(ev.ticket)].updated_at = at
+        t = state.tickets[str(ev.ticket)]
+        t.held = False
+        t.quarantined = False   # maintainer resolved the quarantine
+        t.updated_at = at
     elif ev.type == "ticket.cancel":
         t = state.tickets[str(ev.ticket)]
         t.status = "cancelled"
@@ -148,6 +175,7 @@ def apply(state: State, ev: Event) -> State:
         t.status = "proposed"
         t.lease_epoch += 1
         t.leased_to = None
+        t.lease_deadline = ""
         t.updated_at = at
     elif ev.type == "lease.expire":
         t = state.tickets[str(ev.ticket)]
@@ -155,6 +183,7 @@ def apply(state: State, ev: Event) -> State:
             t.status = "proposed"
             t.lease_epoch += 1
             t.leased_to = None
+            t.lease_deadline = ""
             t.updated_at = at
     elif ev.type == "law.apply":
         state.law_rev = int(p["law_rev"])

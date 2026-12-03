@@ -19,7 +19,7 @@ lease was expired or requeued presents an old epoch and is refused.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import contracts, eligibility, laws, model, projections
 from .events import make
@@ -28,6 +28,14 @@ from .journal import Journal
 from .paths import Codic
 
 UTC = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _parse(ts: str) -> datetime:
+    return datetime.strptime(ts, UTC).replace(tzinfo=timezone.utc)
+
+
+def _fmt(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime(UTC)
 
 
 class Rejection(Exception):
@@ -42,10 +50,6 @@ class Outcome:
 
     def __repr__(self) -> str:
         return f"Outcome(result={self.result}, deduped={self.deduped}, seq={self.seq})"
-
-
-def _parse(ts: str) -> datetime:
-    return datetime.strptime(ts, UTC).replace(tzinfo=timezone.utc)
 
 
 class Controller:
@@ -103,6 +107,9 @@ class Controller:
             if t is None:
                 raise Rejection(f"no ticket {tid}")
             eligibility.assert_acyclic(state, str(tid))
+            if t.quarantined:
+                raise Rejection(f"ticket {tid} is quarantined (uncertain external "
+                                f"ownership); a maintainer must resolve it before re-claim")
             if t.held:
                 raise Rejection(f"ticket {tid} is held")
             if not model.deps_done(state, t):
@@ -117,11 +124,13 @@ class Controller:
                     f"ticket {tid} has {t.attempts} attempts, at the max_attempts law "
                     f"limit of {cap}; failing closed — needs a maintainer decision")
             epoch = t.lease_epoch + 1
+            deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
             payload = {"worker": worker, "lease_epoch": epoch,
-                       "contract_digest": t.contract_digest, "law_rev": state.law_rev}
+                       "contract_digest": t.contract_digest, "law_rev": state.law_rev,
+                       "lease_deadline": deadline}
             result = {"ticket": str(tid), "lease_epoch": epoch,
                       "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,
-                      "attempts": t.attempts + 1}
+                      "lease_deadline": deadline, "attempts": t.attempts + 1}
             return payload, result
         return self._transact(op_id, "ticket.claim", str(tid), actor, build)
 
@@ -143,6 +152,42 @@ class Controller:
             return payload, {"ticket": str(tid), "status": "proposed",
                              "lease_epoch": t.lease_epoch + 1}
         return self._transact(op_id, "attempt.fail", str(tid), actor, build)
+
+    # -- worker lifecycle: heartbeat / checkpoint -------------------------
+    def heartbeat(self, op_id, tid, *, worker, lease_epoch, actor) -> Outcome:
+        """Extend the lease deadline for the current epoch. A stale worker
+        (old epoch) cannot extend a lease it no longer holds."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
+            return ({"worker": worker, "lease_epoch": int(lease_epoch), "deadline": deadline},
+                    {"ticket": str(tid), "lease_deadline": deadline})
+        return self._transact(op_id, "ticket.heartbeat", str(tid), actor, build)
+
+    def checkpoint(self, op_id, tid, *, worker, lease_epoch, note, actor) -> Outcome:
+        """Record durable progress so a rotated worker resumes rather than
+        restarts. Does not change the lease epoch or accept the attempt."""
+        def build(state: model.State):
+            self._fence(state, tid, worker, lease_epoch)
+            return ({"worker": worker, "lease_epoch": int(lease_epoch), "note": note},
+                    {"ticket": str(tid), "checkpointed": True})
+        return self._transact(op_id, "ticket.checkpoint", str(tid), actor, build)
+
+    # -- quarantine: uncertain external ownership -------------------------
+    def quarantine(self, op_id, tid, *, reason, actor) -> Outcome:
+        """Flag a ticket whose external ownership is uncertain (a stale or
+        orphan worker, or an unverified external action). The ticket is held
+        and fenced so it cannot be claimed or submitted until a maintainer
+        resolves it with `resume`. Never silently relaunched."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.quarantined:
+                raise Rejection(f"ticket {tid} is already quarantined")
+            if t.status in ("done", "cancelled"):
+                raise Rejection(f"ticket {tid} is {t.status}; nothing to quarantine")
+            return ({"reason": reason},
+                    {"ticket": str(tid), "quarantined": True, "held": True})
+        return self._transact(op_id, "ticket.quarantine", str(tid), actor, build)
 
     # -- verification / integration ---------------------------------------
     def verdict(self, op_id, tid, *, reviewer, decision, findings, review_of, actor) -> Outcome:
