@@ -1,0 +1,345 @@
+"""codic.agent_worker — real coding-agent driver (worker/reviewer/approver/planner).
+
+This is the real counterpart of :mod:`codic.mock_worker`. It invokes a
+configured headless coding agent (V1's ``[coding_agents.*]`` vocabulary:
+``launch``, ``model_flag``, ``extra_args``) inside the ticket's isolated Git
+worktree, commits the result, enforces changed-path write scope, and drives the
+same V2 CLI the mock worker drives (heartbeat / submit / verdict / approve).
+No decision logic lives here: the model is the agent; this process supplies the
+role prompt (reusing Codicil's role skills) and records the outcome.
+
+Execution is fail-closed: a missing launcher or ``agent_model`` raises, so a
+production run never silently degrades to mock workers.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+from .capacity import Capacity
+from . import worktree
+
+DECISION_RE = re.compile(r"(?im)^\s*DECISION:\s*(accept|reject)\b")
+
+
+# -- environment / config --------------------------------------------------
+def _root() -> str:
+    return os.environ["CODIC_ROOT"]
+
+
+def _repo() -> Path:
+    return Path(_root()).parent
+
+
+def _cap() -> Capacity:
+    return Capacity.load(Path(_root()) / "capacity.toml")
+
+
+def _timeout() -> int:
+    return int(os.environ.get("CODIC_AGENT_TIMEOUT", "1800"))
+
+
+def _cli(*args: str, op: str | None = None) -> subprocess.CompletedProcess:
+    argv = [sys.executable, os.environ["CODIC_BIN"], "--codic", _root(), *args]
+    if op:
+        argv += ["--op-id", op]
+    return subprocess.run(argv, capture_output=True, text=True)
+
+
+def _ticket(tid: str) -> dict:
+    r = _cli("ticket", "show", tid)
+    try:
+        return json.loads(r.stdout)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+
+
+def _skill(name: str) -> str:
+    """Role skill text, reused from Codicil's role prompts when present."""
+    path = Path(__file__).resolve().parents[2] / "codicil-v2" / "skills" / f"{name}.md"
+    try:
+        return path.read_text()
+    except OSError:
+        return ""
+
+
+def _laws_text() -> str:
+    """Judgment and authority laws are supplied to the agent; mechanical laws
+    are enforced by the controller, but their prose is harmless context here."""
+    laws_dir = Path(_root()) / "laws"
+    if not laws_dir.exists():
+        return ""
+    parts = []
+    for p in sorted(laws_dir.glob("*.md")):
+        try:
+            parts.append(p.read_text())
+        except OSError:
+            pass
+    return "\n\n".join(parts)
+
+
+# -- agent invocation ------------------------------------------------------
+def _agent_argv(cap: Capacity, model: str, prompt: str) -> list[str]:
+    kind = cap.agent_kind(model)
+    launcher = cap.coding_agent(kind)
+    launch = shlex.split(str(launcher.get("launch", "")))
+    if not launch:
+        raise SystemExit(f"agent_worker: model {model!r} has no [coding_agents.<kind>] "
+                         f"launcher (kind={kind!r}); refusing to fall back to mock")
+    real = cap.agent_model(model)
+    if not real:
+        raise SystemExit(f"agent_worker: model {model!r} has no agent_model; refusing "
+                         f"to fall back to mock")
+    argv = launch[:]
+    flag = str(launcher.get("model_flag", "") or "")
+    if flag:
+        argv += [flag, real]
+    argv += [str(a) for a in launcher.get("extra_args", []) or []]
+    argv.append(prompt)
+    return argv
+
+
+def _run_agent(cap: Capacity, model: str, prompt: str, cwd: Path) -> tuple[int, str, str]:
+    argv = _agent_argv(cap, model, prompt)
+    # opencode resolves the project directory from the inherited PWD, not the
+    # subprocess cwd; without this it edits the operator's checkout instead of
+    # the isolated clone (observed). Bind PWD to the worktree.
+    env = {**os.environ, "PWD": str(cwd)}
+    try:
+        cp = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True,
+                            text=True, timeout=_timeout())
+    except FileNotFoundError as e:
+        return 127, "", f"agent executable not found: {e}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"agent timed out after {_timeout()}s"
+    return cp.returncode, cp.stdout, cp.stderr
+
+
+def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
+    files = ", ".join(t.get("files", [])) or "(none declared)"
+    return (
+        f"{_skill('implementer')}\n\n"
+        f"# Ticket {tid}: {t.get('title', tid)}\n"
+        f"Repository: {_repo()}\n"
+        f"Question: {t.get('question', '')}\n"
+        f"Acceptance: {t.get('acceptance', '')}\n"
+        f"Write scope (modify ONLY these paths): {files}\n\n"
+        f"# Laws\n{laws}\n\n"
+        "Implement the ticket now. Do not run git commands; the harness commits "
+        "and records evidence. Stop when the acceptance criteria are met."
+    )
+
+
+def _build_review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
+    return (
+        f"{_skill('reviewer')}\n\n"
+        f"# Review ticket {tid}: {t.get('title', tid)}\n"
+        f"Question: {t.get('question', '')}\n"
+        f"Acceptance: {t.get('acceptance', '')}\n"
+        f"Commit under review: {commit}\n\n"
+        f"# Diff\n{diff[:20000]}\n\n"
+        f"# Laws\n{laws}\n\n"
+        "Judge against the contract and the diff. End with exactly one line: "
+        "'DECISION: accept' or 'DECISION: reject', then concrete findings."
+    )
+
+
+def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
+    return (
+        f"{_skill('approver')}\n\n"
+        f"# Approve ticket {tid}: {t.get('title', tid)}\n"
+        f"Acceptance: {t.get('acceptance', '')}\n"
+        f"Reviewed commit: {commit}\n"
+        f"Review verdict: {json.dumps(t.get('review') or {})}\n\n"
+        f"# Diff\n{diff[:20000]}\n\n"
+        f"# Laws\n{laws}\n\n"
+        "Confirm the gate to done is met. End with exactly one line: "
+        "'DECISION: accept' or 'DECISION: reject', then findings."
+    )
+
+
+def _build_planner_prompt(spec: str, roles: list[str]) -> str:
+    role_list = ", ".join(roles) or "implementer"
+    return (
+        f"{_skill('architect')}\n\n"
+        "# Project specification\n"
+        f"{spec[:60000]}\n\n"
+        "# Task\n"
+        "Decompose this specification into implementation tickets. Output ONLY a "
+        "fenced ```json block of the form:\n"
+        '{"add": [{"id":"T1","title":"...","role":"implementer",'
+        '"question":"...","acceptance":"...","files":["src/x.py"],'
+        '"deps":[],"priority":0,"objective":"ship"}], "amend": []}\n'
+        f"Every ticket MUST use one of these configured roles: {role_list}. "
+        "Use 'implementer' for code work; do not invent roles such as tester. "
+        "Create ONLY implementation tickets. Do NOT create review or approval "
+        "tickets: review and approval happen automatically for every ticket. "
+        "Each ticket must be independently implementable, list a narrow write "
+        "scope in files, and have machine-checkable acceptance. Use string ids; "
+        "deps reference other ticket ids in this plan."
+    )
+
+
+# -- outcomes --------------------------------------------------------------
+def _submit(tid: str, worker: str, epoch: str, commit: str, evidence: str) -> int:
+    return _cli("submit", tid, "--worker", worker, "--epoch", epoch,
+                "--commit", commit, "--evidence", evidence,
+                op=f"submit-{tid}-{epoch}").returncode
+
+
+def _attempt_fail(tid: str, worker: str, epoch: str, reason: str) -> int:
+    return _cli("attempt-fail", tid, "--worker", worker, "--epoch", epoch,
+                "--reason", reason, op=f"af-{tid}-{epoch}").returncode
+
+
+# -- entry points ----------------------------------------------------------
+def run_worker() -> int:
+    tid = os.environ["CODIC_TICKET"]
+    epoch = os.environ["CODIC_EPOCH"]
+    worker = os.environ["CODIC_WORKER"]
+    model = os.environ.get("CODIC_MODEL", "")
+    cap = _cap()
+    _cli("heartbeat", tid, "--worker", worker, "--epoch", epoch, op=f"hb-{tid}-{epoch}")
+
+    t = _ticket(tid)
+    if not t:
+        return _attempt_fail(tid, worker, epoch, "ticket contract unreadable")
+    try:
+        wt = worktree.ensure(_repo(), tid, int(epoch), cap.integration_branch)
+    except Exception as e:  # noqa: BLE001
+        return _attempt_fail(tid, worker, epoch, f"worktree: {e}")
+    base = worktree.head(wt)
+
+    prompt = _build_impl_prompt(tid, t, _laws_text())
+    rc, out, err = _run_agent(cap, model, prompt, wt)
+    if rc != 0:
+        return _attempt_fail(tid, worker, epoch,
+                             f"agent exit {rc}: {(err or out).strip()[-400:]}")
+    worktree.commit_all(wt, f"ticket {tid}: {t.get('title', tid)}")
+    sha = worktree.head(wt)
+    if not sha or sha == base:
+        return _attempt_fail(tid, worker, epoch, "agent produced no changes")
+
+    # bring the commit into the main repo so scope verification and the merge
+    # backend can see it, then verify the changed paths in the clone.
+    worktree.fetch_into(_repo(), wt, tid, int(epoch))
+    viol = worktree.verify_scope(wt, sha, list(t.get("files", [])))
+    if viol:
+        return _attempt_fail(tid, worker, epoch,
+                             f"write-scope violation (outside ticket files): {viol}")
+
+    evidence = (f"model={cap.agent_model(model)} commit={sha}\n"
+                f"agent-output:\n{out[-4000:]}")
+    return _submit(tid, worker, epoch, sha, evidence)
+
+
+def _review_cwd(tid: str) -> Path:
+    """Run reviewers/approvers inside the implementer's isolated clone so they
+    can read and run tests without touching the operator's checkout."""
+    epoch = os.environ.get("CODIC_EPOCH", "")
+    if epoch.isdigit():
+        p = worktree.path_for(_repo(), tid, int(epoch))
+        if (p / ".git").exists():
+            return p
+    return _repo()
+
+
+def run_reviewer() -> int:
+    tid = os.environ["CODIC_TICKET"]
+    commit = os.environ["CODIC_COMMIT"]
+    reviewer = os.environ["CODIC_REVIEWER"]
+    model = os.environ.get("CODIC_MODEL", "")
+    cap = _cap()
+    t = _ticket(tid)
+    diff = subprocess.run(["git", "-C", str(_repo()), "show", commit],
+                          capture_output=True, text=True).stdout
+    rc, out, err = _run_agent(cap, model, _build_review_prompt(tid, t, commit, diff,
+                                                               _laws_text()),
+                              _review_cwd(tid))
+    m = DECISION_RE.search(out or "")
+    if rc != 0 or not m:
+        decision = "reject"
+        findings = [f"reviewer produced no decision (rc={rc}): {(err or out).strip()[-500:]}"]
+    else:
+        decision = m.group(1).lower()
+        findings = [out.strip()[-2000:]]
+    return _cli("verdict", tid, decision, "--reviewer", reviewer, "--commit", commit,
+                "--model", model, *sum((["--finding", f] for f in findings), []),
+                op=f"verdict-{tid}-{commit[:8]}").returncode
+
+
+def run_approver() -> int:
+    tid = os.environ["CODIC_TICKET"]
+    commit = os.environ["CODIC_COMMIT"]
+    approver = os.environ["CODIC_APPROVER"]
+    model = os.environ.get("CODIC_MODEL", "")
+    cap = _cap()
+    t = _ticket(tid)
+    diff = subprocess.run(["git", "-C", str(_repo()), "show", commit],
+                          capture_output=True, text=True).stdout
+    rc, out, err = _run_agent(cap, model, _build_approve_prompt(tid, t, commit, diff,
+                                                                _laws_text()),
+                              _review_cwd(tid))
+    m = DECISION_RE.search(out or "")
+    if rc != 0 or not m:
+        decision = "reject"
+        findings = [f"approver produced no decision (rc={rc}): {(err or out).strip()[-500:]}"]
+    else:
+        decision = m.group(1).lower()
+        findings = [out.strip()[-2000:]]
+    return _cli("approve", tid, decision, "--approver", approver, "--commit", commit,
+                "--model", model, *sum((["--finding", f] for f in findings), []),
+                op=f"approve-{tid}-{commit[:8]}").returncode
+
+
+def _planner_model(cap: Capacity) -> str:
+    for role in ("planner", "architect", "implementer"):
+        for m in cap.role_models(role):
+            if cap.agent_model(m):
+                return m
+    for m in cap.models:
+        if cap.agent_model(m):
+            return m
+    raise SystemExit("agent_worker: no model has an agent_model for the planner")
+
+
+def extract_json(text: str) -> dict:
+    block = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text or "", re.S)
+    raw = block.group(1) if block else None
+    if raw is None and text:
+        i = text.find("{")
+        if i >= 0:
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(text[i:])
+                return obj if isinstance(obj, dict) else {}
+            except ValueError:
+                return {}
+    if raw is None:
+        return {}
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {}
+
+
+def plan_from_spec(spec_paths: list[Path], cwd: Path) -> dict:
+    """Run the temporary planning agent over SPEC.md (+ optional PLAN.md) and
+    return structured proposals for the controller to validate and apply."""
+    cap = _cap()
+    model = _planner_model(cap)
+    spec = "\n\n".join(Path(p).read_text() for p in spec_paths if Path(p).exists())
+    if not spec.strip():
+        raise SystemExit(f"agent_worker: no spec content in {[str(p) for p in spec_paths]}")
+    roles = sorted(cap.roles.keys())
+    rc, out, err = _run_agent(cap, model, _build_planner_prompt(spec, roles), cwd)
+    if rc != 0:
+        raise SystemExit(f"planner agent failed (rc={rc}): {(err or out).strip()[-800:]}")
+    data = extract_json(out)
+    if not data:
+        raise SystemExit(f"planner agent returned no JSON proposals: {out.strip()[-800:]}")
+    return data

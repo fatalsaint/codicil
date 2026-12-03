@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 
 RULES = ("max_attempts",)  # supported mechanical enforcement rules
+AUTHORITY_RULES = ("spending_class",)  # supported authority enforcement rules
 KINDS = ("mechanical", "judgment", "authority")
 
 _FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.S)
@@ -43,37 +44,75 @@ def _parse_frontmatter(text: str, src: str) -> dict:
     return fm
 
 
+def _parse_law(path: Path) -> dict:
+    fm = _parse_frontmatter(path.read_text(), path.name)
+    for req in ("id", "revision", "kind"):
+        if req not in fm:
+            raise LawError(f"{path.name}: missing required field {req!r}")
+    if str(fm["kind"]) not in KINDS:
+        raise LawError(f"{path.name}: kind must be one of {KINDS}")
+    law = {"id": str(fm["id"]), "revision": int(str(fm["revision"])),
+           "kind": str(fm["kind"]), "rule": None, "params": {}}
+    if law["kind"] == "mechanical":
+        line = str(fm.get("enforcement", "")).strip()
+        if line:
+            name, _, arg = line.partition(" ")
+        else:  # nested form: enforcement: / rule: max_attempts / max: 3
+            name = str(fm.get("rule", "")).strip()
+            arg = str(fm.get("max", "")).strip()
+        if not name:
+            raise LawError(f"{path.name}: mechanical law needs enforcement.rule")
+        if name not in RULES:
+            raise LawError(f"{path.name}: unsupported enforcement rule {name!r} "
+                           f"(supported: {', '.join(RULES)}); failing closed")
+        law["rule"] = name
+        if arg:
+            try:
+                law["params"] = {"max": int(arg)}
+            except ValueError:
+                raise LawError(f"{path.name}: rule argument must be an integer")
+    elif law["kind"] == "authority":
+        name = str(fm.get("rule", "")).strip()
+        if not name:
+            raise LawError(f"{path.name}: authority law needs enforcement.rule")
+        if name not in AUTHORITY_RULES:
+            raise LawError(f"{path.name}: unsupported authority rule {name!r} "
+                           f"(supported: {', '.join(AUTHORITY_RULES)}); failing closed")
+        allowed = str(fm.get("allowed", "")).strip()
+        if allowed.startswith("[") and allowed.endswith("]"):
+            items = [x.strip() for x in allowed[1:-1].split(",") if x.strip()]
+        elif allowed:
+            items = [allowed]
+        else:
+            items = []
+        law["rule"] = name
+        law["params"] = {"allowed": items}
+    return law
+
+
 def load(laws_dir: Path) -> list[dict]:
     """Load and validate every law file. Fail closed on a bad schema or an
-    unsupported mechanical enforcement rule."""
-    out: list[dict] = []
+    unsupported enforcement rule."""
     if not laws_dir.exists():
-        return out
-    for path in sorted(laws_dir.glob("*.md")):
-        fm = _parse_frontmatter(path.read_text(), path.name)
-        for req in ("id", "revision", "kind"):
-            if req not in fm:
-                raise LawError(f"{path.name}: missing required field {req!r}")
-        if str(fm["kind"]) not in KINDS:
-            raise LawError(f"{path.name}: kind must be one of {KINDS}")
-        law = {"id": str(fm["id"]), "revision": int(str(fm["revision"])),
-               "kind": str(fm["kind"]), "rule": None, "params": {}}
-        if law["kind"] == "mechanical":
-            rule = str(fm.get("enforcement", "")).strip()
-            if not rule:
-                raise LawError(f"{path.name}: mechanical law needs enforcement.rule")
-            name, _, arg = rule.partition(" ")
-            if name not in RULES:
-                raise LawError(f"{path.name}: unsupported enforcement rule {name!r} "
-                               f"(supported: {', '.join(RULES)}); failing closed")
-            law["rule"] = name
-            if arg:
-                try:
-                    law["params"] = {"max": int(arg)}
-                except ValueError:
-                    raise LawError(f"{path.name}: rule argument must be an integer")
-        out.append(law)
-    return out
+        return []
+    return [_parse_law(path) for path in sorted(laws_dir.glob("*.md"))]
+
+
+def load_file(path: Path) -> dict:
+    """Validate one law file without loading a directory (for `law validate`)."""
+    return _parse_law(Path(path))
+
+
+def authority_spend_classes(laws: list[dict]) -> set[str] | None:
+    """Union of cost classes an authority ``spending_class`` law permits, or
+    None when no such law is present (no extra restriction beyond policy)."""
+    allowed: set[str] = set()
+    found = False
+    for law in laws:
+        if law["kind"] == "authority" and law["rule"] == "spending_class":
+            found = True
+            allowed |= set(law["params"].get("allowed", []))
+    return allowed if found else None
 
 
 def max_attempts(laws: list[dict]) -> int | None:

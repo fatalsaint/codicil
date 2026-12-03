@@ -50,6 +50,14 @@ MERGE = {"role": "controller", "id": "runner"}
 RES = {"role": "supervisor", "id": "runner"}
 
 
+def _slug(tid: str) -> str:
+    """A Herdr-safe name fragment for a ticket id (names are [a-z][a-z0-9_-]*).
+    Numeric ids are unchanged, so existing behaviour is preserved."""
+    import re
+    s = re.sub(r"[^a-z0-9_-]", "-", str(tid).lower()).strip("-")
+    return (s or "t")[:20]
+
+
 class Runner:
     def __init__(self, c: Controller, backend, *, control: str = "", cwd: str = "",
                  max_workers: int = 3, bin_path: str = "", merge_backend=None,
@@ -64,14 +72,22 @@ class Runner:
         self.merge = merge_backend or MockMergeBackend(c.f.sessions_dir / "refs")
         self.sup = supervisor or Supervisor(c.f.state / "supervisors")
         self.target = c.capacity.integration_branch
+        # Real vs simulated execution is decided by the backend, never guessed
+        # per worker: herdr panes run real agents; the mock backend runs mocks.
+        self.execution = "real" if getattr(backend, "name", "") == "herdr" else "mock"
 
     def tick(self, *, now: str | None = None) -> dict:
+        try:
+            self.c.reload_config()   # live config: applies to new work only
+        except Exception:  # noqa: BLE001 - a bad edit keeps the last good config
+            pass
         report = reconcile(self.c, self.backend, now=now, supervisor=self.sup)
         report["scheduled"] = self._schedule()
         report["resources"] = self._resources()
         report["reviewed"] = self._dispatch_reviews()
         report["approved"] = self._dispatch_approvals()
         report["merged"] = self._merge()
+        report["planned"] = self._plan()
         return report
 
     def run(self, *, interval: float = 1.0, max_ticks: int = 0) -> None:
@@ -97,16 +113,17 @@ class Runner:
         launched = []
         for t in ready:
             attempt = t.attempts + 1
-            session = f"w-{t.id}-a{attempt}"
+            slug = _slug(t.id)
+            session = f"w-{slug}-a{attempt}"
             try:
-                out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{t.id}",
+                out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
             except Rejection:
                 continue   # capacity/eligibility/law: try the next ticket
             if out.deduped:
                 continue
             env = self._env(t.id, ticket_extra={"CODIC_EPOCH": str(out.result["lease_epoch"]),
-                                                "CODIC_WORKER": f"w-{t.id}"},
+                                                "CODIC_WORKER": f"w-{slug}"},
                             model=out.result.get("model"))
             cmd = [sys.executable, self.bin, "worker"]
             self.intents.record(f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
@@ -194,10 +211,12 @@ class Runner:
             if t.status != "review_ready" or not t.commit:
                 continue
             c8 = t.commit[:8]
-            session = f"r-{t.id}-{c8}"
+            session = f"r-{_slug(t.id)}-{c8}"
             if self.backend.live(session):
                 continue
-            differ = {cap.family(t.model)} if (cap.enabled and t.model) else set()
+            differ = ({cap.family(t.model)}
+                      if (cap.enabled and t.model and cap.strict_family_separation)
+                      else set())
             model = cap.select_model("reviewer", usage_from(state), differ) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent reviewer capacity: hold
@@ -208,7 +227,8 @@ class Runner:
             except Rejection:
                 continue
             env = self._env(t.id, ticket_extra={"CODIC_COMMIT": t.commit,
-                                                "CODIC_REVIEWER": f"r-{t.id}"}, model=model)
+                                                "CODIC_EPOCH": str(t.lease_epoch),
+                                                "CODIC_REVIEWER": f"r-{_slug(t.id)}"}, model=model)
             cmd = [sys.executable, self.bin, "reviewer"]
             self.intents.record(f"review-{t.id}-{c8}", kind="review", ticket=t.id,
                                 session=session, cmd=cmd, cwd=self.cwd, env=env)
@@ -226,11 +246,11 @@ class Runner:
             if t.status != "approval_ready" or not t.commit:
                 continue
             c8 = t.commit[:8]
-            session = f"a-{t.id}-{c8}"
+            session = f"a-{_slug(t.id)}-{c8}"
             if self.backend.live(session):
                 continue
             differ = set()
-            if cap.enabled:
+            if cap.enabled and cap.strict_family_separation:
                 if t.impl_family:
                     differ.add(t.impl_family)
                 if t.review.get("family"):
@@ -245,7 +265,8 @@ class Runner:
             except Rejection:
                 continue
             env = self._env(t.id, ticket_extra={"CODIC_COMMIT": t.commit,
-                                                "CODIC_APPROVER": f"a-{t.id}"}, model=model)
+                                                "CODIC_EPOCH": str(t.lease_epoch),
+                                                "CODIC_APPROVER": f"a-{_slug(t.id)}"}, model=model)
             cmd = [sys.executable, self.bin, "approver"]
             self.intents.record(f"approve-{t.id}-{c8}", kind="approve", ticket=t.id,
                                 session=session, cmd=cmd, cwd=self.cwd, env=env)
@@ -274,15 +295,25 @@ class Runner:
             self.intents.record(f"merge-{t.id}-{c8}", kind="merge", ticket=t.id,
                                 session=f"merge-{t.id}-{c8}", cmd=["merge", t.commit],
                                 cwd=self.cwd, env={})
+            viol = self._scope_violation(t)
+            if viol:
+                try:
+                    self.c.merge_fail(f"mf-{t.id}-{c8}", t.id,
+                                      reason=f"write-scope violation: {viol}", actor=MERGE)
+                except Rejection:
+                    pass
+                continue
             if self.merge.contains(t.commit, self.target):
                 # a prior attempt already landed it (crash after integrate):
                 # reconcile to done from actual state, never re-merge blindly
                 self._complete(t.id, c8, f"merge-{t.commit}")
+                self._cleanup_worktree(t)
                 merged.append(t.id)
                 continue
             res = self.merge.integrate(t.id, t.commit, self.target)
             if res.ok and self.merge.contains(t.commit, self.target):
                 self._complete(t.id, c8, res.merge_commit)
+                self._cleanup_worktree(t)
                 merged.append(t.id)
             elif not res.ok:
                 try:
@@ -297,9 +328,53 @@ class Runner:
         except Rejection:
             pass
 
+    def _scope_violation(self, t) -> list[str]:
+        """Changed paths in the commit outside the ticket's declared scope. Only
+        real Git integration can verify this; the mock backend returns none."""
+        from .merge import GitMergeBackend
+        from . import worktree
+        if not isinstance(self.merge, GitMergeBackend):
+            return []
+        return worktree.verify_scope(self.merge.repo, t.commit,
+                                     list(t.contract.get("files", [])))
+
+    def _cleanup_worktree(self, t) -> None:
+        from .merge import GitMergeBackend
+        from . import worktree
+        if isinstance(self.merge, GitMergeBackend):
+            try:
+                worktree.remove(self.merge.repo, t.id, t.lease_epoch)
+            except Exception:  # noqa: BLE001 - cleanup is best effort
+                pass
+
+    def _plan(self) -> list[str]:
+        """Adaptive planning: launch the SAME temporary planner agent bootstrap
+        uses, only on genuine exhaustion and only once per distinct state."""
+        if self.execution != "real":
+            return []
+        state = self.c.state()
+        needs, sig = self.c.needs_planning(state)
+        if not needs or self.backend.live("planner"):
+            return []
+        cmd = [sys.executable, self.bin, "planner"]
+        env = {"CODIC_ROOT": str(self.c.f.root), "CODIC_EXECUTION": "real",
+               "CODIC_BIN": self.bin, "CODIC_CONTROL": self.control,
+               "CODIC_PLAN_SIG": sig}
+        try:
+            self.c.worker_start(f"wstart-planner-{sig[:8]}", "planner", role="planner",
+                                ticket="", kind="plan", model=None, actor=REV)
+        except Rejection:
+            return []
+        self.intents.record(f"plan-{sig[:12]}", kind="plan", ticket="", session="planner",
+                            cmd=cmd, cwd=self.cwd, env=env)
+        if self._launch("planner", cmd, env):
+            return ["planner"]
+        return []
+
     def _env(self, tid, *, ticket_extra, model=None) -> dict:
         env = {"CODIC_ROOT": str(self.c.f.root), "CODIC_TICKET": tid,
-               "CODIC_CONTROL": self.control, "CODIC_BIN": self.bin}
+               "CODIC_CONTROL": self.control, "CODIC_BIN": self.bin,
+               "CODIC_EXECUTION": self.execution}
         if model:
             env["CODIC_MODEL"] = model or ""
         env.update(ticket_extra)
@@ -309,5 +384,5 @@ class Runner:
         try:
             self.backend.launch(session, cmd, self.cwd, env)
             return True
-        except BackendError:
+        except (BackendError, ValueError):
             return False  # already live or backend refused; reconciler will settle it

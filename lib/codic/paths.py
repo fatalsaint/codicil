@@ -66,6 +66,29 @@ class Codic:
     def sessions_dir(self) -> Path:
         return self.state / "sessions"
 
+    # isolated Git worktrees, one per in-flight implementation, so parallel
+    # agents never touch each other's checkout or the integration branch.
+    @property
+    def worktrees_dir(self) -> Path:
+        return self.state / "worktrees"
+
+    # the user's repository (the `.codic` clone's parent) and its spec
+    @property
+    def repo(self) -> Path:
+        return self.root.parent
+
+    @property
+    def spec_path(self) -> Path:
+        return self.repo / "SPEC.md"
+
+    @property
+    def runner_pid_path(self) -> Path:
+        return self.state / "runner.pid"
+
+    @property
+    def runner_log_path(self) -> Path:
+        return self.state / "runner.log"
+
     # regenerable projections (never authoritative)
     @property
     def tickets_dir(self) -> Path:
@@ -87,5 +110,116 @@ class Codic:
     def ensure(self) -> None:
         for d in (self.laws_dir, self.contracts_dir, self.events_dir,
                   self.evidence_dir, self.snapshots_dir, self.intents_dir,
-                  self.sessions_dir, self.tickets_dir, self.locks_dir):
+                  self.sessions_dir, self.worktrees_dir, self.tickets_dir,
+                  self.locks_dir):
             d.mkdir(parents=True, exist_ok=True)
+
+    def write_defaults(self) -> list[str]:
+        """Scaffold editable config for a new project. Never overwrites an
+        existing file. The templates are fully commented, so an unedited file
+        parses to the safe defaults (unconfigured capacity, deny policy, no
+        objectives) and a production run fails closed rather than guessing."""
+        written: list[str] = []
+        for path, text in (
+                (self.capacity_path, CAPACITY_TEMPLATE),
+                (self.policy_path, POLICY_TEMPLATE),
+                (self.objectives_path, OBJECTIVES_TEMPLATE),
+                (self.spec_path, SPEC_TEMPLATE)):
+            if not path.exists():
+                path.write_text(text)
+                written.append(str(path))
+        return written
+
+
+CAPACITY_TEMPLATE = """\
+# capacity.toml -- worker pool, models, providers, roles, harness.
+# Fully commented: uncomment and edit. A production run (`codic boot`,
+# `codic run --backend herdr`) fails closed unless every role model has a real
+# [coding_agents.*] launcher and an `agent_model`. Tests/dev may use
+# `codic run --backend mock`.
+#
+# [pool]
+# global = 3                       # concurrent worker slots (fungible)
+#
+# [providers.opencode]
+# available = true
+# quota = "available"              # available | exhausted | unknown
+#
+# [models.impl]
+# family = "deepseek"
+# provider = "opencode"
+# cost = "free"                    # free | local | prepaid | metered | unknown
+# agent_model = "opencode-go/deepseek-v4.1-flash#low"
+# agent = "opencode"
+#
+# [roles.implementer]
+# models = ["impl"]
+# [roles.reviewer]
+# models = ["rev"]
+# independent_of = ["implementer"]
+# [roles.approver]
+# models = ["app"]
+# independent_of = ["implementer", "reviewer"]
+#
+# [integration]
+# branch = "main"
+#
+# [harness]
+# backend = "herdr"                # herdr | mock | none
+# herdr_session = "myproject"
+# workspace = "codic"
+#
+# [coding_agent]
+# default = "opencode"
+#
+# [coding_agents.opencode]
+# launch = "opencode run"          # headless; split on spaces
+# model_flag = "--model"
+# extra_args = ["--auto"]
+# herdr_kind = "opencode"
+#
+# [policy]
+# strict_family_separation = false # false only when one model family is all you have
+"""
+
+POLICY_TEMPLATE = """\
+# policy.toml -- standing authority + monetary budget (default deny).
+#
+# [authority]
+# spend_classes = ["prepaid"]      # metered classes runnable without asking
+# [amendment]
+# auto = "none"                    # none | in_scope | all
+# scope_files = ["src/*"]
+# [budget]
+# metered = "deny"                 # deny | allow
+# cap_claims = 0                   # 0 = uncapped
+"""
+
+OBJECTIVES_TEMPLATE = """\
+# objectives.toml -- objectives advanced by accepted+integrated tickets.
+#
+# [[objective]]
+# id = "ship"
+# title = "Ship the feature"
+# tickets = ["T1", "T2"]
+"""
+
+SPEC_TEMPLATE = """\
+# Project specification
+
+A temporary AI planning agent reads this file (and an optional PLAN.md) and
+proposes tickets. Keep it small and concrete.
+
+## Goal
+
+What should be built, and why.
+
+## Constraints
+
+- Language, libraries, style, non-goals.
+
+## Acceptance
+
+- Observable checks that define done.
+"""
+

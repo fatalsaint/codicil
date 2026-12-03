@@ -1,0 +1,337 @@
+# Codicil
+
+A deterministic control plane for a fleet of coding agents. You describe a
+project in `SPEC.md`; a temporary planning agent turns it into tickets; a
+transactional scheduler claims them, launches real coding agents in isolated
+Git worktrees, and moves each ticket through independent review, approval, and
+a verified Git merge. State is a durable, append-only event journal, so the
+fleet survives restarts and never depends on an orchestrator's memory.
+
+`codic` is the only operator interface. Everything below runs through it.
+
+## Requirements
+
+- Python 3.11+ (standard library only at runtime).
+- Git, with the project repository initialized and at least one commit.
+- For real agents: a coding agent CLI on `PATH` (for example `opencode`) and,
+  ideally, `herdr` for terminal panes and lifecycle. The tests and the
+  `--backend mock` mode need neither.
+
+## Install
+
+Editable install (recommended while developing):
+
+```bash
+git clone <this repo> codicil
+cd codicil
+python -m pip install -e .
+codic --version
+```
+
+Or run it in place without installing:
+
+```bash
+./bin/codic --version
+```
+
+## Quick start: a new project
+
+Run these inside the repository you want the fleet to work on.
+
+```bash
+cd /path/to/your/repo
+git init && git commit --allow-empty -m "seed"   # if not already a repo
+
+codic init --codic .codic        # writes commented config + SPEC.md
+```
+
+`codic init` creates `.codic/` (state, laws, contracts) and scaffolds:
+
+- `.codic/capacity.toml`  models, providers, roles, harness, coding agents
+- `.codic/policy.toml`    standing authority and monetary budget
+- `.codic/objectives.toml` objectives advanced by finished tickets
+- `SPEC.md`               the project specification (a starter template)
+
+It never overwrites files that already exist. Add `.codic/` to `.gitignore`.
+
+### 1. Write the specification
+
+Edit `SPEC.md`: what to build, constraints, and observable acceptance. A
+planning agent reads it and proposes tickets; keep it small and concrete.
+
+### 2. Configure a real agent
+
+Edit `.codic/capacity.toml`. Uncomment and adapt the example. The essential
+parts for real execution:
+
+```toml
+[pool]
+global = 3
+
+[providers.opencode]
+available = true
+quota = "available"          # available | exhausted | unknown
+
+[models.impl]
+family = "deepseek"
+provider = "opencode"
+cost = "free"                # free | local | prepaid | metered | unknown
+agent_model = "opencode-go/deepseek-v4.1-flash#low"
+agent = "opencode"
+
+[models.rev]
+family = "deepseek"
+provider = "opencode"
+cost = "free"
+agent_model = "opencode-go/deepseek-v4.1-flash#low"
+agent = "opencode"
+
+[models.app]
+family = "deepseek"
+provider = "opencode"
+cost = "free"
+agent_model = "opencode-go/deepseek-v4.1-flash#low"
+agent = "opencode"
+
+[roles.implementer]
+models = ["impl"]
+[roles.reviewer]
+models = ["rev"]
+independent_of = ["implementer"]
+[roles.approver]
+models = ["app"]
+independent_of = ["implementer", "reviewer"]
+
+[integration]
+branch = "main"
+
+[harness]
+backend = "herdr"            # herdr | mock | none
+herdr_session = "myproject"  # a dedicated session, not your default pane
+workspace = "codic"
+
+[coding_agent]
+default = "opencode"
+
+[coding_agents.opencode]
+launch = "opencode run"      # headless; split on spaces
+model_flag = "--model"
+extra_args = ["--auto"]
+herdr_kind = "opencode"
+
+[policy]
+strict_family_separation = false   # false only when one model family is all you have
+```
+
+`agent_model` is the upstream model string the launcher receives. `agent` (or
+`[coding_agent].default`) names the `[coding_agents.<kind>]` launcher.
+
+If you only have one model family, set `strict_family_separation = false`;
+independence is still enforced by agent identity (an agent never reviews or
+approves its own work).
+
+### 3. Bootstrap and start
+
+```bash
+codic boot --from SPEC.md --backend herdr
+```
+
+`codic boot` runs a temporary planning agent over `SPEC.md`, validates and
+applies its ticket proposals, then starts the runner in the background
+(pidfile and log under `.codic/state/`). The runner launches real agents in
+Herdr panes, each in its own worktree, and advances tickets through review,
+approval, and a Git-verified merge into `main`.
+
+Watch it:
+
+```bash
+codic status            # counts by state and admission
+codic board             # the full board
+codic events            # the authoritative journal
+codic runner status     # background runner live? pid + log path
+```
+
+Stop and restart without losing state:
+
+```bash
+codic runner stop       # stop the background runner
+codic runner status     # confirm stopped
+codic run --backend herdr   # restart in the foreground (Ctrl-C to stop)
+```
+
+Everything is rebuilt from the journal on restart; nothing lives in memory.
+
+## Configuration
+
+### capacity.toml
+
+- `[pool] global` concurrent worker slots (fungible).
+- `[providers.<name>]` `available` (bool), `quota` (`available|exhausted|unknown`),
+  optional `limit` and `spend_authorized`.
+- `[models.<name>]` `family`, `provider`, `cost`
+  (`free|local|prepaid|metered|unknown`), optional `limit`, and for real
+  execution `agent_model` and `agent`.
+- `[roles.<role>]` `models` (ordered eligible list), optional `limit`,
+  `reserved`, `independent_of`, `resources`.
+- `[integration] branch` protected branch the runner merges into.
+- `[harness] backend` (`herdr|mock|none`), `herdr_session`, `workspace`.
+- `[coding_agent] default` and `[coding_agents.<kind>]` `launch`,
+  `model_flag`, `extra_args`, `herdr_kind`.
+- `[policy] strict_family_separation` (bool).
+
+### policy.toml
+
+Standing authority and a monetary budget, separate from concurrency.
+
+```toml
+[authority]
+spend_classes = []        # metered cost classes runnable without asking
+[amendment]
+auto = "none"             # none | in_scope | all
+scope_files = ["src/*"]
+[budget]
+metered = "deny"          # deny | allow
+cap_claims = 0            # 0 = uncapped
+```
+
+Default is deny. `cost = "unknown"` is never treated as free. A metered model
+runs only if its class is granted and the budget allows it.
+
+### objectives.toml
+
+```toml
+[[objective]]
+id = "ship"
+title = "Ship the feature"
+tickets = ["T1", "T2"]
+```
+
+Objective progress is derived from tickets that are done (accepted and
+integrated); it cannot be faked by a status edit.
+
+### laws/*.md
+
+Laws are versioned Markdown with front matter. Three kinds:
+
+- `mechanical` enforced by code (currently `max_attempts`). Fails closed on an
+  unknown rule.
+- `judgment` supplied to agent prompts; reviewers cite them.
+- `authority` mechanically enforced (currently `spending_class`, which caps
+  permitted cost classes).
+
+```markdown
+---
+id: AUTH-003
+revision: 1
+kind: authority
+enforcement:
+  rule: spending_class
+  allowed: [free, local]
+---
+Do not escalate to metered capacity without approval.
+```
+
+Validate and inspect:
+
+```bash
+codic law validate my-law.md
+codic law explain AUTH-003
+codic law list
+codic law apply            # record the current law revision
+```
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `codic init` | scaffold `.codic/`, config templates, `SPEC.md` |
+| `codic boot --from SPEC.md [--plan PLAN.md] [--backend herdr]` | plan from spec, then run |
+| `codic planner` | run the planning agent on the current spec, propose, exit |
+| `codic plan --from SPEC.md [--apply]` | preview or apply planner proposals |
+| `codic run --backend herdr` | foreground runner |
+| `codic runner status|stop` | background runner control |
+| `codic start|pause|resume|drain|stop` | fleet admission |
+| `codic status` / `codic board` / `codic events` | observe |
+| `codic ticket add|show|amend|prioritize` | author and adjust work |
+| `codic claim` / `codic submit` | manual worker protocol |
+| `codic verdict` / `codic approve` / `codic merge` | verification and integration |
+| `codic requeue|hold|resume|cancel` | maintainer lifecycle |
+| `codic objectives` / `codic blockers` / `codic decisions` / `codic decide N` | progress and exceptional asks |
+| `codic resources` / `codic resource drain|resume` | external resources |
+| `codic law list|apply|history|validate|explain` | laws |
+| `codic policy [show|validate]` | authority and budget |
+| `codic reconcile --backend herdr` | classify external sessions against the journal |
+| `codic doctor` | one-shot recovery report |
+| `codic migrate --from EXPORT [--apply]` | explicit V1 to V2 migration |
+
+## How a ticket moves
+
+```
+proposed -> implementing -> review_ready -> approval_ready -> merge_ready -> merging -> done
+```
+
+- A claim reserves a worker slot and pins the contract, model, and lease epoch.
+- The implementer works in an isolated worktree, on a `codic/<ticket>-e<epoch>`
+  branch. The harness commits and records a content-addressed evidence digest.
+- Review and approval are bound to the exact commit, contract, and evidence. A
+  changed contract or commit invalidates a stale verdict.
+- Before merge, the changed paths are checked against the ticket's declared
+  `files`; a change outside scope fails closed.
+- Merge is serialized and verified against real Git history before a ticket is
+  marked done.
+
+An agent never reviews or approves its own work; the controller refuses it by
+identity. When `strict_family_separation` is on, the reviewer and approver model
+families must also differ.
+
+## Real agents and failure modes
+
+Real execution is fail-closed. `codic run --backend herdr` and `codic boot`
+refuse to start if any role model lacks `agent_model` or a launcher; they never
+silently fall back to mock workers or a mock merge. The `mock` backend exists
+for tests and offline demos only and must be selected explicitly.
+
+The agent driver passes each role its skill (`codicil-v2/skills/<role>.md`) and
+the applicable laws, then records the outcome through the same CLI the mock
+worker uses. Mechanical laws are enforced by the controller, never by the model.
+
+## State layout
+
+```
+.codic/
+  capacity.toml  policy.toml  objectives.toml
+  laws/            versioned law documents
+  contracts/       immutable ticket contracts
+  state/
+    events/        authoritative append-only journal (one JSON per seq)
+    evidence/      content-addressed evidence
+    worktrees/     isolated per-ticket Git worktrees (gitignored with .codic)
+    tickets/       regenerated projections
+    BOARD.md       regenerated board
+```
+
+`state/events` is the only truth. `BOARD.md` and `state/tickets` are
+regenerated; editing them is not a transition.
+
+## Development
+
+```bash
+python -m pytest -q        # or: python tests/test_mN.py
+```
+
+The suite runs against the deterministic mock backend (real journal, locking,
+leases, and recovery; simulated agents and merge). `--backend mock` is the only
+way to get simulated execution.
+
+## Limitations
+
+- Single writer on one host and one filesystem; the lock is an advisory `flock`.
+- Codicil is cooperative, not a sandbox. Role authority and fencing stop a
+  confused agent, not a hostile process with shell access.
+- `git worktree` and the merge are serialized; very large monorepos will feel
+  the per-ticket worktree cost.
+- The optional TUI is not implemented; the CLI is the interface.
+
+## License
+
+MIT. See `LICENSE`.

@@ -69,6 +69,18 @@ class Controller:
     def state(self) -> model.State:
         return model.replay(self.journal.read())
 
+    def reload_config(self) -> None:
+        """Re-read capacity.toml and policy.toml from disk (live config).
+
+        Scheduling preferences apply prospectively: existing leases and
+        reservations are untouched; only future claims, model selection and
+        authority checks use the new values. A malformed edit raises and the
+        caller keeps the last good config in force (fail closed, never partial).
+        Laws and objectives are already re-read per operation."""
+        cap = capacity_mod.Capacity.load(self.f.capacity_path)
+        pol = policy_mod.Policy.load(self.f.policy_path)
+        self.capacity, self.policy = cap, pol
+
     # -- transaction core --------------------------------------------------
     def _transact(self, op_id: str, etype: str, ticket: str | None,
                   actor: dict, build) -> Outcome:
@@ -163,6 +175,14 @@ class Controller:
                 ok, why = self.capacity.admit(t.role, sel_model, res, usage)
                 if not ok:
                     raise Rejection(f"capacity: {why}")
+            # authority laws are enforced mechanically, separate from policy:
+            # a spending_class authority law caps which cost classes may run.
+            if sel_model:
+                auth = laws.authority_spend_classes(laws.load(self.f.laws_dir))
+                cost = self.capacity.model_cost(sel_model)
+                if auth is not None and cost != "free" and cost not in auth:
+                    raise Rejection(f"authority law: cost class {cost!r} not permitted "
+                                    f"(allowed {sorted(auth)})")
             # monetary authority + budget, separate from concurrency and quota:
             # a metered model needs standing spend authority and budget headroom.
             if self.capacity.enabled and sel_model and self.capacity.is_metered(sel_model):
@@ -615,6 +635,10 @@ class Controller:
                 tid = str(a["id"])
                 if tid in state.tickets:
                     raise Rejection(f"proposal adds existing ticket {tid}")
+                if self.capacity.enabled and a.get("role") not in self.capacity.roles:
+                    raise Rejection(
+                        f"proposal ticket {tid} has unknown role {a.get('role')!r} "
+                        f"(configured: {sorted(self.capacity.roles)})")
                 files = list(a.get("files", []))
                 dep_ids = [str(d) for d in a.get("deps", [])]
                 eligibility.check_deps(state, [d for d in dep_ids if d not in add_ids])

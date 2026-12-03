@@ -76,6 +76,8 @@ class Capacity:
     resources: dict = field(default_factory=dict)
     integration_branch: str = "main"
     harness: dict = field(default_factory=dict)
+    coding_agents: dict = field(default_factory=dict)
+    coding_agent_default: str = ""
     strict_family_separation: bool = True
     pairings: list = field(default_factory=list)
 
@@ -101,6 +103,8 @@ class Capacity:
         cap.resources = {r: dict(v) for r, v in raw.get("resources", {}).items()}
         cap.integration_branch = raw.get("integration", {}).get("branch", "main")
         cap.harness = dict(raw.get("harness", {}))
+        cap.coding_agents = {k: dict(v) for k, v in raw.get("coding_agents", {}).items()}
+        cap.coding_agent_default = str(raw.get("coding_agent", {}).get("default", ""))
         cap.strict_family_separation = bool(
             raw.get("policy", {}).get("strict_family_separation", True))
         cap.pairings = [dict(x) for x in raw.get("pairings", [])]
@@ -132,6 +136,33 @@ class Capacity:
 
     def provider_of(self, model: str) -> str | None:
         return self.models.get(model, {}).get("provider")
+
+    # -- real coding-agent mapping (V1 [coding_agents]/[agents] vocabulary) ---
+    def agent_model(self, model: str) -> str | None:
+        """The upstream model string a real launcher receives for this logical
+        model (e.g. 'opencode-go/deepseek-v4.1-flash#low'). None means the
+        deployment did not bind a real agent model to this logical model."""
+        return self.models.get(model, {}).get("agent_model")
+
+    def agent_kind(self, model: str) -> str:
+        """Which [coding_agents.<kind>] launcher runs this logical model."""
+        mc = self.models.get(model, {})
+        return str(mc.get("agent") or self.coding_agent_default or "")
+
+    def coding_agent(self, kind: str) -> dict:
+        return dict(self.coding_agents.get(kind, {}))
+
+    def real_agent_ready(self) -> bool:
+        """True only when every role model can be launched by a configured
+        real agent launcher (launch + agent_model). A production run must
+        fail closed rather than silently fall back to mock workers."""
+        for name in self.models:
+            if not self.agent_model(name):
+                return False
+            kind = self.agent_kind(name)
+            if not kind or not self.coding_agent(kind).get("launch"):
+                return False
+        return bool(self.models) and bool(self.coding_agents)
 
     def model_cost(self, model: str) -> str:
         """Declared cost class for monetary authority/budget, separate from

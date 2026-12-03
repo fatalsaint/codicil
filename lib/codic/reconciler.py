@@ -96,6 +96,27 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             else:
                 report["stale_terminated"].append(name)
 
+    # 1b. close panes for tracked sessions whose process is gone and whose
+    #     ticket has already moved on (settled). A launch window (pane created,
+    #     process not yet in the foreground) is not settled, so this never
+    #     kills a worker that is merely starting.
+    for name in sorted(set(backend.list_sessions()) - live):
+        intent = intents.get(name)
+        if not intent:
+            continue
+        tid = intent.get("ticket")
+        t = state.get(tid) if tid else None
+        kind = intent.get("kind")
+        settled = (
+            (kind == "worker" and (t is None or t.status != "implementing"))
+            or (kind == "review" and (t is None or t.status != "review_ready"))
+            or (kind == "approve" and (t is None or t.status != "approval_ready"))
+            or (kind == "plan" and t is None)
+        )
+        if settled:
+            backend.terminate(name)
+            report["settled"].append(name)
+
     # 2. expire leases that have no live worker and whose deadline has passed.
     for t in sorted(state.tickets.values(), key=lambda x: int(x.id) if x.id.isdigit() else 0):
         if t.status != "implementing":

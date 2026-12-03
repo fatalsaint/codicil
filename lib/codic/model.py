@@ -65,6 +65,9 @@ class Ticket:
     def projection(self) -> dict:
         return {
             "id": self.id, "title": self.title, "role": self.role,
+            "question": self.contract.get("question", ""),
+            "acceptance": self.contract.get("acceptance", ""),
+            "files": list(self.contract.get("files", [])),
             "priority": self.priority, "status": self.status, "held": self.held,
             "deps": list(self.deps), "lease_epoch": self.lease_epoch,
             "leased_to": self.leased_to, "attempts": self.attempts,

@@ -15,6 +15,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import signal
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -44,7 +48,12 @@ def _emit(out: Outcome) -> int:
 # -- commands --------------------------------------------------------------
 def cmd_init(f: Codic, a) -> int:
     f.ensure()
+    written = f.write_defaults()
     print(f"initialized {f.root}")
+    for p in written:
+        print(f"  wrote {p}")
+    print("next: edit capacity.toml (models, roles, [coding_agents]), then "
+          "`codic boot --from SPEC.md`")
     return 0
 
 
@@ -59,9 +68,17 @@ def cmd_ticket_add(f: Codic, a) -> int:
 
 def cmd_ticket_amend(f: Codic, a) -> int:
     c = Controller(f)
-    return _emit(c.amend_ticket(_op(a), a.id, question=a.question,
-                                acceptance=a.accept, files=a.file,
-                                deps=a.blocked_by, priority=a.priority, actor=MAINT))
+    q, acc, files, deps, prio = a.question, a.accept, a.file, a.blocked_by, a.priority
+    af = getattr(a, "amend_file", "")
+    if af:
+        data = _parse_amend_doc(Path(af).read_text())
+        q = data.get("question", q)
+        acc = data.get("acceptance", acc)
+        files = data.get("files", files)
+        deps = data.get("deps", deps)
+        prio = data.get("priority", prio)
+    return _emit(c.amend_ticket(_op(a), a.id, question=q, acceptance=acc,
+                                files=files, deps=deps, priority=prio, actor=MAINT))
 
 
 def cmd_ticket_priority(f: Codic, a) -> int:
@@ -137,27 +154,79 @@ def cmd_reconcile(f: Codic, a) -> int:
 
 def cmd_run(f: Codic, a) -> int:
     from . import backend as backend_mod
+    from .merge import GitMergeBackend, MockMergeBackend
     from .runner import Runner
     c = Controller(f, lease_ttl_secs=a.lease_ttl)
-    r = Runner(c, backend_mod.get_backend(a.backend, f), control=a.control,
-               cwd=a.cwd, max_workers=a.max_workers)
+    backend_name = a.backend or str(c.capacity.harness.get("backend", ""))
+    if backend_name not in ("mock", "herdr", "none"):
+        print("run: no backend configured; pass --backend or set [harness].backend",
+              file=sys.stderr)
+        return 2
+    if backend_name == "herdr":
+        if not c.capacity.real_agent_ready():
+            print("run: [harness].backend=herdr but no real coding agent is configured "
+                  "(every model needs agent_model and a [coding_agents.<kind>].launch); "
+                  "refusing to fall back to mock", file=sys.stderr)
+            return 2
+        be = backend_mod.get_backend("herdr", f)
+        if getattr(be, "name", "") != "herdr":
+            print("run: herdr is not available in PATH", file=sys.stderr)
+            return 2
+        merge = GitMergeBackend(f.repo)
+    else:
+        be = backend_mod.get_backend(backend_name, f)
+        merge = MockMergeBackend(f.sessions_dir / "refs")
+    r = Runner(c, be, control=a.control, cwd=a.cwd or str(f.repo),
+               max_workers=a.max_workers, merge_backend=merge)
     r.run(interval=a.interval, max_ticks=a.max_ticks)
     return 0
 
 
+def _exec_mode() -> str:
+    return os.environ.get("CODIC_EXECUTION", "")
+
+
+def _agent_env(f: Codic) -> None:
+    """Set the env the agent driver reads when it runs in-process (planner)."""
+    os.environ["CODIC_ROOT"] = str(f.root)
+    os.environ.setdefault("CODIC_BIN", shutil.which("codic") or str(Path(sys.argv[0]).resolve()))
+
+
 def cmd_worker(f: Codic, a) -> int:
-    from .mock_worker import run_worker
-    return run_worker()
+    mode = _exec_mode()
+    if mode == "real":
+        from .agent_worker import run_worker
+        return run_worker()
+    if mode == "mock":
+        from .mock_worker import run_worker
+        return run_worker()
+    print("worker: CODIC_EXECUTION is unset; workers are launched by `codic run`/`codic boot`",
+          file=sys.stderr)
+    return 2
 
 
 def cmd_reviewer(f: Codic, a) -> int:
-    from .mock_worker import run_reviewer
-    return run_reviewer()
+    mode = _exec_mode()
+    if mode == "real":
+        from .agent_worker import run_reviewer
+        return run_reviewer()
+    if mode == "mock":
+        from .mock_worker import run_reviewer
+        return run_reviewer()
+    print("reviewer: CODIC_EXECUTION is unset", file=sys.stderr)
+    return 2
 
 
 def cmd_approver(f: Codic, a) -> int:
-    from .mock_worker import run_approver
-    return run_approver()
+    mode = _exec_mode()
+    if mode == "real":
+        from .agent_worker import run_approver
+        return run_approver()
+    if mode == "mock":
+        from .mock_worker import run_approver
+        return run_approver()
+    print("approver: CODIC_EXECUTION is unset", file=sys.stderr)
+    return 2
 
 
 def cmd_verdict(f: Codic, a) -> int:
@@ -196,6 +265,9 @@ def cmd_hold(f: Codic, a) -> int:
 
 
 def cmd_resume(f: Codic, a) -> int:
+    # `codic resume` (no id) resumes the fleet; `codic resume <id>` the ticket.
+    if not getattr(a, "id", None):
+        return _emit(Controller(f).fleet_control(_op(a), admission="running", actor=MAINT))
     return _emit(Controller(f).resume(_op(a), a.id, actor=MAINT))
 
 
@@ -264,12 +336,20 @@ def cmd_resource(f: Codic, a) -> int:
 
 def cmd_policy(f: Codic, a) -> int:
     from . import policy as policy_mod
-    p = policy_mod.Policy.load(f.policy_path)
-    print(json.dumps({"authority": {"spend_classes": p.spend_classes,
-                                    "auto_amend": p.auto_amend,
-                                    "scope_files": p.scope_files},
-                      "budget": {"metered": p.metered, "cap_claims": p.cap_claims}},
-                     sort_keys=True))
+    action = getattr(a, "action", "show") or "show"
+    try:
+        p = policy_mod.Policy.load(f.policy_path)
+    except Exception as e:  # noqa: BLE001
+        print(json.dumps({"valid": False, "error": str(e)}, sort_keys=True))
+        return 1
+    summary = {"authority": {"spend_classes": p.spend_classes,
+                             "auto_amend": p.auto_amend,
+                             "scope_files": p.scope_files},
+               "budget": {"metered": p.metered, "cap_claims": p.cap_claims}}
+    if action == "validate":
+        print(json.dumps({"valid": True, **summary}, sort_keys=True))
+        return 0
+    print(json.dumps(summary, sort_keys=True))
     return 0
 
 
@@ -296,6 +376,19 @@ def cmd_plan(f: Codic, a) -> int:
     from . import objectives as obj_mod, planning
     c = Controller(f)
     actor = {"role": a.role, "id": a.actor_id or "planner"}
+    if getattr(a, "from_", None):
+        from .agent_worker import plan_from_spec
+        try:
+            _agent_env(f)
+            data = plan_from_spec([Path(p) for p in a.from_], f.repo)
+        except SystemExit as e:
+            print(f"plan: {e}", file=sys.stderr)
+            return 2
+        if not getattr(a, "apply", False):
+            print(json.dumps({"proposals": data}, sort_keys=True))
+            return 0
+        return _emit(c.propose(_op(a), adds=data.get("add", []),
+                               amends=data.get("amend", []), actor=MAINT))
     if a.action == "apply":
         raw = Path(a.file).read_text() if a.file else sys.stdin.read()
         data = json.loads(raw)
@@ -317,6 +410,194 @@ def cmd_plan(f: Codic, a) -> int:
             return 0
         return _emit(c.plan_trigger(_op(a), sig=sig, actor=actor))
     return 2
+
+
+_ADMISSION = {"start": "running", "pause": "paused", "resume": "running",
+              "drain": "draining", "stop": "stopped"}
+
+
+def cmd_admission(f: Codic, a) -> int:
+    """Top-level fleet verbs (SPEC 3): start/pause/resume/drain/stop."""
+    a.action = a.admission
+    return cmd_fleet(f, _map_admission(a))
+
+
+def cmd_boot(f: Codic, a) -> int:
+    """Bootstrap from SPEC.md via a temporary planning agent, then launch the
+    autonomous runner in the background (detached, with a pidfile and log)."""
+    from .agent_worker import plan_from_spec
+    f.ensure()
+    f.write_defaults()
+    c = Controller(f)
+    specs = [Path(p) for p in (getattr(a, "from_", None) or [])] or [f.spec_path]
+    if getattr(a, "plan", ""):
+        specs.append(Path(a.plan))
+    specs = [p for p in specs if p.exists()]
+    if not specs:
+        print("boot: no SPEC.md found (pass --from)", file=sys.stderr)
+        return 2
+    try:
+        _agent_env(f)
+        data = plan_from_spec(specs, f.repo)
+    except SystemExit as e:
+        print(f"boot: {e}", file=sys.stderr)
+        return 2
+    adds, amends = data.get("add") or [], data.get("amend") or []
+    try:
+        out = c.propose(_op(a), adds=adds, amends=amends, actor=MAINT)
+        print(json.dumps({"booted": out.result}, sort_keys=True))
+    except Rejection as e:
+        print(json.dumps({"booted": False, "reason": str(e)}, sort_keys=True))
+    if getattr(a, "no_run", False):
+        return 0
+    backend = getattr(a, "backend", "") or str(c.capacity.harness.get("backend", ""))
+    if backend not in ("mock", "herdr", "none"):
+        print("boot: no backend; pass --backend or set [harness].backend", file=sys.stderr)
+        return 2
+    if backend == "herdr" and not c.capacity.real_agent_ready():
+        print("boot: herdr requires a configured real coding agent; refusing mock fallback",
+              file=sys.stderr)
+        return 2
+    binp = (os.environ.get("CODIC_BIN") or shutil.which("codic")
+            or str(Path(sys.argv[0]).resolve()))
+    f.runner_log_path.parent.mkdir(parents=True, exist_ok=True)
+    log = open(f.runner_log_path, "ab")
+    argv = [sys.executable, binp, "--codic", str(f.root), "run",
+            "--backend", backend, "--cwd", str(f.repo)]
+    proc = subprocess.Popen(argv, stdout=log, stderr=log,
+                            start_new_session=True, cwd=str(f.repo))
+    f.runner_pid_path.write_text(f"{proc.pid}\n")
+    print(json.dumps({"runner_pid": proc.pid, "log": str(f.runner_log_path)}, sort_keys=True))
+    return 0
+
+
+def cmd_planner(f: Codic, a) -> int:
+    """Adaptive/bootstrap planner entry point: the same temporary planning agent
+    as `codic boot`, applied under standing authority, then the exhaustion
+    trigger is recorded and the planner slot released."""
+    from .agent_worker import plan_from_spec
+    c = Controller(f)
+    specs = [p for p in (f.spec_path, f.repo / "PLAN.md") if Path(p).exists()]
+    if not specs:
+        print("planner: no SPEC.md", file=sys.stderr)
+        return 2
+    try:
+        _agent_env(f)
+        data = plan_from_spec(specs, f.repo)
+    except SystemExit as e:
+        print(f"planner: {e}", file=sys.stderr)
+        return 2
+    adds, amends = data.get("add") or [], data.get("amend") or []
+    actor = {"role": "planner", "id": "planner"}
+    if adds or amends:
+        try:
+            out = c.propose(f"planner-{uuid.uuid4().hex[:8]}", adds=adds, amends=amends,
+                            actor=actor)
+            print(json.dumps({"proposed": out.result}, sort_keys=True))
+        except Rejection as e:
+            print(json.dumps({"proposed": False, "reason": str(e)}, sort_keys=True))
+    sig = os.environ.get("CODIC_PLAN_SIG", "")
+    if sig:
+        try:
+            c.plan_trigger(f"plan-ack-{sig[:12]}", sig=sig, actor=actor)
+        except Rejection:
+            pass
+    try:
+        c.worker_end(f"wend-planner-{uuid.uuid4().hex[:8]}", "planner", actor=actor)
+    except Rejection:
+        pass
+    return 0
+
+
+def cmd_decisions(f: Codic, a) -> int:
+    return cmd_blockers(f, a)
+
+
+def cmd_decide(f: Codic, a) -> int:
+    """Resolve an exceptional decision by index (see `codic decisions`). Safe
+    mechanical resolutions act; others print the required operator action."""
+    from . import blockers, objectives as obj_mod
+    c = Controller(f)
+    st = c.state()
+    bl = blockers.compute(st, capacity=c.capacity, policy=c.policy,
+                          laws_list=laws.load(f.laws_dir),
+                          objectives_declared=obj_mod.load(f.objectives_path))
+    if a.index < 0 or a.index >= len(bl):
+        print(f"no decision {a.index} (have {len(bl)})", file=sys.stderr)
+        return 1
+    b = bl[a.index]
+    if b["kind"] == "resource_quarantine":
+        return _emit(c.resource_resume(_op(a), b["subject"].split(" ", 1)[1], actor=MAINT))
+    if b["kind"] == "quarantine":
+        return _emit(c.resume(_op(a), b["subject"].split(" ", 1)[1], actor=MAINT))
+    print(json.dumps({"decision": b, "action": b["action"]}, sort_keys=True))
+    return 0
+
+
+def cmd_runner(f: Codic, a) -> int:
+    """Background runner control (see `codic boot`)."""
+    pidp = f.runner_pid_path
+    if a.action == "status":
+        pid = int(pidp.read_text().strip()) if pidp.exists() else None
+        alive = False
+        if pid:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except OSError:
+                alive = False
+        print(json.dumps({"running": alive, "pid": pid, "log": str(f.runner_log_path)}))
+        return 0
+    if a.action == "stop":
+        if not pidp.exists():
+            print(json.dumps({"stopped": False, "reason": "no pidfile"}))
+            return 0
+        pid = int(pidp.read_text().strip())
+        try:
+            os.kill(pid, signal.SIGTERM)
+            print(json.dumps({"stopped": pid}))
+        except OSError as e:
+            print(json.dumps({"stopped": False, "error": str(e)}))
+        pidp.unlink(missing_ok=True)
+        return 0
+    return 2
+
+
+PRIORITY_NAMES = {"low": 0, "normal": 50, "high": 100, "urgent": 200}
+
+
+def cmd_ticket_prioritize(f: Codic, a) -> int:
+    level = a.level.lower()
+    if level in PRIORITY_NAMES:
+        priority = PRIORITY_NAMES[level]
+    else:
+        try:
+            priority = int(level)
+        except ValueError:
+            print(f"priority {a.level!r}: use low|normal|high|urgent or an integer",
+                  file=sys.stderr)
+            return 2
+    return _emit(Controller(f).set_priority(_op(a), a.id, priority=priority, actor=MAINT))
+
+
+def _parse_amend_doc(text: str) -> dict:
+    """Parse an amendment file: JSON, or simple `key: value` lines."""
+    if text.lstrip().startswith("{"):
+        return json.loads(text)
+    data: dict = {}
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip(), v.strip()
+        if k in ("files", "deps"):
+            data[k] = [x.strip() for x in v.strip("[]").split(",") if x.strip()]
+        elif k == "priority":
+            data[k] = int(v)
+        else:
+            data[k] = v
+    return data
 
 
 def cmd_law_history(f: Codic, a) -> int:
@@ -365,6 +646,21 @@ def cmd_law(f: Codic, a) -> int:
         digest = contracts.digest({"laws": sorted(l["id"] for l in loaded)})
         return _emit(Controller(f).apply_law(_op(a), law_rev=rev, digest=digest,
                                              actor=MAINT, laws_summary=laws.summary(loaded)))
+    if a.action == "validate":
+        try:
+            laws.load_file(Path(a.target))
+        except Exception as e:  # noqa: BLE001
+            print(json.dumps({"valid": False, "error": str(e)}, sort_keys=True))
+            return 1
+        print(json.dumps({"valid": True, "file": a.target}, sort_keys=True))
+        return 0
+    if a.action == "explain":
+        for law in laws.load(f.laws_dir):
+            if law["id"] == a.target:
+                print(json.dumps(law, sort_keys=True))
+                return 0
+        print(f"no law {a.target}", file=sys.stderr)
+        return 1
     return 2
 
 
@@ -410,17 +706,25 @@ def build_parser() -> argparse.ArgumentParser:
     tam = t.add_parser("amend"); mut(tam)
     tam.add_argument("id"); tam.add_argument("--question"); tam.add_argument("--accept")
     tam.add_argument("--file", action="append"); tam.add_argument("--blocked-by", action="append")
+    tam.add_argument("--amend-file", dest="amend_file", default="")
     tam.add_argument("--priority", type=int); tam.set_defaults(fn=cmd_ticket_amend)
     tp = t.add_parser("priority"); mut(tp)
     tp.add_argument("id"); tp.add_argument("priority", type=int)
     tp.set_defaults(fn=cmd_ticket_priority)
+    tpr = t.add_parser("prioritize"); mut(tpr)
+    tpr.add_argument("id"); tpr.add_argument("level")
+    tpr.set_defaults(fn=cmd_ticket_prioritize)
     ts = t.add_parser("show"); ts.add_argument("id"); ts.set_defaults(fn=cmd_ticket_show)
     tm = t.add_parser("move"); tm.add_argument("id"); tm.add_argument("state")
     tm.set_defaults(fn=cmd_ticket_move)
 
     for name, fn in (("requeue", cmd_requeue), ("hold", cmd_hold),
                      ("resume", cmd_resume), ("cancel", cmd_cancel)):
-        sp = sub.add_parser(name); mut(sp); sp.add_argument("id")
+        sp = sub.add_parser(name); mut(sp)
+        if name == "resume":
+            sp.add_argument("id", nargs="?")
+        else:
+            sp.add_argument("id")
         if name in ("requeue", "hold", "cancel"):
             sp.add_argument("--reason", required=True)
         sp.set_defaults(fn=fn)
@@ -461,7 +765,7 @@ def build_parser() -> argparse.ArgumentParser:
     rc.set_defaults(fn=cmd_reconcile)
 
     rn = sub.add_parser("run")
-    rn.add_argument("--backend", default="mock", choices=["mock", "herdr", "none"])
+    rn.add_argument("--backend", default="", choices=["mock", "herdr", "none"])
     rn.add_argument("--control", default=""); rn.add_argument("--cwd", default="")
     rn.add_argument("--max-workers", type=int, default=3)
     rn.add_argument("--interval", type=float, default=1.0)
@@ -497,19 +801,44 @@ def build_parser() -> argparse.ArgumentParser:
     rs = sub.add_parser("resources"); rs.set_defaults(fn=cmd_resources)
     rc = sub.add_parser("resource"); rc.add_argument("action", choices=["drain", "resume"])
     rc.add_argument("name"); mut(rc); rc.set_defaults(fn=cmd_resource)
-    po = sub.add_parser("policy"); po.set_defaults(fn=cmd_policy)
+    po = sub.add_parser("policy")
+    po.add_argument("action", nargs="?", default="show", choices=["show", "validate", "apply"])
+    po.set_defaults(fn=cmd_policy)
     ob = sub.add_parser("objectives"); ob.set_defaults(fn=cmd_objectives)
     bl = sub.add_parser("blockers"); bl.set_defaults(fn=cmd_blockers)
-    pl = sub.add_parser("plan"); pl.add_argument("action", choices=["apply", "status", "trigger"])
+    pl = sub.add_parser("plan")
+    pl.add_argument("action", nargs="?", default="",
+                    choices=["apply", "status", "trigger"])
     pl.add_argument("--file", default=""); pl.add_argument("--role", default="planner")
+    pl.add_argument("--from", dest="from_", action="append")
+    pl.add_argument("--apply", action="store_true")
     pl.add_argument("--actor-id", default=""); mut(pl); pl.set_defaults(fn=cmd_plan)
     mg2 = sub.add_parser("migrate"); mg2.add_argument("--from", dest="from_path", required=True)
     mg2.add_argument("--apply", action="store_true"); mut(mg2); mg2.set_defaults(fn=cmd_migrate)
     ev = sub.add_parser("events"); ev.add_argument("--limit", type=int, default=0)
     ev.set_defaults(fn=cmd_events)
 
-    lw = sub.add_parser("law"); lw.add_argument("action", choices=["list", "apply", "history"])
+    lw = sub.add_parser("law")
+    lw.add_argument("action", choices=["list", "apply", "history", "validate", "explain"])
+    lw.add_argument("target", nargs="?", default="")
     mut(lw); lw.set_defaults(fn=cmd_law)
+
+    bt = sub.add_parser("boot"); mut(bt)
+    bt.add_argument("--from", dest="from_", action="append")
+    bt.add_argument("--plan", default="")
+    bt.add_argument("--backend", default="", choices=["mock", "herdr", "none"])
+    bt.add_argument("--no-run", dest="no_run", action="store_true")
+    bt.set_defaults(fn=cmd_boot)
+
+    pn = sub.add_parser("planner"); pn.set_defaults(fn=cmd_planner)
+    dcs = sub.add_parser("decisions"); dcs.set_defaults(fn=cmd_decisions)
+    dcd = sub.add_parser("decide"); mut(dcd); dcd.add_argument("index", type=int)
+    dcd.set_defaults(fn=cmd_decide)
+    rnr = sub.add_parser("runner"); rnr.add_argument("action", choices=["status", "stop"])
+    rnr.set_defaults(fn=cmd_runner)
+    for name in ("start", "pause", "drain", "stop"):
+        sp = sub.add_parser(name); mut(sp)
+        sp.set_defaults(fn=cmd_admission, admission=name)
 
     dc = sub.add_parser("doctor"); dc.add_argument("--now", default="")
     dc.add_argument("--lease-ttl", type=int, default=3600); dc.set_defaults(fn=cmd_doctor)
