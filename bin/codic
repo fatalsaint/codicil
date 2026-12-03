@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""codic — Codicil V2 entrypoint. Runs from the .codic clone."""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
+
+from codic.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

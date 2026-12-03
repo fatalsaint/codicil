@@ -1,0 +1,278 @@
+"""codic.controller — the deterministic control plane.
+
+One transaction = one logical transition. Every mutation runs under the
+single-writer lock: replay the journal to current State, validate the
+transition against that State (admission, eligibility, fencing, mechanical
+laws), commit exactly one event durably, then regenerate the projections.
+CLI commands and the M1 runner both call these methods, so there is exactly
+one implementation of scheduling, admission and state transition.
+
+Idempotency: each call carries a caller-supplied `op_id` that identifies an
+INTENT. A retry of the same intent (same op_id) returns the recorded result
+and writes nothing new. A genuinely new execution of an identical command
+carries a new op_id and is applied. This is what lets a caller that crashed
+before its acknowledgement retry safely without double-applying.
+
+Fencing: a claim mints a monotonically increasing lease epoch per ticket.
+Submit and attempt-fail must present the current epoch; a stale worker whose
+lease was expired or requeued presents an old epoch and is refused.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from . import contracts, eligibility, laws, model, projections
+from .events import make
+from .fs import now_utc, single_writer
+from .journal import Journal
+from .paths import Codic
+
+UTC = "%Y-%m-%dT%H:%M:%SZ"
+
+
+class Rejection(Exception):
+    """A validated refusal: no event is written."""
+
+
+class Outcome:
+    def __init__(self, result: dict, deduped: bool, seq: int | None):
+        self.result = result
+        self.deduped = deduped
+        self.seq = seq
+
+    def __repr__(self) -> str:
+        return f"Outcome(result={self.result}, deduped={self.deduped}, seq={self.seq})"
+
+
+def _parse(ts: str) -> datetime:
+    return datetime.strptime(ts, UTC).replace(tzinfo=timezone.utc)
+
+
+class Controller:
+    def __init__(self, f: Codic, lease_ttl_secs: int = 3600):
+        self.f = f
+        self.journal = Journal(f.events_dir)
+        self.lease_ttl = lease_ttl_secs
+
+    # -- read-only ---------------------------------------------------------
+    def state(self) -> model.State:
+        return model.replay(self.journal.read())
+
+    # -- transaction core --------------------------------------------------
+    def _transact(self, op_id: str, etype: str, ticket: str | None,
+                  actor: dict, build) -> Outcome:
+        if not op_id:
+            raise Rejection("every mutation needs an op_id (intent identity)")
+        with single_writer(self.f.writer_lock):
+            state = model.replay(self.journal.read())
+            if op_id in state.op_results:
+                return Outcome(state.op_results[op_id], True, None)
+            payload, result = build(state)
+            ev = make(etype, op_id=op_id, actor=actor, ticket=ticket,
+                      payload=payload, at=now_utc(), seq=self.journal.next_seq(),
+                      result=result)
+            self.journal.append(ev)
+            model.apply(state, ev)
+            projections.render(self.f, state)
+            return Outcome(result, False, ev.seq)
+
+    # -- planning ----------------------------------------------------------
+    def add_ticket(self, op_id, tid, *, title, role, question, acceptance,
+                   files, deps, priority, actor) -> Outcome:
+        contract = {"question": question, "acceptance": acceptance,
+                    "files": list(files), "role": role}
+
+        def build(state: model.State):
+            if str(tid) in state.tickets:
+                raise Rejection(f"ticket {tid} already exists")
+            dep_ids = [str(d) for d in deps]
+            eligibility.check_deps(state, dep_ids)
+            digest = contracts.store(self.f.contracts_dir, str(tid), contract)
+            payload = {"contract": contract, "deps": dep_ids, "priority": int(priority),
+                       "role": role, "title": title}
+            result = {"ticket": str(tid), "status": "proposed", "contract_digest": digest}
+            return payload, result
+        return self._transact(op_id, "ticket.add", str(tid), actor, build)
+
+    # -- worker pull / submit ---------------------------------------------
+    def claim(self, op_id, tid, *, worker, actor) -> Outcome:
+        def build(state: model.State):
+            if state.admission != "running":
+                raise Rejection(f"admission is {state.admission}; no new claims")
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            eligibility.assert_acyclic(state, str(tid))
+            if t.held:
+                raise Rejection(f"ticket {tid} is held")
+            if not model.deps_done(state, t):
+                missing = [d for d in t.deps
+                           if state.get(d) is None or state.get(d).status != "done"]
+                raise Rejection(f"ticket {tid} blocked on {', '.join(map(str, missing))}")
+            if t.status != "proposed":
+                raise Rejection(f"ticket {tid} is {t.status}, not claimable")
+            cap = laws.max_attempts(laws.load(self.f.laws_dir))
+            if cap is not None and t.attempts >= cap:
+                raise Rejection(
+                    f"ticket {tid} has {t.attempts} attempts, at the max_attempts law "
+                    f"limit of {cap}; failing closed — needs a maintainer decision")
+            epoch = t.lease_epoch + 1
+            payload = {"worker": worker, "lease_epoch": epoch,
+                       "contract_digest": t.contract_digest, "law_rev": state.law_rev}
+            result = {"ticket": str(tid), "lease_epoch": epoch,
+                      "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,
+                      "attempts": t.attempts + 1}
+            return payload, result
+        return self._transact(op_id, "ticket.claim", str(tid), actor, build)
+
+    def submit(self, op_id, tid, *, worker, lease_epoch, commit, evidence, actor) -> Outcome:
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if t.pinned_contract is None:
+                raise Rejection(f"ticket {tid} has no pinned contract")
+            payload = {"worker": worker, "lease_epoch": int(lease_epoch),
+                       "commit": commit, "evidence": evidence,
+                       "contract_digest": t.pinned_contract}
+            return payload, {"ticket": str(tid), "status": "review_ready", "commit": commit}
+        return self._transact(op_id, "ticket.submit", str(tid), actor, build)
+
+    def attempt_fail(self, op_id, tid, *, worker, lease_epoch, reason, actor) -> Outcome:
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            payload = {"worker": worker, "lease_epoch": int(lease_epoch), "reason": reason}
+            return payload, {"ticket": str(tid), "status": "proposed",
+                             "lease_epoch": t.lease_epoch + 1}
+        return self._transact(op_id, "attempt.fail", str(tid), actor, build)
+
+    # -- verification / integration ---------------------------------------
+    def verdict(self, op_id, tid, *, reviewer, decision, findings, review_of, actor) -> Outcome:
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            if t.status != "review_ready":
+                raise Rejection(f"ticket {tid} is {t.status}, not review_ready")
+            if review_of != t.commit:
+                raise Rejection(f"verdict is bound to {review_of!r} but the submitted "
+                                f"commit is {t.commit!r}; review the exact revision")
+            payload = {"reviewer": reviewer, "decision": decision,
+                       "findings": list(findings or []), "review_of": review_of,
+                       "contract_digest": t.pinned_contract}
+            status = "approved" if decision == "accept" else "proposed"
+            return payload, {"ticket": str(tid), "status": status}
+        return self._transact(op_id, "verdict.record", str(tid), actor, build)
+
+    def integrate(self, op_id, tid, *, commit, evidence, actor) -> Outcome:
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            if t.status != "approved":
+                raise Rejection(f"ticket {tid} is {t.status}, not approved")
+            if commit != t.commit:
+                raise Rejection(f"cannot integrate {commit!r}; approved commit is {t.commit!r}")
+            payload = {"commit": commit, "evidence": evidence}
+            return payload, {"ticket": str(tid), "status": "done", "commit": commit}
+        return self._transact(op_id, "ticket.integrate", str(tid), actor, build)
+
+    # -- maintainer lifecycle ---------------------------------------------
+    def requeue(self, op_id, tid, *, reason, actor) -> Outcome:
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status not in ("implementing", "review_ready"):
+                raise Rejection(f"ticket {tid} is {t.status}; nothing to requeue")
+            return {"reason": reason}, {"ticket": str(tid), "status": "proposed",
+                                        "lease_epoch": t.lease_epoch + 1}
+        return self._transact(op_id, "ticket.requeue", str(tid), actor, build)
+
+    def hold(self, op_id, tid, *, reason, actor) -> Outcome:
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status in ("done", "cancelled"):
+                raise Rejection(f"ticket {tid} is {t.status}; cannot hold")
+            return {"reason": reason}, {"ticket": str(tid), "held": True}
+        return self._transact(op_id, "ticket.hold", str(tid), actor, build)
+
+    def resume(self, op_id, tid, *, actor) -> Outcome:
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if not t.held:
+                raise Rejection(f"ticket {tid} is not held")
+            return {}, {"ticket": str(tid), "held": False}
+        return self._transact(op_id, "ticket.resume", str(tid), actor, build)
+
+    def cancel(self, op_id, tid, *, reason, actor) -> Outcome:
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status == "done":
+                raise Rejection(f"ticket {tid} is done; cannot cancel")
+            return {"reason": reason}, {"ticket": str(tid), "status": "cancelled"}
+        return self._transact(op_id, "ticket.cancel", str(tid), actor, build)
+
+    # -- policy / fleet ----------------------------------------------------
+    def apply_law(self, op_id, *, law_rev, digest, actor) -> Outcome:
+        def build(state: model.State):
+            if int(law_rev) <= state.law_rev:
+                raise Rejection(f"law revision {law_rev} is not newer than {state.law_rev}")
+            return {"law_rev": int(law_rev), "digest": digest}, {"law_rev": int(law_rev)}
+        return self._transact(op_id, "law.apply", None, actor, build)
+
+    def fleet_control(self, op_id, *, admission, actor) -> Outcome:
+        def build(state: model.State):
+            return {"admission": admission}, {"admission": admission}
+        return self._transact(op_id, "fleet.control", None, actor, build)
+
+    def lease_expire(self, op_id, tid, *, lease_epoch, actor) -> Outcome:
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status != "implementing":
+                raise Rejection(f"ticket {tid} is {t.status}; no lease to expire")
+            if t.lease_epoch != int(lease_epoch):
+                raise Rejection(f"lease already superseded on ticket {tid}")
+            return {"lease_epoch": int(lease_epoch)}, {"ticket": str(tid),
+                    "status": "proposed", "lease_epoch": t.lease_epoch + 1}
+        return self._transact(op_id, "lease.expire", str(tid), actor, build)
+
+    # -- reconciliation ----------------------------------------------------
+    def reconcile(self, *, now: str | None = None, actor=None) -> dict:
+        """Restart-safe reconciliation of the resources M0 owns: the journal
+        and worker leases. Replays (fail closed on a gap), expires leases
+        whose recorded time is older than the TTL using a deterministic op_id
+        so it is idempotent, and reports projection drift. External resources
+        (Herdr sessions, git, devices) are reconciled in their own milestones
+        with the same intent-before-action discipline."""
+        actor = actor or {"role": "controller", "id": "reconcile"}
+        now_dt = _parse(now) if now else datetime.now(timezone.utc)
+        state = self.state()
+        expired: list[str] = []
+        for t in state.tickets.values():
+            if t.status == "implementing" and t.updated_at:
+                age = (now_dt - _parse(t.updated_at)).total_seconds()
+                if age > self.lease_ttl:
+                    op_id = f"lease-expire-{t.id}-{t.lease_epoch}"
+                    try:
+                        out = self.lease_expire(op_id, t.id, lease_epoch=t.lease_epoch, actor=actor)
+                    except Rejection:
+                        continue  # superseded by a concurrent transition; nothing to do
+                    if not out.deduped:
+                        expired.append(t.id)
+        drift = projections.verify(self.f, self.state())
+        return {"seq": self.state().seq, "expired_leases": expired, "projection_drift": drift}
+
+    # -- helpers -----------------------------------------------------------
+    def _need(self, state: model.State, tid) -> model.Ticket:
+        t = state.get(tid)
+        if t is None:
+            raise Rejection(f"no ticket {tid}")
+        return t
+
+    def _fence(self, state: model.State, tid, worker, lease_epoch) -> model.Ticket:
+        t = self._need(state, tid)
+        if t.status != "implementing":
+            raise Rejection(f"ticket {tid} is {t.status}; not accepting a submission")
+        if t.lease_epoch != int(lease_epoch):
+            raise Rejection(f"stale lease: presented epoch {lease_epoch}, current is "
+                            f"{t.lease_epoch}; this worker's lease was superseded")
+        if t.leased_to != worker:
+            raise Rejection(f"ticket {tid} is leased to {t.leased_to!r}, not {worker!r}")
+        return t

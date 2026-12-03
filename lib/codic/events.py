@@ -1,0 +1,115 @@
+"""codic.events — the versioned, typed event journal schema.
+
+Every operational mutation is one atomic logical transition expressed as a
+single event. The envelope is fixed; the payload is validated per type
+against a declared field spec. Unknown schema versions, unknown event types,
+and unknown or missing payload fields are rejected on read (fail closed): a
+controller must never silently apply an event it does not understand.
+
+Events carry a recorded `at` timestamp. Reducers consume that recorded time;
+they never consult the wall clock during replay, so replay is deterministic.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+SCHEMA_VERSION = 1
+
+# Envelope keys present on every event.
+ENVELOPE = ("v", "seq", "op_id", "type", "at", "actor", "ticket", "payload", "result")
+
+# Per-type payload spec: field -> required? . A type not listed here is
+# unknown and rejected. This is the allowlisted schema; there is no general
+# policy language and no free-form event.
+PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
+    "ticket.add":       {"contract": True, "deps": False, "priority": False,
+                         "role": True, "title": True},
+    "ticket.claim":     {"worker": True, "lease_epoch": True, "contract_digest": True,
+                         "law_rev": True},
+    "ticket.submit":    {"worker": True, "lease_epoch": True, "commit": True,
+                         "evidence": True, "contract_digest": True},
+    "verdict.record":   {"reviewer": True, "decision": True, "findings": False,
+                         "review_of": True, "contract_digest": True},
+    "ticket.integrate": {"commit": True, "evidence": False},
+    "ticket.requeue":   {"reason": True},
+    "ticket.hold":      {"reason": True},
+    "ticket.resume":    {},
+    "ticket.cancel":    {"reason": True},
+    "attempt.fail":     {"worker": True, "lease_epoch": True, "reason": True},
+    "lease.expire":     {"lease_epoch": True},
+    "law.apply":        {"law_rev": True, "digest": True},
+    "fleet.control":    {"admission": True},
+}
+
+ACTOR_ROLES = ("maintainer", "controller", "implementer", "reviewer",
+               "approver", "architect", "planner", "supervisor")
+
+ADMISSIONS = ("running", "paused", "draining", "stopped")
+
+
+class EventError(Exception):
+    pass
+
+
+@dataclass
+class Event:
+    v: int
+    seq: int
+    op_id: str
+    type: str
+    at: str
+    actor: dict
+    ticket: str | None
+    payload: dict
+    result: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {"v": self.v, "seq": self.seq, "op_id": self.op_id, "type": self.type,
+                "at": self.at, "actor": self.actor, "ticket": self.ticket,
+                "payload": self.payload, "result": self.result}
+
+    @staticmethod
+    def from_dict(obj: dict) -> "Event":
+        if not isinstance(obj, dict):
+            raise EventError(f"event is not an object: {obj!r}")
+        missing = [k for k in ENVELOPE if k not in obj]
+        if missing:
+            raise EventError(f"event missing envelope keys {missing}")
+        extra = [k for k in obj if k not in ENVELOPE]
+        if extra:
+            raise EventError(f"event has unknown envelope keys {extra}")
+        if obj["v"] != SCHEMA_VERSION:
+            raise EventError(f"unsupported schema version {obj['v']!r} (want {SCHEMA_VERSION})")
+        etype = obj["type"]
+        if etype not in PAYLOAD_SPEC:
+            raise EventError(f"unknown event type {etype!r}")
+        actor = obj["actor"]
+        if not isinstance(actor, dict) or actor.get("role") not in ACTOR_ROLES:
+            raise EventError(f"event actor invalid: {actor!r}")
+        payload = obj["payload"]
+        if not isinstance(payload, dict):
+            raise EventError(f"event payload not an object: {payload!r}")
+        spec = PAYLOAD_SPEC[etype]
+        for req, required in spec.items():
+            if required and req not in payload:
+                raise EventError(f"{etype} payload missing required field {req!r}")
+        unknown = [k for k in payload if k not in spec]
+        if unknown:
+            raise EventError(f"{etype} payload has unknown fields {unknown}")
+        if etype == "fleet.control" and payload.get("admission") not in ADMISSIONS:
+            raise EventError(f"fleet.control admission must be one of {ADMISSIONS}")
+        if etype == "verdict.record" and payload.get("decision") not in ("accept", "reject"):
+            raise EventError("verdict.record decision must be accept or reject")
+        return Event(v=obj["v"], seq=obj["seq"], op_id=str(obj["op_id"]), type=etype,
+                     at=obj["at"], actor=actor, ticket=obj["ticket"],
+                     payload=payload, result=obj["result"] or {})
+
+
+def make(etype: str, *, op_id: str, actor: dict, ticket: str | None,
+         payload: dict, at: str, seq: int = 0, result: dict | None = None) -> Event:
+    """Build and validate an event before it is committed."""
+    ev = Event(v=SCHEMA_VERSION, seq=seq, op_id=op_id, type=etype, at=at,
+               actor=actor, ticket=ticket, payload=payload, result=result or {})
+    # Round-trip through from_dict to enforce the schema at write time too.
+    return Event.from_dict(ev.to_dict())

@@ -1,0 +1,40 @@
+"""codic.contracts — immutable contract identity.
+
+A ticket contract (question, acceptance, files, deps, role) is content-
+addressed by a canonical-JSON sha256. The digest is the identity a claim
+pins and a verdict binds to; the contract body is stored once, immutably,
+under contracts/<id>/<digest>.json and referenced by that digest. Evidence
+is likewise referenced by digest, never by mutable path.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from .fs import sha256_bytes
+
+# Fields that define the contract a worker is held to. Changing any of these
+# changes the digest, which invalidates pinned claims and prior verdicts.
+CONTRACT_KEYS = ("question", "acceptance", "files", "role")
+
+
+def canonical(contract: dict) -> str:
+    proj = {}
+    for k in CONTRACT_KEYS:
+        v = contract.get(k)
+        proj[k] = sorted(v) if isinstance(v, list) else v
+    return json.dumps(proj, sort_keys=True, separators=(",", ":"))
+
+
+def digest(contract: dict) -> str:
+    return sha256_bytes(canonical(contract).encode())
+
+
+def store(root_contracts: Path, ticket_id: str, contract: dict) -> str:
+    """Persist the contract body immutably; return its digest."""
+    d = digest(contract)
+    path = root_contracts / str(ticket_id) / f"{d}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text(json.dumps(contract, sort_keys=True, indent=1) + "\n")
+    return d

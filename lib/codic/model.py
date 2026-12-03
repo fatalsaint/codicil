@@ -1,0 +1,174 @@
+"""codic.model — in-memory state and the deterministic reducer.
+
+The journal is the truth; this module turns an ordered event list into the
+current State. The reducer is a pure fold: given the same events it always
+produces the same State. It reads the recorded `at` on each event and never
+calls the clock, so replay after a restart is byte-identical to the original
+run. Eligibility (ready vs blocked) is derived here, never stored, so a
+projection can never disagree with the journal about what is claimable.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from . import contracts
+from .events import Event
+
+# Lifecycle stages (stored). `held` is an orthogonal flag; `blocked` and
+# `ready` are derived, not stored.
+STAGES = ("proposed", "implementing", "review_ready", "approved", "done", "cancelled")
+
+
+@dataclass
+class Ticket:
+    id: str
+    title: str
+    role: str
+    priority: int
+    contract: dict
+    contract_digest: str
+    deps: list = field(default_factory=list)
+    status: str = "proposed"
+    held: bool = False
+    lease_epoch: int = 0
+    leased_to: str | None = None
+    attempts: int = 0
+    findings: list = field(default_factory=list)
+    commit: str | None = None
+    evidence: str | None = None
+    pinned_contract: str | None = None
+    pinned_law: int | None = None
+    created_at: str = ""
+    updated_at: str = ""
+    created_seq: int = 0
+
+    def projection(self) -> dict:
+        return {
+            "id": self.id, "title": self.title, "role": self.role,
+            "priority": self.priority, "status": self.status, "held": self.held,
+            "deps": list(self.deps), "lease_epoch": self.lease_epoch,
+            "leased_to": self.leased_to, "attempts": self.attempts,
+            "contract_digest": self.contract_digest, "commit": self.commit,
+            "evidence": self.evidence, "pinned_contract": self.pinned_contract,
+            "pinned_law": self.pinned_law, "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass
+class State:
+    tickets: dict = field(default_factory=dict)   # id -> Ticket
+    law_rev: int = 0
+    admission: str = "running"
+    seq: int = 0
+    op_results: dict = field(default_factory=dict)  # op_id -> recorded result
+
+    def get(self, tid: str) -> Ticket | None:
+        return self.tickets.get(str(tid))
+
+
+def deps_done(state: State, t: Ticket) -> bool:
+    return all(state.tickets.get(str(d)) is not None
+               and state.tickets[str(d)].status == "done" for d in t.deps)
+
+
+def is_ready(state: State, t: Ticket) -> bool:
+    """Claimable: proposed, not held, not cancelled, all deps integrated."""
+    return (t.status == "proposed" and not t.held and deps_done(state, t))
+
+
+def is_blocked(state: State, t: Ticket) -> bool:
+    return t.status == "proposed" and not t.held and not deps_done(state, t)
+
+
+def apply(state: State, ev: Event) -> State:
+    """Apply one event. Assumes the controller already validated the
+    transition; the reducer records the effect deterministically."""
+    p = ev.payload
+    at = ev.at
+    if ev.type == "ticket.add":
+        cid = str(ev.ticket)
+        c = p["contract"]
+        state.tickets[cid] = Ticket(
+            id=cid, title=p["title"], role=p["role"], priority=int(p.get("priority", 0)),
+            contract=c, contract_digest=contracts.digest(c), deps=list(p.get("deps", [])),
+            status="proposed", created_at=at, updated_at=at, created_seq=ev.seq)
+    elif ev.type == "ticket.claim":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "implementing"
+        t.lease_epoch = int(p["lease_epoch"])
+        t.leased_to = p["worker"]
+        t.pinned_contract = p["contract_digest"]
+        t.pinned_law = int(p["law_rev"])
+        t.attempts += 1
+        t.updated_at = at
+    elif ev.type == "ticket.submit":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "review_ready"
+        t.commit = p["commit"]
+        t.evidence = p["evidence"]
+        t.leased_to = None
+        t.updated_at = at
+    elif ev.type == "verdict.record":
+        t = state.tickets[str(ev.ticket)]
+        if p["decision"] == "accept":
+            t.status = "approved"
+        else:
+            t.status = "proposed"
+            t.findings = list(p.get("findings", []))
+            t.lease_epoch += 1        # fence the rejected attempt
+            t.leased_to = None
+        t.updated_at = at
+    elif ev.type == "ticket.integrate":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "done"
+        t.commit = p["commit"]
+        if p.get("evidence"):
+            t.evidence = p["evidence"]
+        t.updated_at = at
+    elif ev.type == "ticket.requeue":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "proposed"
+        t.lease_epoch += 1
+        t.leased_to = None
+        t.updated_at = at
+    elif ev.type == "ticket.hold":
+        state.tickets[str(ev.ticket)].held = True
+        state.tickets[str(ev.ticket)].updated_at = at
+    elif ev.type == "ticket.resume":
+        state.tickets[str(ev.ticket)].held = False
+        state.tickets[str(ev.ticket)].updated_at = at
+    elif ev.type == "ticket.cancel":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "cancelled"
+        t.leased_to = None
+        t.updated_at = at
+    elif ev.type == "attempt.fail":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "proposed"
+        t.lease_epoch += 1
+        t.leased_to = None
+        t.updated_at = at
+    elif ev.type == "lease.expire":
+        t = state.tickets[str(ev.ticket)]
+        if t.status == "implementing" and t.lease_epoch == int(p["lease_epoch"]):
+            t.status = "proposed"
+            t.lease_epoch += 1
+            t.leased_to = None
+            t.updated_at = at
+    elif ev.type == "law.apply":
+        state.law_rev = int(p["law_rev"])
+    elif ev.type == "fleet.control":
+        state.admission = p["admission"]
+    else:  # events.from_dict already rejects unknown types; belt and braces
+        raise ValueError(f"reducer: unhandled event type {ev.type}")
+    state.op_results[ev.op_id] = ev.result
+    state.seq = max(state.seq, ev.seq)
+    return state
+
+
+def replay(events: list[Event]) -> State:
+    state = State()
+    for ev in events:
+        apply(state, ev)
+    return state
