@@ -373,7 +373,7 @@ class Runner:
                 except Rejection:
                     pass
             self.agents.stop(name)
-            if kind in ("review", "approve") and ".codic-review" in str(clone):
+            if kind in ("review", "approve") and "/.codic/state/reviews/" in str(clone):
                 from . import worktree
                 worktree.cleanup(clone)
             acts.append(name)

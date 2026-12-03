@@ -8,7 +8,8 @@ observed. A plain clone has its own `.git` and is treated as an independent
 project.
 
 The clone lives under `.codic/state/worktrees/` (gitignored with the rest of
-`.codic`). The worker commits there and fetches the commit into the main
+`.codic`), entirely inside Codicil's own root. The worker commits there and
+fetches the commit into the main
 repository before submitting, so the controller can verify changed paths and
 the merge backend can integrate it. The ticket's declared ``files`` are
 enforced mechanically against the commit's changed paths: a change outside
@@ -32,11 +33,10 @@ def branch_for(ticket: str, epoch: int) -> str:
 
 
 def path_for(repo: Path, ticket: str, epoch: int) -> Path:
-    """A sibling of the repository, not inside it: a coding agent resolves a
-    clone nested under the main project back to the outer repository root and
-    edits the wrong tree (observed), so the clone must live outside it."""
+    """Inside Codicil's own root: ``<repo>/.codic/state/worktrees`` (gitignored).
+    The clone has its own ``.git`` and is treated as an independent project."""
     repo = Path(repo)
-    return repo.parent / f".{repo.name}.codic-worktrees" / f"{ticket}-e{epoch}"
+    return repo / ".codic" / "state" / "worktrees" / f"{ticket}-e{epoch}"
 
 
 def ensure(repo: Path, ticket: str, epoch: int, base: str) -> Path:
@@ -102,9 +102,9 @@ def remove(repo: Path, ticket: str, epoch: int) -> None:
 
 
 def review_path(repo: Path, tag: str) -> Path:
-    """Directory of a reviewer/approver clone (outside the repository)."""
+    """Directory of a reviewer/approver clone inside Codicil's own root."""
     repo = Path(repo)
-    return repo.parent / f".{repo.name}.codic-review" / tag
+    return repo / ".codic" / "state" / "reviews" / tag
 
 
 def checkout_at(repo: Path, tag: str, commit: str) -> Path:
