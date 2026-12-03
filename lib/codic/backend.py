@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -152,24 +153,30 @@ class MockBackend(Backend):
 class HerdrBackend(Backend):
     """Adapter over the `herdr` CLI for the real fleet demonstration.
 
-    Targeting rule (the whole point): an agent is ALWAYS launched into an
-    explicit pane inside a dedicated Codicil workspace, never into whatever
-    pane happens to be focused. Herdr places an agent in the focused pane when
-    no target is given, so a runner that omits `--pane` drops agents into the
-    operator's active workspace — the exact failure this backend prevents.
+    Workers are one-shot commands (the same `codic worker` / `reviewer` /
+    `approver` the mock backend runs), executed inside an EXPLICIT Herdr pane
+    in a dedicated Codicil workspace — never the focused pane. Herdr places a
+    command in the focused pane when no target is given, which is exactly how
+    an agent ends up in the operator's active workspace; this backend always
+    names the pane it created and never steals focus.
 
     Flow per launch: find-or-create the named workspace (no focus steal) ->
-    create a tab in THAT workspace with the agent's cwd and env (no focus) ->
-    `agent start --kind --pane <that pane>`. Liveness is Herdr's own agent
-    lifecycle state; termination stops only agents we started.
+    create a tab in THAT workspace with the worker's cwd and env (no focus) ->
+    `pane run <that pane> <command>`. Liveness is the pane's foreground
+    process: a worker is live while the pane's foreground pid differs from its
+    shell pid; when it exits the shell returns to the prompt and the session is
+    reported dead. name->pane is persisted so a runner restart reconciles the
+    real panes it started, and termination closes only panes we created.
     """
     name = "herdr"
 
-    def __init__(self, session: str = "", workspace: str = "codic", kind: str = "omp"):
+    def __init__(self, session: str = "", workspace: str = "codic", track_dir=None):
         self.session = session
         self.workspace = workspace or "codic"
-        self.kind = kind or "omp"
         self._ws_id: str | None = None
+        self.track = Path(track_dir) if track_dir else None
+        if self.track:
+            self.track.mkdir(parents=True, exist_ok=True)
 
     def available(self) -> bool:
         return shutil.which("herdr") is not None
@@ -195,26 +202,38 @@ class HerdrBackend(Backend):
     def _result(data: dict) -> dict:
         return data.get("result", data) if isinstance(data, dict) else {}
 
-    def _agents(self) -> dict:
-        cp = self._run(["agent", "list"], timeout=30)
-        if cp.returncode != 0:
-            return {}
+    # -- name -> pane tracking (survives a runner restart) -----------------
+    def _rec(self, name: str):
+        return self.track / f"{name}.json" if self.track else None
+
+    def _pane_of(self, name: str) -> str | None:
+        rec = self._rec(name)
+        if not rec:
+            return None
         try:
-            data = json.loads(cp.stdout)
-        except (json.JSONDecodeError, ValueError):
-            return {}
-        agents = self._result(data).get("agents", data) if isinstance(data, dict) else data
-        out = {}
-        for a in agents if isinstance(agents, list) else []:
-            if isinstance(a, dict) and "name" in a:
-                out[a["name"]] = a.get("state", a.get("status", "unknown"))
-        return out
+            return json.loads(rec.read_text()).get("pane")
+        except (FileNotFoundError, ValueError):
+            return None
 
     def list_sessions(self) -> list[str]:
-        return sorted(self._agents())
+        if not self.track:
+            return []
+        return sorted(p.stem for p in self.track.glob("*.json"))
 
     def live(self, name: str) -> bool:
-        return self._agents().get(name) not in (None, "stopped", "exited", "dead")
+        pane = self._pane_of(name)
+        if not pane:
+            return False
+        cp = self._run(["pane", "process-info", "--pane", pane], timeout=30)
+        if cp.returncode != 0:
+            return False
+        try:
+            info = self._result(json.loads(cp.stdout)).get("process_info", {})
+        except (json.JSONDecodeError, ValueError):
+            return False
+        shell = info.get("shell_pid")
+        # live iff a foreground process other than the shell is running
+        return any(p.get("pid") != shell for p in info.get("foreground_processes", []))
 
     def _find_workspace(self) -> str | None:
         data = self._json(["workspace", "list"], timeout=30)
@@ -256,30 +275,29 @@ class HerdrBackend(Backend):
     def launch(self, name: str, cmd: list[str], cwd: str, env: dict | None = None) -> dict:
         validate_name(name)
         if self.live(name):
-            raise BackendError(f"herdr agent {name!r} is already live")
+            raise BackendError(f"herdr session {name!r} is already live")
         pane = self._new_pane(cwd, env)
-        args = ["agent", "start", name, "--kind", self.kind, "--pane", pane]
-        if cmd:
-            args += ["--", *cmd]
-        cp = self._run(args, timeout=180)
+        line = " ".join(shlex.quote(x) for x in cmd)
+        cp = self._run(["pane", "run", pane, line], timeout=60)
         if cp.returncode != 0:
-            # the pane exists but the agent did not come up: close what we made
+            # the pane exists but the command did not start: close what we made
             self._run(["pane", "close", pane], timeout=30)
-            raise BackendError(f"herdr agent start failed: {(cp.stderr or cp.stdout).strip()}")
+            raise BackendError(f"herdr pane run failed: {(cp.stderr or cp.stdout).strip()}")
+        rec = self._rec(name)
+        if rec:
+            rec.write_text(json.dumps({"pane": pane, "workspace": self._ws_id}))
         return {"name": name, "pane": pane, "workspace": self._ws_id}
 
-    def prompt(self, name: str, text: str, *, timeout_ms: int = 120000) -> dict:
-        """Deliver work to a running agent and wait for it to settle."""
-        return self._json(["agent", "prompt", name, text, "--wait",
-                           "--timeout", str(timeout_ms)], timeout=timeout_ms / 1000 + 30)
-
-    def read(self, name: str, lines: int = 120) -> str:
-        cp = self._run(["agent", "read", name, "--source", "recent-unwrapped",
-                        "--lines", str(lines)], timeout=60)
-        return cp.stdout if cp.returncode == 0 else (cp.stderr or "")
-
     def terminate(self, name: str) -> None:
-        self._run(["agent", "stop", name], timeout=60)
+        pane = self._pane_of(name)
+        if pane:
+            self._run(["pane", "close", pane], timeout=30)
+        rec = self._rec(name)
+        if rec:
+            try:
+                rec.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def get_backend(name: str, f) -> Backend:
@@ -294,6 +312,6 @@ def get_backend(name: str, f) -> Backend:
             harness = {}
         be = HerdrBackend(session=str(harness.get("herdr_session", "")),
                           workspace=str(harness.get("workspace", "codic")),
-                          kind=str(harness.get("kind", "omp")))
+                          track_dir=f.sessions_dir / "herdr")
         return be if be.available() else NoneBackend()
     return NoneBackend()
