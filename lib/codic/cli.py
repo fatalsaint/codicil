@@ -328,6 +328,24 @@ def cmd_law_history(f: Codic, a) -> int:
     return 0
 
 
+def cmd_migrate(f: Codic, a) -> int:
+    from . import migration
+    from .fs import sha256_bytes
+    c = Controller(f)
+    export = migration.load_export(Path(a.from_path))
+    adds, report = migration.plan(c.state(), export)
+    if not a.apply:
+        print(json.dumps({"dry_run": True, "report": report, "adds": adds}, sort_keys=True))
+        return 0
+    if not adds:
+        print(json.dumps({"applied": False, "reason": "nothing importable", "report": report}))
+        return 0
+    op = _op(a) or ("migrate-" + sha256_bytes(
+        json.dumps(sorted(x["id"] for x in adds)).encode()).hexdigest()[:16])
+    out = c.propose(op, adds=adds, amends=[], actor=MAINT)
+    return _emit(out)
+
+
 def cmd_events(f: Codic, a) -> int:
     for ev in Journal(f.events_dir).read():
         print(json.dumps(ev.to_dict(), sort_keys=True))
@@ -351,11 +369,21 @@ def cmd_law(f: Codic, a) -> int:
 
 
 def cmd_doctor(f: Codic, a) -> int:
+    from . import blockers, objectives as obj_mod
     try:
-        report = Controller(f, lease_ttl_secs=a.lease_ttl).reconcile(now=a.now)
+        c = Controller(f, lease_ttl_secs=a.lease_ttl)
+        report = c.reconcile(now=a.now)
     except JournalError as e:
         print(f"journal unrecoverable: {e}", file=sys.stderr)
         return 1
+    st = c.state()
+    report["blockers"] = blockers.compute(
+        st, capacity=c.capacity, policy=c.policy, laws_list=laws.load(f.laws_dir),
+        objectives_declared=obj_mod.load(f.objectives_path))
+    report["objectives"] = obj_mod.report(st, obj_mod.load(f.objectives_path))
+    report["needs_planning"], _ = c.needs_planning(st)
+    report["resources_quarantined"] = sorted(
+        n for n, e in st.resource_ledger.items() if e.get("phase") == "quarantined")
     print(json.dumps(report, sort_keys=True))
     return 1 if report["projection_drift"] else 0
 
@@ -475,6 +503,8 @@ def build_parser() -> argparse.ArgumentParser:
     pl = sub.add_parser("plan"); pl.add_argument("action", choices=["apply", "status", "trigger"])
     pl.add_argument("--file", default=""); pl.add_argument("--role", default="planner")
     pl.add_argument("--actor-id", default=""); mut(pl); pl.set_defaults(fn=cmd_plan)
+    mg2 = sub.add_parser("migrate"); mg2.add_argument("--from", dest="from_path", required=True)
+    mg2.add_argument("--apply", action="store_true"); mut(mg2); mg2.set_defaults(fn=cmd_migrate)
     ev = sub.add_parser("events"); ev.add_argument("--limit", type=int, default=0)
     ev.set_defaults(fn=cmd_events)
 
