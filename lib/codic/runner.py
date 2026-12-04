@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -1068,6 +1069,12 @@ sys.exit(0 if ok else 1)
         env = env or {}
         tid = t.id
         commit = t.commit or str(env.get("commit", ""))
+        # The review/approval op must be unique per reviewed EVIDENCE, not
+        # just per commit: a re-review after the submission evidence changed
+        # is a new decision. A commit-only op id replayed the old "duplicate
+        # of prior op" result and the new verdict was never journalled (T24).
+        ev12 = re.sub(r"[^A-Za-z0-9]", "", str(t.evidence or ""))[:12]
+        evs = f"-{ev12}" if ev12 else ""
         if kind == "worker":
             return (f"{py} {binp} --codic {root} attempt-fail {tid} "
                     f"--worker {name} --epoch {epoch} "
@@ -1078,13 +1085,13 @@ sys.exit(0 if ok else 1)
                     f"--reviewer {name} --commit {commit} "
                     f"--model {env.get('model', '')} "
                     f"--finding \"<your findings>\" "
-                    f"--op verdict-{tid}-{commit[:8]}")
+                    f"--op verdict-{tid}-{commit[:8]}{evs}")
         if kind == "approve":
             return (f"{py} {binp} --codic {root} approve {tid} accept|reject "
                     f"--approver {name} --commit {commit} "
                     f"--model {env.get('model', '')} "
                     f"--finding \"<your findings>\" "
-                    f"--op approve-{tid}-{commit[:8]}")
+                    f"--op approve-{tid}-{commit[:8]}{evs}")
         if kind == "acceptance":
             worker = str(env.get("worker") or f"w-{_slug(tid)}")
             return (f"{py} {binp} --codic {root} accept {tid} "
