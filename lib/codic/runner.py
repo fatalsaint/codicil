@@ -609,7 +609,16 @@ sys.exit(0 if ok else 1)
         removed before the controller commits."""
         real = self.c.capacity.agent_model(model)
         if real:
-            (Path(cwd) / "opencode.json").write_text(json.dumps({"model": real}))
+            name, _, variant = real.partition("#")
+            cfg: dict = {"model": name}
+            if variant:
+                # The interactive OpenCode TUI ignores the `#variant` suffix
+                # on the top-level model string for some models and silently
+                # records the model default (Sol#high ran medium). The
+                # agent-scoped entry is what the TUI honors; keep the plain
+                # model at top level so headless paths are unaffected.
+                cfg["agent"] = {"build": {"model": name, "variant": variant}}
+            (Path(cwd) / "opencode.json").write_text(json.dumps(cfg))
 
     def _schedule_native(self) -> list[str]:
         from . import agent_worker, worktree
