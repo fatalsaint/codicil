@@ -77,11 +77,18 @@ def commit_all(wt: Path, message: str) -> str | None:
     return head(wt)
 
 
-def fetch_into(repo: Path, wt: Path, ticket: str, epoch: int) -> bool:
-    """Fetch the ticket branch from the clone into the main repo so the commit
-    object exists there before verification, submission, and merge."""
-    r = _git(repo, "fetch", "--quiet", str(wt), branch_for(ticket, epoch))
-    return r.returncode == 0
+def fetch_into(repo: Path, wt: Path, sha: str) -> bool:
+    """Fetch the clone's actual HEAD into the main repo, then verify the
+    submitted commit exists there. A branch name reconstructed from ticket
+    and epoch can differ from what the clone actually has checked out; HEAD
+    is the content the agent produced. The presence check is the contract:
+    the controller must resolve the commit before `ticket.submit` — a sha
+    the main repo has never seen turns the next repair's worktree into a
+    claim/fail loop (issue #140)."""
+    r = _git(repo, "fetch", "--quiet", str(wt), "HEAD")
+    if r.returncode != 0:
+        return False
+    return _git(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
 
 def changed_paths(repo: Path, commit: str, base: str = "") -> list[str]:

@@ -86,7 +86,7 @@ def operational(state, *, capacity, policy, laws_list, objectives_declared) -> l
 
 
 def compute(state, *, capacity, policy, laws_list, objectives_declared,
-            worker_orphans=None) -> list[dict]:
+            worker_orphans=None, launch_failures=None) -> list[dict]:
     """Actionable human decisions only, deduplicated by stable id."""
     out: list[dict] = []
     report = objectives.report(state, objectives_declared)
@@ -119,6 +119,25 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                 actions=[{"label": "check the attempt worktree, then requeue",
                           "command": f"codic requeue {t.id}"}],
                 seed={"lease_epoch": t.lease_epoch}))
+        lf = (launch_failures or {}).get(t.id)
+        if lf and int(lf.get("count") or 0) >= model.LAUNCH_LIMIT \
+                and t.status == "proposed":
+            # Issue #140: the environment cannot start an agent for this
+            # ticket (broken base commit, clone/checkout failure). Claims are
+            # paused; attempts stop burning until a human repairs the cause.
+            out.append(_condition(
+                "launch_blocked", f"ticket {t.id}", "high",
+                f"{int(lf['count'])} consecutive launch failures; claims "
+                f"paused: {lf.get('reason', '')}",
+                tickets=[t.id],
+                evidence={"consecutive": int(lf["count"]),
+                          "last_error": lf.get("reason", ""),
+                          "at": lf.get("at", ""),
+                          "lease_epoch": t.lease_epoch},
+                actions=[{"label": "repair the launch cause, then clear the "
+                                   "counter",
+                          "command": f"codic launch clear {t.id}"}],
+                seed={"at": lf.get("at", "")}))
         if cap is not None and t.repairs >= cap and t.status == "proposed":
             out.append(_condition(
                 "repair_limit", f"ticket {t.id}", "high",
