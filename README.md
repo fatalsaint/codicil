@@ -119,12 +119,34 @@ model_flag = "--model"
 extra_args = ["--auto"]
 herdr_kind = "opencode"
 
+# --- or use OMP (oh-my-pi) ---
+# [coding_agents.omp]
+# launch = "omp -p"
+# model_flag = "--model"
+# extra_args = ["--auto-approve", "--allow-home", "--thinking", "low"]
+# herdr_kind = "omp"
+# cli_model = true        # pass the role model on the CLI
+# submit_enter = true     # OMP needs an explicit Enter after the prompt
+
 [policy]
 strict_family_separation = false   # false only when one model family is all you have
 ```
 
 `agent_model` is the upstream model string the launcher receives. `agent` (or
 `[coding_agent].default`) names the `[coding_agents.<kind>]` launcher.
+
+Two launcher behaviors differ by agent:
+
+- `cli_model = true` passes `--model <agent_model>` on the CLI (OMP). Without
+  it, Codicil writes a per-clone `opencode.json` and the agent reads the model
+  from the project (opencode).
+- `submit_enter = true` sends Enter after `agent prompt` (OMP does not start
+  the turn from the newline in the prompt text; opencode does).
+
+Native completion is signalled by files in the agent's own clone:
+`.codic/DONE` for an implementer and `.codic/decision` for a reviewer or
+approver. Those files are inside the clone, so they never enter the commit.
+opencode also finalizes on its `done` status and `DECISION:` text.
 
 If you only have one model family, set `strict_family_separation = false`;
 independence is still enforced by agent identity (an agent never reviews or
@@ -136,11 +158,12 @@ approves its own work).
 codic boot --from SPEC.md --backend herdr
 ```
 
-`codic boot` runs a temporary planning agent over `SPEC.md`, validates and
-applies its ticket proposals, then starts the runner in the background
-(pidfile and log under `.codic/state/`). The runner launches real agents in
-Herdr panes, each in its own worktree, and advances tickets through review,
-approval, and a Git-verified merge into `main`.
+`codic boot` runs a temporary planning agent over `SPEC.md` as a named,
+visible Herdr agent, validates and applies its ticket proposals, then starts
+the runner in the background (pidfile and log under `.codic/state/`). The
+runner launches real agents in Herdr panes, each in its own worktree, and
+advances tickets through review, approval, and a Git-verified merge into
+`main`.
 
 Watch it:
 
@@ -148,6 +171,8 @@ Watch it:
 codic status            # counts by state and admission
 codic board             # the full board
 codic events            # the authoritative journal
+codic agents            # live agents: role, ticket, model, pane
+codic watch <name>      # watch one agent's live output
 codic runner status     # background runner live? pid + log path
 ```
 
