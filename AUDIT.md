@@ -4,6 +4,67 @@ Audit date: 2026-12-03. Basis: current repository contents only. Prior milestone
 reports, test counts and recollections were **not** trusted. `SPEC.md` was not
 modified. No fixes were applied during this audit.
 
+## Revalidation — 2026-12-04 (HEAD 84e0561)
+
+The body below is the original audit, a pre-remediation snapshot: it landed in
+the same commit (`505edf8`) as most of the fixes it demanded. Each finding was
+re-verified against current HEAD by reading the code paths and re-executing the
+CLI on a fresh `codic init`. Statuses:
+
+**Closed** (P0 and P1 in full, plus §4 and P2-10):
+
+- Real agent adapter (`agent_worker.py`): `opencode`/`omp`/`claude`/`codex`
+  launched per `[coding_agents.<kind>]`; `CODIC_EXECUTION` routes real vs
+  mock; proven live on a real Herdr fleet (sampler): every stage submitted
+  through the embedded controller-issued CLI command.
+- Git integration wired into the operator path: `cmd_run` constructs
+  `GitMergeBackend` (`cli.py:210`); live merges verified against real Git
+  history.
+- Packaging (`pyproject.toml`, `pip install -e .`) and README, now a
+  key-level configuration reference for every option the loaders accept.
+- `codic init` scaffolds commented `capacity.toml`, `policy.toml`,
+  `objectives.toml` and a `SPEC.md` template, never overwriting (`paths.write_defaults`).
+- SPEC→tickets bootstrap: `codic plan --from SPEC.md` runs a temporary
+  planner agent; `codic boot` plans, applies, and starts the background
+  runner with pidfile/log. Planner and runner reconcile after restart.
+- Live config reload: `Runner.tick` re-reads capacity/policy every pass and
+  keeps the last good config on a malformed edit (`runner.py:144-148`,
+  `Controller.reload_config`); laws/objectives re-read per operation.
+- Reviewer/approver selection honors `strict_family_separation`
+  (`runner.py:704/771/1170/1213`).
+- Top-level `codic start|pause|resume|drain|stop` (verified exit 0) and
+  `codic runner status|stop`.
+- `codic decisions`/`decide`, `codic policy show|validate|apply`,
+  `codic law validate|explain` all present.
+- Write-scope enforcement: the committed diff is scanned against declared
+  `files` before merge and fails closed (`runner._scope_violation`);
+  `ticket amend --file` exists; worktrees are real isolated clones.
+- Bootstrap planner agent launches as a named temporary Herdr agent;
+  judgment/authority laws are injected into implementer, review and approval
+  prompts (`agent_worker._laws_text`).
+- Real execution evidence now exists (§12): the live sampler fleet ran full
+  implement→review→approve→merge→gate cycles plus a protocol fence
+  (reviewer pane killed mid-work → `worker.end` fence, guard bump,
+  re-dispatch, clean acceptance — no false verdict).
+
+**Not defects / by design** (§13.9, §7 runtime probing, §9 secrets, §3 internal verbs):
+`plan apply --file` default actor `planner` requires standing authority —
+intentional (`controller.propose`); provider availability is config-driven per
+SPEC (the restart requirement the audit cited was the missing live reload, now
+fixed); stdout secret redaction remains out of scope per SPEC's own sandbox
+note; `worker|reviewer|approver` stay internal verbs driven by `run`/`boot`.
+
+**Still open** (the only gaps surviving revalidation):
+
+1. §13.8 `codic law apply` with an empty `laws/` still refuses with
+   "law revision 0 is not newer than 0" (re-executed on a fresh init).
+2. §14 P2-12: no automated real-session Herdr integration test;
+   `tests/test_herdr.py` still drives a fake `herdr` binary and `FakeAgents`.
+   Live-backend behavior is demonstrated manually, not asserted in CI.
+3. §14 P2-11: the SPEC fault matrix is unit-tested at crash boundaries
+   (`test_m1.py:182`, `test_m10_merge.py`, `test_correctness_repairs.py`) but
+   no scripted operator acceptance run with captured artifacts exists in-repo.
+
 ## Method
 
 Findings come from (a) reading the current source, and (b) executing the
