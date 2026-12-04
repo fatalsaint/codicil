@@ -47,10 +47,10 @@ codic init --codic .codic        # writes commented config + SPEC.md
 
 `codic init` creates `.codic/` (state, laws, contracts) and scaffolds:
 
-- `.codic/capacity.toml`  models, providers, roles, harness, coding agents
-- `.codic/policy.toml`    standing authority and monetary budget
-- `.codic/objectives.toml` objectives advanced by finished tickets
-- `SPEC.md`               the project specification (a starter template)
+- `.codic/capacity.toml`   models, providers, roles, resources, harness
+- `.codic/policy.toml`     standing authority and monetary budget
+- `.codic/objectives.toml` milestones and the project acceptance gate
+- `SPEC.md`                the project specification (a starter template)
 
 It never overwrites files that already exist. Add `.codic/` to `.gitignore`.
 
@@ -95,12 +95,17 @@ agent = "opencode"
 
 [roles.implementer]
 models = ["impl"]
+
 [roles.reviewer]
 models = ["rev"]
 independent_of = ["implementer"]
+
 [roles.approver]
 models = ["app"]
 independent_of = ["implementer", "reviewer"]
+
+[roles.integrator]
+models = ["app"]             # temporary acceptance reviewer at gates
 
 [integration]
 branch = "main"
@@ -110,6 +115,8 @@ gates = ["python -m pytest -q"]   # run in the tentative merged tree
 backend = "herdr"            # herdr | mock | none
 herdr_session = "myproject"  # a dedicated session, not your default pane
 workspace = "codic"
+idle_grace_secs = 120        # settled agent without a submission gets one
+correction_grace_secs = 120  # correction, then the attempt is fenced
 
 [coding_agent]
 default = "opencode"
@@ -144,10 +151,15 @@ Two launcher behaviors differ by agent:
 - `submit_enter = true` sends Enter after `agent prompt` (OMP does not start
   the turn from the newline in the prompt text; opencode does).
 
-Native completion is signalled by files in the agent's own clone:
-`.codic/DONE` for an implementer and `.codic/decision` for a reviewer or
-approver. Those files are inside the clone, so they never enter the commit.
-opencode also finalizes on its `done` status and `DECISION:` text.
+Completion is lifecycle-reconciled, never marker-polled. Each stage ends only
+when its journal transition lands: implementers commit nothing (the controller
+builds the `submit` from the settled clone), and reviewers, approvers and gate
+integrators run the `codic verdict|approve|accept` command their prompt
+embeds, with identity, commit, epoch and op-id already fixed. Herdr's agent
+state drives recovery: an agent that settles without submitting gets one
+correction request after `idle_grace_secs` and is fenced after
+`correction_grace_secs`; an exited agent is fenced on the next tick. A missing
+submission is a protocol failure, never an engineering rejection.
 
 If you only have one model family, set `strict_family_separation = false`;
 independence is still enforced by agent identity (an agent never reviews or
@@ -189,42 +201,189 @@ Everything is rebuilt from the journal on restart; nothing lives in memory.
 
 ## Configuration
 
+All configuration lives under `.codic/`; `codic init` writes fully commented
+templates. Loading fails closed: unknown model/provider/profile references,
+unknown enums, unknown profile keys and negative bounds are rejected at load,
+never silently defaulted.
+
 ### capacity.toml
 
-- `[pool] global` concurrent worker slots (fungible).
-- `[providers.<name>]` `available` (bool), `quota` (`available|exhausted|unknown`),
-  optional `limit` and `spend_authorized`.
-- `[models.<name>]` `family`, `provider`, `cost`
-  (`free|local|prepaid|metered|unknown`), optional `limit`, and for real
-  execution `agent_model` and `agent`.
-- `[roles.<role>]` `models` (ordered eligible list), optional `limit`,
-  `reserved`, `independent_of`, `resources`.
-- `[integration] branch`, `gates` (commands run in the tentative merged
-  tree), `timeout_secs` (bounded integration verification).
-- `[harness] backend` (`herdr|mock|none`), `herdr_session`, `workspace`.
-- `[coding_agent] default` and `[coding_agents.<kind>]` `launch`,
-  `model_flag`, `extra_args`, `herdr_kind`.
-- `[policy] strict_family_separation` (bool).
-- `[notifications] command`, `timeout_secs` optional maintainer hook
-  (JSON event on stdin; detached and bounded).
+Pool, models, providers, roles, external resources, integration, harness and
+launchers.
+
+#### `[pool]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `global` | int | unset = unlimited | Concurrent worker slots (fungible; derived from journal leases, not counters). |
+
+#### `[providers.<name>]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `available` | bool | `true` | `false` holds all work for this provider's models. |
+| `quota` | `available` \| `exhausted` \| `unknown` | `unknown` | `exhausted` holds dependent work; `unknown` is never treated as a balance to enforce. |
+| `limit` | int | unlimited | Concurrent workers on this provider. |
+| `spend_authorized` | bool | `false` | Standing authorization for paid models on this provider (see `[budget]` in `policy.toml`). |
+| `depends_on` | list of resource names | `[]` | Managed resources (for example a local inference service) every worker on this provider holds for its lifetime. |
+
+#### `[models.<name>]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `family` | string | — | Model lineage used for independence separation. |
+| `provider` | string | — | Must name a configured provider. |
+| `cost` | `free` \| `local` \| `prepaid` \| `metered` \| `unknown` | `free` unless `paid` | `unknown` is never treated as free; any non-free class requires spending authority. |
+| `limit` | int | unlimited | Concurrent workers on this model. |
+| `agent_model` | string | — | Upstream model string the launcher receives. Required for real execution. |
+| `agent` | string | `[coding_agent].default` | Names the `[coding_agents.<kind>]` launcher. |
+| `paid` | bool | `false` | Forces the `metered` class when `cost` is omitted. |
+| `depends_on` | list of resource names | `[]` | Resources every worker on this model holds. |
+
+#### `[roles.<name>]`
+
+Recognized roles: `implementer`, `reviewer`, `approver`, `integrator`
+(temporary acceptance reviewer). The planner reuses the `planner`/`architect`/
+`implementer` model configuration.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `models` | ordered list of model names | — | Eligible models, tried in order. Unknown names are rejected. |
+| `limit` | int | unlimited | Concurrent workers in this role. |
+| `reserved` | int | `0` | Slots of `pool.global` set aside for the role before it shares the rest. |
+| `independent_of` | list of roles | `[]` | Whose model family (and agent identity) this role must differ from. |
+| `resources` | list of resource names | `[]` | Reserved atomically with every claim in this role. |
+
+#### `[resources.<name>]` — managed external resources
+
+Generic external capacity (devices, local inference services). Reservations are
+journal-backed; validation windows drain, execute, restore and verify.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `capacity` | int | `1` | Concurrent holders. |
+| `exclusive` | bool | `false` | Forces capacity 1 for validation windows. |
+| `depends_on` | list | `[]` | Resources required transitively with this one. |
+| `drains` | list | `[]` | Resources a window on this resource suspends and drains first. |
+| `hooks.pre_exec` | list of commands | `[]` | Run inside the window before the workload. |
+| `hooks.restore` | list of commands | `[]` | Run after the workload (also on failure, timeout, cancel). |
+| `hooks.health` | list of commands | `[]` | Verified after restore; unverifiable restoration quarantines the resource. |
+| `recovery_deadline_secs` | int | `300` | Deadline for restoration before fencing. |
+
+#### `[integration]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `branch` | string | `main` | Merge target. |
+| `gates` | list of commands | `[]` | Run in the tentative merged tree (an isolated clone of the real target HEAD). |
+| `timeout_secs` | int | `300` | Bounded integration verification. |
+
+#### `[harness]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `backend` | `herdr` \| `mock` \| `none` | — | `herdr` for native panes and lifecycle; `mock` for tests; `none` for process-only. |
+| `herdr_session` | string | `""` | Dedicated Herdr session for owned panes — never your default session. |
+| `workspace` | string | `codic` | Workspace the backend creates panes in. |
+| `idle_grace_secs` | int | `120` | Idle time (no valid submission) before one bounded correction request. Long tool runs (`working`) reset the window. |
+| `correction_grace_secs` | int | `120` | Additional time after the correction before the attempt is fenced (protocol failure: repair/requeue, never a reject verdict). Lease expiry remains the last-resort fallback. |
+
+#### `[coding_agent]` / `[coding_agents.<kind>]`
+
+`[coding_agent] default` names the launcher a model uses when it sets no
+`agent`. Each `[coding_agents.<kind>]`:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `launch` | string | — | Headless launch command, split on whitespace; the prompt is delivered to it. Required for real execution. |
+| `model_flag` | string | `""` | Flag paired with the model (used when `cli_model = true`). |
+| `extra_args` | list | `[]` | Appended to the launch command. |
+| `herdr_kind` | string | `""` | Herdr agent kind tag for the pane (typing/lifecycle detection). |
+| `cli_model` | bool | `false` | Pass `model_flag <agent_model>` on the CLI (OMP, claude, codex). Otherwise Codicil writes a per-clone `opencode.json`. |
+| `submit_enter` | bool | `false` | Send an explicit Enter after `agent prompt` (OMP needs it; opencode does not). |
+
+#### `[policy]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `strict_family_separation` | bool | `true` | Reviewer and approver model families must differ from the parties they are independent of. Set `false` only when one family is all you have; identity independence still applies. |
+
+#### `[[pairings]]` — explicit independence decisions
+
+Optional list of maintainer decisions that override inferred model ancestry:
+
+```toml
+[[pairings]]
+actor = "rev"                # model name, "family:<name>", or "*"
+target = "impl"              # same forms
+decision = "permitted"       # permitted | prohibited
+```
+
+The first matching rule wins. `prohibited` is never overridden; `permitted`
+authorizes the review without the family check.
+
+#### `[priority]` — named priority classes
+
+Higher values run first. Priority orders eligible work; it never bypasses
+dependencies, capacity, independence, policy or spending authority.
+
+```toml
+[priority]
+default = "normal"           # MUST be "normal"
+
+[priority.classes]
+low = -100
+normal = 0                   # MUST exist
+high = 100
+urgent = 1000
+```
+
+#### `[profile]` — execution profiles (capability tiers)
+
+A profile restricts which models may do the work (priority only orders it).
+Stage lists are ordered preferences intersected with the role's models; a
+profile never widens role eligibility and never silently downgrades.
+
+```toml
+[profile]
+default = "standard"
+max_escalations = 1          # bounded upgrades after substantive failures
+
+[profile.classes.standard]
+implementation = ["impl"]    # omit a stage to keep the role default
+review = ["rev"]
+approval = ["app"]
+escalate_to = "deep"         # optional; absent ends the chain
+
+[profile.classes.deep]
+implementation = ["impl"]
+review = ["rev"]
+approval = ["app"]
+```
+
+Valid keys per class: `implementation`, `review`, `approval`, `escalate_to`.
+Anything else is rejected.
+
+#### `[notifications]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `command` | string | `""` | Receives one JSON event on stdin for new decisions, critical resource incidents and project completion. Detached, deduplicated by a journaled intent; failure never blocks engineering work. |
+| `timeout_secs` | int | `30` | Bounded delivery. |
 
 ### policy.toml
 
-Standing authority and a monetary budget, separate from concurrency.
+Standing authority and a monetary budget, separate from concurrency. Default
+is deny. `cost = "unknown"` is never treated as free; a metered model runs
+only if its class is granted and the budget allows.
 
-```toml
-[authority]
-spend_classes = []        # metered cost classes runnable without asking
-[amendment]
-auto = "none"             # none | in_scope | all
-scope_files = ["src/*"]
-[budget]
-metered = "deny"          # deny | allow
-cap_claims = 0            # 0 = uncapped
-```
-
-Default is deny. `cost = "unknown"` is never treated as free. A metered model
-runs only if its class is granted and the budget allows it.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `authority.spend_classes` | list of cost classes | `[]` | Metered classes runnable without asking (for example `["prepaid"]`). |
+| `amendment.auto` | `none` \| `in_scope` \| `all` | `none` | Which planner ticket amendments apply under standing authority. |
+| `amendment.scope_files` | list of globs | `[]` | Scope used by `in_scope`. |
+| `budget.metered` | `deny` \| `allow` | `deny` | Whether metered claims run at all. |
+| `budget.cap_claims` | int | `0` = uncapped | Maximum concurrent metered claims when allowed. |
 
 ### objectives.toml
 
@@ -233,16 +392,18 @@ runs only if its class is granted and the budget allows it.
 id = "m1"
 title = "First milestone"
 tickets = ["T1", "T2"]
+kind = "milestone"                 # milestone | project
 acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
-resources = []                  # optional; uses the validation-resource lifecycle
-role = "integrator"
+resources = []                     # optional contested resources
+role = "integrator"                # configured assessment role
+max_attempts = 3
 
 [[objective]]
 id = "project"
 title = "Ship the product"
 kind = "project"
-deps = ["m1"]
-spec = "SPEC.md"
+deps = ["m1"]                      # a project gate waits for its milestones
+spec = "SPEC.md"                   # its contents are part of the scope digest
 acceptance = ["python3 -m app --end-to-end"]
 role = "integrator"
 ```
@@ -251,40 +412,27 @@ Ticket progress is derived from done (accepted and integrated) work; it cannot
 be faked by a status edit. An objective with `acceptance` is not met by its
 ticket count: the controller creates one acceptance gate at the boundary, runs
 the commands in a detached, optionally resource-bound window at the exact
-integrated revision, and a temporary integrator assesses the product. A project
-gate waits for its milestones. The scope digest includes the SPEC contents, so
-changing the specification invalidates prior acceptance. Failed gates produce
-corrective proposals and do not re-assess the same scope.
+integrated revision, and a temporary integrator assesses the product against
+the SPEC. A rejection cancels the gate and proposes corrective work; the same
+scope is not re-assessed until work or criteria change. `max_attempts` bounds
+repeated failures of the *same* acceptance question (the current scope
+digest): successful gates never consume the budget, and amended criteria are a
+new question with a fresh budget. The scope digest includes the SPEC contents
+and linked ticket contracts, so changing either invalidates prior acceptance.
 
-### Human decisions and notifications
+Acceptance commands run verbatim and pass only on exit code 0. Assert that a
+command must fail by wrapping it (for example
+`python -m tool /missing/file; test $? -ne 0`); a bare failing-by-design
+command dooms its own gate.
 
-`codic decisions` journals new human decisions and lists live ones. Each has a
-stable `dec-<kind>-<digest>` id, severity, creation time, affected
-tickets/resources, evidence and resolution actions. `codic decide <id>` acts
-only on safe mechanical cases; other decisions are acknowledged and print the
-action. Planner-resolvable exhaustion is `operational`, not a human decision.
-
-Optional, bounded notification hooks live in `capacity.toml`. The command
-receives one JSON event on stdin for new decisions, critical resource incidents
-and project completion:
-
-```toml
-[notifications]
-command = "notify-send codic"
-timeout_secs = 30
-```
-
-Delivery is detached, deduplicated across restarts by a journaled intent, and
-failure is ignored by engineering work.
-
-### laws/*.md
+### laws/\*.md
 
 Laws are versioned Markdown with front matter. Three kinds:
 
-- `mechanical` enforced by code (currently `max_attempts`). Fails closed on an
+- `mechanical` — enforced by code (rule: `max_attempts`). Fails closed on an
   unknown rule.
-- `judgment` supplied to agent prompts; reviewers cite them.
-- `authority` mechanically enforced (currently `spending_class`, which caps
+- `judgment` — supplied to agent prompts; reviewers cite them.
+- `authority` — mechanically enforced (rule: `spending_class`, which caps the
   permitted cost classes).
 
 ```markdown
@@ -298,6 +446,9 @@ enforcement:
 ---
 Do not escalate to metered capacity without approval.
 ```
+
+Required front matter: `id`, `revision`, `kind`. Mechanical laws instead set
+`enforcement: max_attempts 3`.
 
 Validate and inspect:
 
@@ -313,26 +464,50 @@ codic law apply            # record the current law revision
 | Command | Purpose |
 |---|---|
 | `codic init` | scaffold `.codic/`, config templates, `SPEC.md` |
-| `codic boot --from SPEC.md [--plan PLAN.md] [--backend herdr]` | plan from spec, then run |
+| `codic boot --from SPEC.md [--plan PLAN.md] [--backend herdr] [--no-run]` | plan from spec, then run |
 | `codic planner` | run the planning agent on the current spec, propose, exit |
 | `codic plan --from SPEC.md [--apply]` | preview or apply planner proposals |
-| `codic run --backend herdr` | foreground runner |
-| `codic runner status|stop` | background runner control |
-| `codic start|pause|resume|drain|stop` | fleet admission |
+| `codic run` | foreground runner |
+| `codic runner status\|stop` | background runner control |
+| `codic start\|pause\|resume\|drain\|stop` | fleet admission |
 | `codic status` / `codic board` / `codic events` | observe |
-| `codic ticket add|show|amend|priority|prioritize` | author and adjust work, including priority class |
-| `codic claim` / `codic submit` | manual worker protocol |
-| `codic verdict` / `codic approve` | independent review and approval |
-| `codic requeue|hold|resume|cancel` | maintainer lifecycle |
+| `codic agents` / `codic watch <name>` | live agents and pane output |
+| `codic ticket add\|show\|amend\|priority\|prioritize\|profile` | author and adjust work |
+| `codic claim` / `codic submit` / `codic attempt-fail` | manual worker protocol |
+| `codic verdict` / `codic approve` / `codic accept` | independent review, approval, gate decision |
+| `codic requeue\|hold\|resume\|cancel` | maintainer lifecycle |
 | `codic objectives` / `codic decisions` / `codic decide <id>` | progress and stable human decisions |
 | `codic blockers` | actionable human decisions (non-zero exit if any) |
-| `codic resources` / `codic resource drain|resume` | external resources |
-| `codic law list|apply|history|validate|explain` | laws |
-| `codic policy [show|validate]` | authority and budget |
-| `codic reconcile --backend herdr` | classify external sessions against the journal |
+| `codic resources` / `codic resource drain\|resume` | external resources |
+| `codic law list\|apply\|history\|validate\|explain` | laws |
+| `codic policy [show\|validate]` | authority and budget |
+| `codic reconcile` | classify external sessions against the journal |
 | `codic doctor` | one-shot recovery report |
 | `codic migrate --from EXPORT [--apply]` | import a V1 ticket export |
-| `codic migrate --legacy V1 [--apply] [--force]` | import a V1 `.codic` (config, laws, open tickets) |
+| `codic migrate --legacy V1 [--apply] [--force]` | import a V1 `.codic` |
+
+### Key flags
+
+```
+--codic PATH              (global) .codic root; default .codic
+--op-id ID                (per mutation) idempotent intent id; reusing an id
+                          retries the same intent without double-applying
+
+codic run       --backend mock|herdr|none   --max-workers N   (3)
+                --interval SECS             (1.0)             --max-ticks N (0 = until stopped)
+                --lease-ttl SECS            (3600, last-resort fallback)
+                --control FILE              (mock control file for tests)
+                --cwd PATH                  (repo root override)
+
+codic boot      --from SPEC.md              (repeatable)
+                --plan PLAN.md              --backend ...     --no-run (plan only)
+
+codic heartbeat <id> --worker W --epoch E [--lease-ttl SECS]
+codic reconcile --backend ... [--now ISO-8601] [--lease-ttl SECS]
+```
+
+Every mutation command accepts `--op-id`. Ticket files a worker touches
+outside the declared `--file` scope fail closed at merge.
 
 ## Migrating a legacy installation
 
@@ -374,11 +549,17 @@ import if that state matters.
 proposed -> implementing -> review_ready -> approval_ready -> merge_ready -> merging -> done
 ```
 
-- A claim reserves a worker slot and pins the contract, model, and lease epoch.
-- The implementer works in an isolated worktree, on a `codic/<ticket>-e<epoch>`
-  branch. The harness commits and records a content-addressed evidence digest.
-- Review and approval are bound to the exact commit, contract, and evidence. A
-  changed contract or commit invalidates a stale verdict.
+- A claim reserves a worker slot and pins the contract, model, lease epoch and
+  resources.
+- The implementer works in an isolated worktree on a `codic/<ticket>-e<epoch>`
+  branch and leaves the tree as it is; the controller commits the clone and
+  lands the `submit` with a content-addressed evidence digest.
+- Review and approval happen through the exact `codic verdict|approve`
+  command the prompt embeds, bound to the exact commit, contract and evidence.
+  A changed contract or commit invalidates a stale verdict.
+- Idle or exited agents are reconciled by lifecycle (one correction request,
+  then a protocol fence); lease expiry is the fallback. A missing submission
+  is never recorded as an engineering rejection.
 - Before merge, the changed paths are checked against the ticket's declared
   `files`; a change outside scope fails closed.
 - The controller constructs a tentative merge in an isolated clone of the
@@ -388,8 +569,9 @@ proposed -> implementing -> review_ready -> approval_ready -> merge_ready -> mer
   before a ticket is marked done. Gate output is durable evidence on failure.
 
 An agent never reviews or approves its own work; the controller refuses it by
-identity. When `strict_family_separation` is on, the reviewer and approver model
-families must also differ.
+identity. When `strict_family_separation` is on, the reviewer and approver
+model families must also differ, unless an explicit `[[pairings]]` rule decides
+otherwise.
 
 ## Real agents and failure modes
 
@@ -398,9 +580,11 @@ refuse to start if any role model lacks `agent_model` or a launcher; they never
 silently fall back to mock workers or a mock merge. The `mock` backend exists
 for tests and offline demos only and must be selected explicitly.
 
-The agent driver passes each role its skill (`codicil-v2/skills/<role>.md`) and
-the applicable laws, then records the outcome through the same CLI the mock
-worker uses. Mechanical laws are enforced by the controller, never by the model.
+The agent driver passes each role its skill (`codicil-v2/skills/<role>.md`)
+and the applicable laws; the outcome reaches the journal only through the
+validated submission command, never through chat output. Mechanical laws are
+enforced by the controller, never by the model. Sessions the controller does
+not own are never read, prompted, or closed.
 
 ## State layout
 
@@ -412,9 +596,17 @@ worker uses. Mechanical laws are enforced by the controller, never by the model.
   state/
     events/        authoritative append-only journal (one JSON per seq)
     evidence/      content-addressed evidence
+    intents/       external-action intents (recorded before the action)
+    sessions/      Herdr name -> pane ownership records
     worktrees/     isolated per-ticket Git worktrees (gitignored with .codic)
+    acceptance/    gate evidence scripts and reports
+    merges/        tentative-merge state per target branch
+    lifecycle/     agent idle windows and protocol-failure guards
+    supervisors/   detached-job supervision
     tickets/       regenerated projections
+    locks/         writer lock (advisory flock)
     BOARD.md       regenerated board
+    runner.pid  runner.log  planner.pid  planner.log
 ```
 
 `state/events` is the only truth. `BOARD.md` and `state/tickets` are
