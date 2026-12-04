@@ -702,7 +702,7 @@ sys.exit(0 if ok else 1)
         cap = self.c.capacity
         launched: list[str] = []
         candidates = [t for t in state.tickets.values()
-                      if t.status == "review_ready" and t.commit]
+                      if t.status == "review_ready" and t.commit and not t.held]
         for t in eligibility.priority_order(state, candidates):
             c8 = t.commit[:8]
             agent = f"rev-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
@@ -769,7 +769,7 @@ sys.exit(0 if ok else 1)
         cap = self.c.capacity
         launched: list[str] = []
         candidates = [t for t in state.tickets.values()
-                      if t.status == "approval_ready" and t.commit]
+                      if t.status == "approval_ready" and t.commit and not t.held]
         for t in eligibility.priority_order(state, candidates):
             c8 = t.commit[:8]
             agent = f"appr-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
@@ -1171,7 +1171,7 @@ sys.exit(0 if ok else 1)
         cap = self.c.capacity
         launched, held = [], []
         candidates = [t for t in state.tickets.values()
-                      if t.status == "review_ready" and t.commit]
+                      if t.status == "review_ready" and t.commit and not t.held]
         for t in eligibility.priority_order(state, candidates):
             c8 = t.commit[:8]
             session = f"r-{_slug(t.id)}-{_slug(c8)}"
@@ -1214,7 +1214,7 @@ sys.exit(0 if ok else 1)
         cap = self.c.capacity
         launched, held = [], []
         candidates = [t for t in state.tickets.values()
-                      if t.status == "approval_ready" and t.commit]
+                      if t.status == "approval_ready" and t.commit and not t.held]
         for t in eligibility.priority_order(state, candidates):
             c8 = t.commit[:8]
             session = f"a-{_slug(t.id)}-{_slug(c8)}"
@@ -1344,7 +1344,7 @@ sys.exit(0 if ok else 1)
         state = self.c.state()
         merged = []
         # 1. move approved tickets into merging (re-checks the reviewed revision)
-        approved = [t for t in state.tickets.values() if t.status == "merge_ready"]
+        approved = [t for t in state.tickets.values() if t.status == "merge_ready" and not t.held]
         for t in eligibility.priority_order(state, approved):
             try:
                 self.c.merge_start(f"ms-{t.id}-{t.commit[:8]}", t.id, actor=MERGE)
@@ -1353,7 +1353,7 @@ sys.exit(0 if ok else 1)
         # 2. integrate every merging ticket; verify against actual external state
         state = self.c.state()
         merging = [t for t in state.tickets.values()
-                   if t.status == "merging" and t.commit]
+                   if t.status == "merging" and t.commit and not t.held]
         for t in eligibility.priority_order(state, merging):
             c8 = t.commit[:8]
             self.intents.record(f"merge-{t.id}-{c8}", kind="merge", ticket=t.id,
