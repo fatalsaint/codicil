@@ -384,7 +384,7 @@ sys.exit(0 if ok else 1)
                                   args=agent_worker.native_agent_args(self.c.capacity, model))
                 self.agents.prompt(agent, agent_worker.acceptance_prompt(
                     t.id, t.projection(), spec_text, evidence, t.gate_ok,
-                    self._laws_text()))
+                    self._laws_text(), clone=str(clone)))
                 if self.c.capacity.coding_agent(kind).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
@@ -639,7 +639,7 @@ sys.exit(0 if ok else 1)
                 self.agents.start(agent, kind, str(clone),
                                   args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.implement_prompt(
-                    t.id, t.projection(), self._laws_text()))
+                    t.id, t.projection(), self._laws_text(), clone=str(clone)))
                 if cap.coding_agent(kind).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001
@@ -701,7 +701,7 @@ sys.exit(0 if ok else 1)
                                   args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.review_prompt(
                     t.id, t.projection(), t.commit, diff, self._laws_text(),
-                    evidence=self._evidence_text(t)))
+                    evidence=self._evidence_text(t), clone=str(reviewdir)))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
@@ -767,7 +767,7 @@ sys.exit(0 if ok else 1)
                                   args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.approve_prompt(
                     t.id, t.projection(), t.commit, diff, self._laws_text(),
-                    evidence=self._evidence_text(t)))
+                    evidence=self._evidence_text(t), clone=str(reviewdir)))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001

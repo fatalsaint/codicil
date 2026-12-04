@@ -241,6 +241,36 @@ def t_backend_scoping_fails_safe(tmp):
     assert be.list_sessions() == ["mine"], be.list_sessions()
 
 
+def t_marker_paths_absolute(tmp):
+    """Regression (sampler m2): the gate agent resolved a relative
+    `.codic/acceptance.json` against the main checkout, so the runner's
+    harvest never saw the decision and the gate sat idle until its lease
+    deadline. Prompts must name the absolute marker path."""
+    import os
+    from codic import agent_worker as aw
+    os.environ["CODIC_ROOT"] = str(tmp / ".codic")
+    try:
+        t = {"title": "x", "question": "q", "acceptance": "a",
+             "objective": "m1", "files": [], "deps": [], "role": "implementer"}
+        clone = "/w/ct"
+        assert f"{clone}/.codic/DONE" in aw.implement_prompt(
+            "T1", t, "", clone=clone)
+        assert f"{clone}/.codic/decision" in aw.review_prompt(
+            "T1", t, "c", "", "", clone=clone)
+        assert f"{clone}/.codic/decision" in aw.approve_prompt(
+            "T1", t, "c", "", "", clone=clone)
+        assert f"{clone}/.codic/acceptance.json" in aw.acceptance_prompt(
+            "T1", t, "", "", True, "", clone=clone)
+        for p in (aw.implement_prompt("T1", t, "", clone=clone),
+                  aw.review_prompt("T1", t, "c", "", "", clone=clone),
+                  aw.approve_prompt("T1", t, "c", "", "", clone=clone),
+                  aw.acceptance_prompt("T1", t, "", "", True, "",
+                                       clone=clone)):
+            assert "current working directory" not in p
+    finally:
+        os.environ.pop("CODIC_ROOT", None)
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("launch targets explicit pane", t_launch_targets_explicit_pane),
@@ -252,6 +282,7 @@ if __name__ == "__main__":
         ("backend scoping fails safe", t_backend_scoping_fails_safe),
         ("native agent args by kind", t_native_agent_args),
         ("explicit enter after prompt", t_press_enter),
+        ("marker paths are absolute", t_marker_paths_absolute),
     ]:
         check(name, fn)
     print()

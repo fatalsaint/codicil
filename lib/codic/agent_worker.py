@@ -185,7 +185,9 @@ def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
 
 
 def acceptance_prompt(tid: str, t: dict, spec: str, evidence: str,
-                      commands_ok: bool, laws: str) -> str:
+                      commands_ok: bool, laws: str, clone: str = "") -> str:
+    acc = (f"`{Path(clone) / '.codic' / 'acceptance.json'}`" if clone
+           else "`.codic/acceptance.json`")
     return (
         f"{_skill('integrator')}\n\n"
         f"# Acceptance gate {tid}\n"
@@ -209,8 +211,9 @@ def acceptance_prompt(tid: str, t: dict, spec: str, evidence: str,
         "through the normal proposal mechanism. Corrective tickets must be "
         "independently implementable, have machine-checkable acceptance, use a "
         "configured role, and carry this objective id.\n\n"
-        "Write exactly one JSON object to `.codic/acceptance.json` in the current "
-        "working directory, then stop:\n"
+        f"Write exactly one JSON object to {acc} (create the directory if "
+        "needed; write it at exactly that path, not relative to any other "
+        "repository root), then stop:\n"
         '{"decision":"accept"|"reject","reason":"specific evidence",'
         '"corrective":{"add":[{"id":"...","title":"...","role":"implementer",'
         '"question":"...","acceptance":"...","files":["..."],"deps":[],'
@@ -537,28 +540,32 @@ def _ticket_at(root, binp, tid: str) -> dict:
         return {}
 
 
-def implement_prompt(tid: str, t: dict, laws: str) -> str:
+def implement_prompt(tid: str, t: dict, laws: str, clone: str = "") -> str:
+    done = f"`{Path(clone) / '.codic' / 'DONE'}`" if clone else "`.codic/DONE`"
     return (_build_impl_prompt(tid, t, laws) +
-            "\n\nWhen you have finished, create the file `.codic/DONE` in the "
-            "current working directory (create the directory if needed) and stop.")
+            f"\n\nWhen you have finished, create the file {done} (create the "
+            "directory if needed) and stop. Write it at exactly that path; do "
+            "not resolve it against any other repository root.")
 
 
 def review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
-                  evidence: str = "") -> str:
+                  evidence: str = "", clone: str = "") -> str:
+    dec = f"`{Path(clone) / '.codic' / 'decision'}`" if clone else "`.codic/decision`"
     return (_build_review_prompt(tid, t, commit, diff, laws, evidence) +
-            "\n\nWrite your decision to the file `.codic/decision` in the "
-            "current working directory. The file must start with exactly "
-            "'DECISION: accept' or 'DECISION: reject', followed by findings, "
-            "then stop.")
+            f"\n\nWrite your decision to the file {dec}. The file must start "
+            "with exactly 'DECISION: accept' or 'DECISION: reject', followed by "
+            "findings, then stop. Write it at exactly that path; do not resolve "
+            "it against any other repository root.")
 
 
 def approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
-                   evidence: str = "") -> str:
+                   evidence: str = "", clone: str = "") -> str:
+    dec = f"`{Path(clone) / '.codic' / 'decision'}`" if clone else "`.codic/decision`"
     return (_build_approve_prompt(tid, t, commit, diff, laws, evidence) +
-            "\n\nWrite your decision to the file `.codic/decision` in the "
-            "current working directory. The file must start with exactly "
-            "'DECISION: accept' or 'DECISION: reject', followed by findings, "
-            "then stop.")
+            f"\n\nWrite your decision to the file {dec}. The file must start "
+            "with exactly 'DECISION: accept' or 'DECISION: reject', followed by "
+            "findings, then stop. Write it at exactly that path; do not resolve "
+            "it against any other repository root.")
 
 
 def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone) -> int:
