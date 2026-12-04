@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Lifecycle-driven worker completion: Herdr lifecycle states reconcile
+against submissions; missing submissions are protocol failures with one
+bounded correction, then fence + requeue. Lease expiry stays the fallback.
+
+Run: python3 tests/test_lifecycle.py
+"""
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from datetime import timedelta
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "lib"))
+
+from codic import agent_worker  # noqa: E402
+from codic.controller import Controller, Rejection, _fmt, _parse  # noqa: E402
+from codic.fs import now_utc  # noqa: E402
+from codic.journal import Journal  # noqa: E402
+from codic.paths import Codic  # noqa: E402
+from codic.runner import Runner, _submission_landed  # noqa: E402
+
+MAINT = {"role": "maintainer", "id": "test"}
+IMPL = {"role": "implementer", "id": "test"}
+REV = {"role": "reviewer", "id": "test"}
+APP = {"role": "approver", "id": "test"}
+
+CAP = """
+[pool]
+global = 8
+[providers.p]
+available = true
+quota = "available"
+[models.cheap]
+family = "c"
+provider = "p"
+cost = "free"
+[models.revm]
+family = "rf"
+provider = "p"
+cost = "free"
+[models.front]
+family = "f"
+provider = "p"
+cost = "free"
+[roles.implementer]
+models = ["cheap"]
+[roles.reviewer]
+models = ["revm"]
+independent_of = ["implementer"]
+[roles.approver]
+models = ["front"]
+independent_of = ["implementer", "reviewer"]
+[roles.integrator]
+models = ["front"]
+"""
+
+FAILURES: list[str] = []
+
+
+def check(name, fn):
+    tmp = Path(tempfile.mkdtemp(prefix="codic-life-"))
+    try:
+        fn(tmp)
+        print(f"  ok  {name}")
+    except AssertionError as e:
+        FAILURES.append(f"{name}: {e}")
+        print(f"  FAIL {name}: {e}")
+    except Exception as e:  # noqa: BLE001
+        FAILURES.append(f"{name}: unexpected {type(e).__name__}: {e}")
+        print(f"  ERR  {name}: {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FakeAgents:
+    """Stands in for HerdrAgents; records every interaction so tests can
+    assert unowned sessions are never touched."""
+
+    def __init__(self, **statuses):
+        self.statuses = dict(statuses)
+        self.calls: list[tuple[str, str]] = []
+        self.prompts: list[tuple[str, str]] = []
+        self.stopped: list[str] = []
+
+    def status(self, name):
+        self.calls.append(("status", name))
+        return self.statuses.get(name, "gone")
+
+    def live(self, name):
+        return self.statuses.get(name) not in (None, "gone")
+
+    def prompt(self, name, text):
+        self.calls.append(("prompt", name))
+        self.prompts.append((name, text))
+
+    def stop(self, name):
+        self.calls.append(("stop", name))
+        self.stopped.append(name)
+
+
+class FakeBackend:
+    name = "herdr"
+
+    def __init__(self, agents):
+        self.agents = agents
+
+    def available(self):
+        return True
+
+    def list_sessions(self):
+        return [n for n, s in self.agents.statuses.items() if s != "gone"]
+
+    def live(self, name):
+        return self.agents.live(name)
+
+    def terminate(self, name):
+        self.agents.stop(name)
+
+
+def rig(tmp, **statuses):
+    f = Codic(tmp / ".codic")
+    f.ensure()
+    f.capacity_path.write_text(CAP)
+    c = Controller(f)
+    agents = FakeAgents(**statuses)
+    r = Runner(c, FakeBackend(agents), cwd=str(tmp / "repo"),
+               bin_path=str(REPO / "bin" / "codic"))
+    return f, c, r, agents
+
+
+def add(c, tid):
+    c.add_ticket(f"add-{tid}", tid, title=f"t{tid}", role="implementer",
+                 question="Q?", acceptance="true", files=[f"src/{tid}.py"],
+                 deps=[], actor=MAINT)
+
+
+def past(seconds=300):
+    return _fmt(_parse(now_utc()) - timedelta(seconds=seconds))
+
+
+def events(f):
+    return [e.type for e in Journal(f.events_dir).read()]
+
+
+def review_ready(c, r, agents, tmp, tid="A", agent="rev-a-123456"):
+    """Ticket A at review_ready with a live reviewer intent and reservation."""
+    add(c, tid)
+    out = c.claim(f"cl-{tid}", tid, worker=f"w-{tid}", actor=IMPL)
+    c.submit(f"su-{tid}", tid, worker=f"w-{tid}",
+             lease_epoch=out.result["lease_epoch"], commit="c1",
+             evidence="e1", actor=IMPL)
+    c.worker_start(f"wstart-{agent}", agent, role="reviewer", ticket=tid,
+                   kind="review", model="revm", resources=[], actor=REV)
+    r.intents.record(f"review-{tid}", kind="review", ticket=tid, session=agent,
+                     cmd=[], cwd=str(tmp / "reviews" / agent),
+                     env={"model": "revm", "commit": "c1"},
+                     lease_epoch=out.result["lease_epoch"])
+    return out.result["lease_epoch"]
+
+
+# -- idle without a submission ---------------------------------------------
+
+def t_idle_without_submission_nudges_once(tmp):
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "idle"})
+    review_ready(c, r, ag, tmp)
+    r._lc_write("rev-a-123456", {"idle_since": past()})
+    acts = r._finalize_agents()
+    t = c.state().get("A")
+    assert t.status == "review_ready", t.status
+    assert len(ag.prompts) == 1 and ag.prompts[0][0] == "rev-a-123456"
+    text = ag.prompts[0][1]
+    assert "verdict A accept|reject" in text, text
+    assert "--reviewer rev-a-123456" in text and "--op verdict-A-c1" in text
+    lc = r._lc_read("rev-a-123456")
+    assert lc.get("nudged_at"), lc
+    # immediately again: no second correction inside the correction window
+    r._finalize_agents()
+    assert len(ag.prompts) == 1, ag.prompts
+    assert "rev-a-123456" not in ag.stopped
+    assert not any(e.startswith("attempt.fail") for e in events(f))
+
+
+def t_correction_success(tmp):
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "idle"})
+    epoch = review_ready(c, r, ag, tmp)
+    r._lc_write("rev-a-123456", {"idle_since": past(), "nudged_at": past(5)})
+    # the corrected agent runs the submission command: the real verdict
+    c.verdict("vd-A", "A", decision="accept", reviewer="rev-a-123456", review_of="c1",
+              model_id="revm", findings=["ok"], actor=REV)
+    acts = r._finalize_agents()
+    assert "rev-a-123456" in acts
+    assert "rev-a-123456" in ag.stopped
+    t = c.state().get("A")
+    assert t.status == "approval_ready", t.status
+    assert t.review.get("reviewer") == "rev-a-123456"
+    assert not any(e == "attempt.fail" for e in events(f))
+    assert r._lc_read("rev-a-123456") == {}
+
+
+def t_correction_failure_fences_without_verdict(tmp):
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "idle"})
+    review_ready(c, r, ag, tmp)
+    r._lc_write("rev-a-123456", {"idle_since": past(), "nudged_at": past()})
+    acts = r._finalize_agents()
+    assert "rev-a-123456" in acts and "rev-a-123456" in ag.stopped
+    t = c.state().get("A")
+    # protocol failure: NO verdict was recorded, ticket stays for re-review,
+    # the slot is released, and the guard counts the failure
+    assert t.review == {}, t.review
+    assert t.status == "review_ready", t.status
+    assert "rev-a-123456" not in c.state().reservations
+    assert "ticket.verdict" not in events(f)
+    assert r._guards_read()[r._guard_key("review", t)] == 1
+    assert not r._stage_guarded("review", t)
+    assert t.escalations == 0 and not t.findings
+
+
+def t_guard_blocks_stage_until_evidence_changes(tmp):
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "idle"})
+    review_ready(c, r, ag, tmp)
+    t = c.state().get("A")
+    for _ in range(r.GUARD_CAP):
+        r._guard_bump("review", t)
+    assert r._stage_guarded("review", t)
+    # a protocol failure never consumes the reviewer verdict path itself
+    c.verdict("vd-A", "A", decision="reject", reviewer="rev-a-123456", review_of="c1",
+              model_id="revm", findings=["nope"], actor=REV)
+    t = c.state().get("A")
+    assert t.status == "proposed"
+    # rework lands NEW evidence: a fresh key, the stage is dispatchable again
+    out = c.claim("cl2-A", "A", worker="w-a", actor=IMPL)
+    c.submit("su-A2", "A", worker="w-a", lease_epoch=out.result["lease_epoch"],
+             commit="c2", evidence="e2", actor=IMPL)
+    t = c.state().get("A")
+    assert t.status == "review_ready" and t.evidence != "e1"
+    assert not r._stage_guarded("review", t)
+
+
+# -- lifecycle states must not be mistaken for completion -------------------
+
+def t_working_tool_run_is_untouched(tmp):
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "working"})
+    review_ready(c, r, ag, tmp)
+    r._lc_write("rev-a-123456", {"idle_since": past()})  # was idle, resumed
+    acts = r._finalize_agents()
+    assert acts == []
+    assert ag.prompts == [] and ag.stopped == []
+    assert r._lc_read("rev-a-123456") == {}, "activity resets the window"
+
+
+def t_blocked_is_not_completion(tmp):
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "blocked"})
+    review_ready(c, r, ag, tmp)
+    r._lc_write("rev-a-123456", {"idle_since": past()})
+    acts = r._finalize_agents()
+    assert acts == [] and ag.prompts == [] and ag.stopped == []
+    assert c.state().get("A").status == "review_ready"
+
+
+def t_unrelated_panes_are_never_touched(tmp):
+    f, c, r, ag = rig(tmp, bystander="idle", stranger="working")
+    add(c, "A")  # no intents at all
+    acts = r._finalize_agents()
+    assert acts == []
+    for name in ("bystander", "stranger"):
+        assert ("status", name) not in ag.calls
+        assert ("prompt", name) not in ag.calls
+        assert ("stop", name) not in ag.calls
+
+
+# -- unexpected termination --------------------------------------------------
+
+def t_unexpected_exit_fences_promptly(tmp):
+    f, c, r, ag = rig(tmp)  # no statuses: the agent is gone
+    add(c, "A")
+    out = c.claim("cl-A", "A", worker="w-A", actor=IMPL)
+    epoch = out.result["lease_epoch"]
+    r.intents.record("launch-A-1", kind="worker", ticket="A",
+                     session="impl-a1-a1", cmd=[], cwd=str(tmp / "clone"),
+                     env={"model": "cheap", "commit": ""}, lease_epoch=epoch)
+    acts = r._finalize_agents()
+    t = c.state().get("A")
+    assert acts == ["impl-a1-a1"]
+    assert t.status == "proposed" and t.lease_epoch == epoch + 1, t.status
+    fails = [e for e in Journal(f.events_dir).read() if e.type == "attempt.fail"]
+    assert len(fails) == 1 and fails[0].payload["substantive"] is False
+    assert "protocol failure" in fails[0].payload["reason"]
+    assert t.escalations == 0  # protocol loss never escalates the profile
+
+
+def t_worker_idle_grace_builds_submission(tmp):
+    f, c, r, ag = rig(tmp, **{"impl-a1-a1": "idle"})
+    add(c, "A")
+    out = c.claim("cl-A", "A", worker="w-a", actor=IMPL)
+    epoch = out.result["lease_epoch"]
+    r.intents.record("launch-A-1", kind="worker", ticket="A",
+                     session="impl-a1-a1", cmd=[], cwd=str(tmp / "clone"),
+                     env={"model": "cheap", "commit": ""}, lease_epoch=epoch)
+    seen = []
+    real = agent_worker.finalize_implement
+
+    def fake(root, repo, binp, tid, ep, worker, model, clone):
+        seen.append((tid, ep, worker, model))
+        c.submit(f"su-{tid}", tid, worker=worker, lease_epoch=ep,
+                 commit="ca", evidence="e1", actor=IMPL)
+        return 0
+    agent_worker.finalize_implement = fake
+    try:
+        r._lc_write("impl-a1-a1", {"idle_since": past(5)})
+        assert r._finalize_agents() == [] , "below grace: wait"
+        r._lc_write("impl-a1-a1", {"idle_since": past()})
+        acts = r._finalize_agents()
+    finally:
+        agent_worker.finalize_implement = real
+    assert seen == [("A", epoch, "w-a", "cheap")]
+    assert "impl-a1-a1" in ag.stopped
+    assert c.state().get("A").status == "review_ready"
+
+
+# -- submissions and staleness -----------------------------------------------
+
+def t_landed_states_are_authoritative(tmp):
+    class T:
+        def __init__(self, status): self.status = status
+    assert _submission_landed(T("review_ready"), "worker")
+    assert not _submission_landed(T("implementing"), "worker")
+    assert _submission_landed(T("approval_ready"), "review")
+    assert not _submission_landed(T("review_ready"), "review")
+    assert _submission_landed(T("merge_ready"), "approve")
+    assert _submission_landed(T("done"), "acceptance")
+    assert not _submission_landed(T("implementing"), "acceptance")
+
+
+def t_stale_submission_is_refused(tmp):
+    f, c, r, ag = rig(tmp)  # worker dies -> fenced, epoch advances
+    add(c, "A")
+    out = c.claim("cl-A", "A", worker="w-a", actor=IMPL)
+    epoch = out.result["lease_epoch"]
+    r.intents.record("launch-A-1", kind="worker", ticket="A",
+                     session="impl-a1-a1", cmd=[], cwd=str(tmp / "clone"),
+                     env={"model": "cheap", "commit": ""}, lease_epoch=epoch)
+    r._finalize_agents()
+    # the dead agent's late submission for the fenced epoch cannot land
+    try:
+        c.submit("su-late", "A", worker="w-a", lease_epoch=epoch,
+                 commit="ghost", evidence="e", actor=IMPL)
+        raise AssertionError("stale submission must be refused")
+    except Rejection as e:
+        assert "lease" in str(e).lower() or "not accepting" in str(e), e
+    # rework, then a submission still naming the OLD epoch is fenced away
+    c.claim("cl2-A", "A", worker="w-A2", actor=IMPL)
+    try:
+        c.submit("su-old", "A", worker="w-A2", lease_epoch=epoch,
+                 commit="ghost", evidence="e", actor=IMPL)
+        raise AssertionError("old-epoch submission must be refused")
+    except Rejection as e:
+        assert "lease" in str(e).lower(), e
+
+
+def t_misplaced_marker_is_inert(tmp):
+    """A marker file in the main checkout — or anywhere — has no effect:
+    reconciliation consults only the journal and the lifecycle."""
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "idle"})
+    epoch = review_ready(c, r, ag, tmp)
+    (f.root / "acceptance.json").write_text('{"decision":"accept"}')
+    (f.root.parent / ".codic" / "acceptance.json").write_text(
+        '{"decision":"accept"}')
+    (tmp / "reviews" / "rev-a-123456" / ".codic").mkdir(parents=True)
+    (tmp / "reviews" / "rev-a-123456" / ".codic" / "decision").write_text(
+        "DECISION: accept\nall good")
+    r._lc_write("rev-a-123456", {"idle_since": past()})
+    r._finalize_agents()
+    t = c.state().get("A")
+    assert t.status == "review_ready", "a file must never record a verdict"
+    assert t.review == {}
+
+
+if __name__ == "__main__":
+    for name, fn in [
+        ("idle without submission nudges once", t_idle_without_submission_nudges_once),
+        ("successful correction finalizes", t_correction_success),
+        ("failed correction fences without verdict", t_correction_failure_fences_without_verdict),
+        ("guard blocks stage until evidence changes", t_guard_blocks_stage_until_evidence_changes),
+        ("working tool run is untouched", t_working_tool_run_is_untouched),
+        ("blocked is not completion", t_blocked_is_not_completion),
+        ("unrelated panes are never touched", t_unrelated_panes_are_never_touched),
+        ("unexpected exit fences promptly", t_unexpected_exit_fences_promptly),
+        ("worker idle grace builds submission", t_worker_idle_grace_builds_submission),
+        ("landed states are authoritative", t_landed_states_are_authoritative),
+        ("stale submission is refused", t_stale_submission_is_refused),
+        ("misplaced marker is inert", t_misplaced_marker_is_inert),
+    ]:
+        check(name, fn)
+    print()
+    if FAILURES:
+        print(f"FAILED ({len(FAILURES)}):")
+        for x in FAILURES:
+            print(f"  - {x}")
+        sys.exit(1)
+    print("ALL PASSED")

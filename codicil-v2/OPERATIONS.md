@@ -50,6 +50,39 @@ Run the fleet: `codic run --max-workers 3 --interval 1.0`. The runner is a
 foreground loop, not a daemon; stop it any time. Restart reconciles from the
 journal and never double-launches or leaks capacity.
 
+## Worker completion and agent lifecycle
+
+With the Herdr backend, agents never write marker files and chat output is
+never authority. Each stage completes by exactly one journal transition:
+implementer `submit` (built by the controller from the agent's clone),
+reviewer `verdict`, approver `approve`, integrator `accept`. Every agent
+prompt embeds the controller-issued submission command with identity fixed
+(ticket, reviewer/approver/worker name, commit, lease epoch, idempotent
+op-id); the agent fills only the decision word and the reason/finding text.
+A submission carrying a stale epoch or the wrong commit is refused.
+
+Each tick the runner reads Herdr's own lifecycle for every owned session —
+`working`, `idle`, `blocked` (awaiting approval input), `done`, `gone` — and
+reconciles it against the submission state:
+
+- `working` resets the idle window; long tool runs are never interrupted.
+- `blocked`/`unknown` are never auto-answered and never nudged.
+- `idle`/`done` without the stage's transition start a grace window
+  (`[harness].idle_grace_secs`, default 120). One bounded correction request
+  is sent to the same session containing the exact command. If submission
+  still has not landed within `correction_grace_secs`, the attempt is fenced.
+- `gone` (unexpected process exit) is fenced on the next tick, not at the
+  lease deadline. The lease deadline remains the last-resort fallback.
+
+Fencing is a **protocol failure, not an engineering verdict**: the implementer
+stage requeues via a non-substantive `attempt.fail` (no profile escalation);
+review and approval simply release their slot for re-dispatch; a gate requeues
+the same way. A missing submission never records a reject verdict. Three
+protocol failures at the same evidence stop re-dispatching that stage (guards
+in `.codic/state/lifecycle/guards.json`); any scope/evidence change opens a
+fresh window. Panes and sessions not owned by the controller are never read,
+prompted, or closed.
+
 ## Priority classes
 
 Priorities are optional named classes mapped to integers. Higher values run

@@ -172,6 +172,11 @@ CAPACITY_TEMPLATE = """\
 # backend = "herdr"                # herdr | mock | none
 # herdr_session = "myproject"
 # workspace = "codic"
+# idle_grace_secs = 120            # settled agent without a submission gets
+#                                  # one correction request after this idle time
+# correction_grace_secs = 120      # still no submission -> fence the attempt
+#                                  # (repair/requeue); lease expiry is the
+#                                  # last-resort fallback
 #
 # [coding_agent]
 # default = "opencode"

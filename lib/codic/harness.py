@@ -84,6 +84,18 @@ class HerdrAgents:
         a = self.get(name)
         return bool(a) and a.get("agent_status") not in ("exited", "stopped")
 
+    def status(self, name: str) -> str:
+        """Normalized Herdr lifecycle state for owned sessions: working, idle,
+        blocked (awaiting approval/question input), done, unknown, or gone
+        (no live agent). Only ever called for controller-owned names."""
+        a = self.get(name)
+        if not a:
+            return "gone"
+        st = str(a.get("agent_status") or "unknown")
+        if st in ("exited", "stopped"):
+            return "gone"
+        return st if st in ("working", "idle", "blocked", "done") else "unknown"
+
     def _ensure_workspace(self, cwd: str) -> str:
         if self._ws:
             return self._ws

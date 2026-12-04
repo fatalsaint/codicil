@@ -185,9 +185,22 @@ def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
 
 
 def acceptance_prompt(tid: str, t: dict, spec: str, evidence: str,
-                      commands_ok: bool, laws: str, clone: str = "") -> str:
-    acc = (f"`{Path(clone) / '.codic' / 'acceptance.json'}`" if clone
-           else "`.codic/acceptance.json`")
+                      commands_ok: bool, laws: str, submit_cmd: str = "") -> str:
+    tail = ("Record your decision by running exactly this command in your shell, "
+            "replacing only the decision word (accept or reject) and the reason "
+            "text with specific evidence. The command is the authoritative "
+            "submission; a chat message or a file is not a decision:\n"
+            + submit_cmd + "\n"
+            "If you reject with corrective tickets, write the JSON object "
+            '{"add":[{"id":"...","title":"...","role":"implementer",'
+            '"question":"...","acceptance":"...","files":["..."],"deps":[],'
+            '"objective":"<objective>"}],"amend":[]} to a file inside your '
+            "current directory and append --corrective-file <that path> to the "
+            "command. Corrective tickets must be independently implementable, "
+            "have machine-checkable acceptance, use a configured role, and "
+            "carry this objective id. An accept requires no corrective work. "
+            "You may append your findings to the evidence file named in the "
+            "command before submitting.")
     return (
         f"{_skill('integrator')}\n\n"
         f"# Acceptance gate {tid}\n"
@@ -207,64 +220,9 @@ def acceptance_prompt(tid: str, t: dict, spec: str, evidence: str,
         "sufficient verification workload and do not repeat the deterministic "
         "commands already in the evidence. Do not modify code or merge.\n\n"
         "If the deterministic commands failed, or the integrated product does not "
-        "fulfil the specification, reject and propose small corrective tickets "
-        "through the normal proposal mechanism. Corrective tickets must be "
-        "independently implementable, have machine-checkable acceptance, use a "
-        "configured role, and carry this objective id.\n\n"
-        f"Write exactly one JSON object to {acc} (create the directory if "
-        "needed; write it at exactly that path, not relative to any other "
-        "repository root), then stop:\n"
-        '{"decision":"accept"|"reject","reason":"specific evidence",'
-        '"corrective":{"add":[{"id":"...","title":"...","role":"implementer",'
-        '"question":"...","acceptance":"...","files":["..."],"deps":[],'
-        '"objective":"<objective>"}],"amend":[]}}\n'
-        "An accept requires no corrective work."
+        "fulfil the specification, reject and propose small corrective tickets.\n\n"
+        + tail
     )
-
-
-def finalize_acceptance(root, binp, tid: str, epoch: int, worker: str,
-                        env: dict, clone: str) -> int:
-    """Read the temporary integrator's structured decision, apply corrective
-    proposals through the CLI, then close the gate. A malformed decision is a
-    rejection, never an implicit pass."""
-    base = Path(clone) if clone else Path(".")
-    path = base / ".codic" / "acceptance.json"
-    data: dict = {}
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError) as e:
-        data = {"decision": "reject", "reason": f"no structured decision: {e}"}
-    decision = str(data.get("decision", "reject")).lower()
-    if decision not in ("accept", "reject"):
-        decision = "reject"
-    reason = str(data.get("reason", "")) or "no reason supplied"
-    ev_path = str(env.get("evidence", ""))
-    try:
-        evidence = Path(ev_path).read_text(errors="replace")
-    except OSError:
-        evidence = ""
-    combined = (evidence + "\n\n# Integration review\n" + reason + "\n")
-    out_path = Path(env.get("evidence", "") or (base / ".codic" / "acceptance.md"))
-    try:
-        out_path.write_text(combined)
-    except OSError:
-        pass
-    corrective = data.get("corrective") or {}
-    if not isinstance(corrective, dict):
-        corrective = {}
-    adds, amends = corrective.get("add") or [], corrective.get("amend") or []
-    args = ["accept", tid, "--worker", worker, "--epoch", str(epoch),
-            "--decision", decision, "--commit", str(env.get("commit", "")),
-            "--reason", reason, "--evidence-file", str(out_path),
-            "--role", "integrator"]
-    if decision == "reject" and (adds or amends):
-        cpath = Path(str(env.get("evidence", "")) + ".corrective.json")
-        try:
-            cpath.write_text(json.dumps({"add": adds, "amend": amends}))
-            args += ["--corrective-file", str(cpath)]
-        except OSError:
-            pass
-    return _cli_at(root, binp, *args, op=f"accept-{tid}-{epoch}").returncode
 
 
 def _build_planner_prompt(spec: str, roles: list[str], context: str = "",
@@ -312,6 +270,11 @@ def _build_planner_prompt(spec: str, roles: list[str], context: str = "",
         "Use 'implementer' for code work; do not invent roles such as tester. "
         "Create ONLY implementation tickets. Do NOT create review, approval or "
         "acceptance-gate tickets: those are created by the controller.\n\n"
+        "Every objective acceptance command runs verbatim and passes only on "
+        "exit code 0. Write each command so it exits 0 when the product "
+        "behaves correctly; to assert that a command must fail, wrap it, e.g. "
+        "`python -m tool /missing/file; test $? -ne 0`. A bare command that "
+        "fails by design dooms its own gate.\n\n"
         f"Priority classes (higher runs first): {priority_text}. Default: "
         f"{default_priority}. Assign each ticket a configured class based on its "
         "value to the project: higher values for work that directly unblocks the "
@@ -540,37 +503,40 @@ def _ticket_at(root, binp, tid: str) -> dict:
         return {}
 
 
-def implement_prompt(tid: str, t: dict, laws: str, clone: str = "") -> str:
-    done = f"`{Path(clone) / '.codic' / 'DONE'}`" if clone else "`.codic/DONE`"
-    return (_build_impl_prompt(tid, t, laws) +
-            f"\n\nWhen you have finished, create the file {done} (create the "
-            "directory if needed) and stop. Write it at exactly that path; do "
-            "not resolve it against any other repository root.")
+def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "") -> str:
+    tail = ("\n\nWhen you have finished, stop and leave the working tree as it "
+            "is: the controller commits and submits this clone itself. Do not "
+            "push, merge, or write outside this directory.")
+    if attempt_fail_cmd:
+        tail += ("\nIf you cannot complete the ticket, run exactly this command, "
+                 "replacing only the reason text, then stop:\n" + attempt_fail_cmd)
+    return _build_impl_prompt(tid, t, laws) + tail
 
 
 def review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
-                  evidence: str = "", clone: str = "") -> str:
-    dec = f"`{Path(clone) / '.codic' / 'decision'}`" if clone else "`.codic/decision`"
-    return (_build_review_prompt(tid, t, commit, diff, laws, evidence) +
-            f"\n\nWrite your decision to the file {dec}. The file must start "
-            "with exactly 'DECISION: accept' or 'DECISION: reject', followed by "
-            "findings, then stop. Write it at exactly that path; do not resolve "
-            "it against any other repository root.")
+                  evidence: str = "", submit_cmd: str = "") -> str:
+    tail = ("\n\nRecord your verdict by running exactly this command in your "
+            "shell, replacing only the decision word (accept or reject) and the "
+            "finding text. The command is the authoritative submission; a chat "
+            "message or a file is not a verdict:\n" + submit_cmd)
+    return _build_review_prompt(tid, t, commit, diff, laws, evidence) + tail
 
 
 def approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
-                   evidence: str = "", clone: str = "") -> str:
-    dec = f"`{Path(clone) / '.codic' / 'decision'}`" if clone else "`.codic/decision`"
-    return (_build_approve_prompt(tid, t, commit, diff, laws, evidence) +
-            f"\n\nWrite your decision to the file {dec}. The file must start "
-            "with exactly 'DECISION: accept' or 'DECISION: reject', followed by "
-            "findings, then stop. Write it at exactly that path; do not resolve "
-            "it against any other repository root.")
+                   evidence: str = "", submit_cmd: str = "") -> str:
+    tail = ("\n\nRecord your verdict by running exactly this command in your "
+            "shell, replacing only the decision word (accept or reject) and the "
+            "finding text. The command is the authoritative submission; a chat "
+            "message or a file is not a verdict:\n" + submit_cmd)
+    return _build_approve_prompt(tid, t, commit, diff, laws, evidence) + tail
 
 
 def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone) -> int:
-    """After the native implementer agent reports done, commit its clone,
-    enforce write scope, bring the commit into the repo, and submit."""
+    """Build the implementer submission from the clone after the agent's turn
+    has settled (Herdr lifecycle, never a marker file): commit it, enforce
+    write scope, bring the commit into the repo, and submit. The resulting
+    transition is the submission; a failure to produce work is a substantive
+    attempt failure, the only class eligible for escalation."""
     clone = Path(clone)
     (clone / "opencode.json").unlink(missing_ok=True)
     _g(clone, "add", "-A")
@@ -596,28 +562,3 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone) -> in
     return _cli_at(root, binp, "submit", tid, "--worker", worker, "--epoch", str(epoch),
                    "--commit", sha, "--evidence", ev,
                    op=f"submit-{tid}-{epoch}").returncode
-
-
-def _decision(text: str) -> tuple[str, list[str]]:
-    m = DECISION_RE.search(text or "")
-    if not m:
-        return "reject", [f"agent produced no decision: {(text or '').strip()[-400:]}"]
-    return m.group(1).lower(), [(text or "").strip()[-1000:]]
-
-
-def finalize_review(root, binp, tid, commit, reviewer, model, text) -> int:
-    decision, findings = _decision(text)
-    args = ["verdict", tid, decision, "--reviewer", reviewer, "--commit", commit,
-            "--model", model]
-    for f in findings:
-        args += ["--finding", f]
-    return _cli_at(root, binp, *args, op=f"verdict-{tid}-{commit[:8]}").returncode
-
-
-def finalize_approve(root, binp, tid, commit, approver, model, text) -> int:
-    decision, findings = _decision(text)
-    args = ["approve", tid, decision, "--approver", approver, "--commit", commit,
-            "--model", model]
-    for f in findings:
-        args += ["--finding", f]
-    return _cli_at(root, binp, *args, op=f"approve-{tid}-{commit[:8]}").returncode

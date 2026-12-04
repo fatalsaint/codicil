@@ -144,6 +144,15 @@ class Capacity:
         if cap.integration_timeout < 1:
             raise CapacityError("integration.timeout_secs must be >= 1")
         cap.harness = dict(raw.get("harness", {}))
+        for key in ("idle_grace_secs", "correction_grace_secs"):
+            if cap.harness.get(key) is not None:
+                try:
+                    val = int(cap.harness[key])
+                except (TypeError, ValueError):
+                    raise CapacityError(f"harness.{key} must be an integer")
+                if val < 0:
+                    raise CapacityError(f"harness.{key} must be >= 0")
+                cap.harness[key] = val
         cap.coding_agents = {k: dict(v) for k, v in raw.get("coding_agents", {}).items()}
         cap.coding_agent_default = str(raw.get("coding_agent", {}).get("default", ""))
         cap.strict_family_separation = bool(

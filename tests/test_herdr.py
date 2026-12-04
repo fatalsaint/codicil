@@ -241,32 +241,28 @@ def t_backend_scoping_fails_safe(tmp):
     assert be.list_sessions() == ["mine"], be.list_sessions()
 
 
-def t_marker_paths_absolute(tmp):
-    """Regression (sampler m2): the gate agent resolved a relative
-    `.codic/acceptance.json` against the main checkout, so the runner's
-    harvest never saw the decision and the gate sat idle until its lease
-    deadline. Prompts must name the absolute marker path."""
+def t_prompt_submission_contract(tmp):
+    """Agents are never responsible for marker destinations: prompts embed
+    the controller-issued submission command and forbid treating chat or
+    files as authority (sampler incidents: relative marker paths resolved
+    against the wrong repository root)."""
     import os
     from codic import agent_worker as aw
     os.environ["CODIC_ROOT"] = str(tmp / ".codic")
     try:
         t = {"title": "x", "question": "q", "acceptance": "a",
              "objective": "m1", "files": [], "deps": [], "role": "implementer"}
-        clone = "/w/ct"
-        assert f"{clone}/.codic/DONE" in aw.implement_prompt(
-            "T1", t, "", clone=clone)
-        assert f"{clone}/.codic/decision" in aw.review_prompt(
-            "T1", t, "c", "", "", clone=clone)
-        assert f"{clone}/.codic/decision" in aw.approve_prompt(
-            "T1", t, "c", "", "", clone=clone)
-        assert f"{clone}/.codic/acceptance.json" in aw.acceptance_prompt(
-            "T1", t, "", "", True, "", clone=clone)
-        for p in (aw.implement_prompt("T1", t, "", clone=clone),
-                  aw.review_prompt("T1", t, "c", "", "", clone=clone),
-                  aw.approve_prompt("T1", t, "c", "", "", clone=clone),
-                  aw.acceptance_prompt("T1", t, "", "", True, "",
-                                       clone=clone)):
-            assert "current working directory" not in p
+        cmd = "python3 /bin/codic --codic /r verdict T1 accept|reject --op x"
+        p = aw.review_prompt("T1", t, "c", "", "", submit_cmd=cmd)
+        assert cmd in p and "authoritative submission" in p
+        assert ".codic/decision" not in p and "current working directory" not in p
+        p = aw.approve_prompt("T1", t, "c", "", "", submit_cmd=cmd)
+        assert cmd in p and ".codic/decision" not in p
+        p = aw.acceptance_prompt("T1", t, "", "", True, "", submit_cmd=cmd)
+        assert cmd in p and "acceptance.json" not in p
+        p = aw.implement_prompt("T1", t, "", attempt_fail_cmd=cmd)
+        assert cmd in p and ".codic/DONE" not in p
+        assert "controller commits" in p
     finally:
         os.environ.pop("CODIC_ROOT", None)
 
@@ -282,7 +278,7 @@ if __name__ == "__main__":
         ("backend scoping fails safe", t_backend_scoping_fails_safe),
         ("native agent args by kind", t_native_agent_args),
         ("explicit enter after prompt", t_press_enter),
-        ("marker paths are absolute", t_marker_paths_absolute),
+        ("prompt submission contract", t_prompt_submission_contract),
     ]:
         check(name, fn)
     print()

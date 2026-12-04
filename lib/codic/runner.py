@@ -33,7 +33,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import blockers, eligibility, laws, objectives as obj_mod
+from . import blockers, eligibility, fs, laws, objectives as obj_mod
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -46,6 +46,26 @@ from .supervisor import Supervisor
 
 def _plus(seconds: int) -> str:
     return _fmt(_parse(now_utc()) + timedelta(seconds=int(seconds)))
+
+
+def _submission_landed(t, kind: str) -> bool:
+    """True when the authoritative journal transition for this stage exists:
+    implementer `submit` (ticket left implementing forward), reviewer
+    `verdict`, approver `approve`, integrator `accept`/cancel. Stage
+    advancement in the ticket state machine IS the submission record; no
+    side artifacts are consulted."""
+    if t is None:
+        return True   # ticket gone: nothing left to reconcile
+    if kind == "worker":
+        return t.status in ("review_ready", "approval_ready", "merge_ready",
+                            "merging", "done")
+    if kind == "review":
+        return t.status != "review_ready"
+    if kind == "approve":
+        return t.status != "approval_ready"
+    if kind == "acceptance":
+        return t.status in ("done", "cancelled")
+    return True
 
 IMPL = {"role": "implementer", "id": "runner"}
 REV = {"role": "reviewer", "id": "runner"}
@@ -94,6 +114,10 @@ def _slug(tid: str) -> str:
 
 
 class Runner:
+    # Protocol failures (finished without submission after correction) at
+    # the same evidence stop re-dispatch for a stage after this many.
+    GUARD_CAP = 3
+
     def __init__(self, c: Controller, backend, *, control: str = "", cwd: str = "",
                  max_workers: int = 3, bin_path: str = "", merge_backend=None,
                  supervisor=None):
@@ -355,6 +379,8 @@ sys.exit(0 if ok else 1)
                 ledger=self.c.state().resource_ledger)
         if self.c.capacity.enabled and model is None:
             return False
+        if self._stage_guarded("acceptance", t):
+            return False
         try:
             self.c.worker_start(f"wstart-{agent}", agent, role=t.role,
                                 ticket=t.id, kind="acceptance", model=model,
@@ -384,7 +410,9 @@ sys.exit(0 if ok else 1)
                                   args=agent_worker.native_agent_args(self.c.capacity, model))
                 self.agents.prompt(agent, agent_worker.acceptance_prompt(
                     t.id, t.projection(), spec_text, evidence, t.gate_ok,
-                    self._laws_text(), clone=str(clone)))
+                    self._laws_text(),
+                    submit_cmd=self._submission_command(
+                        "acceptance", t, name=agent, epoch=epoch, env=env)))
                 if self.c.capacity.coding_agent(kind).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
@@ -639,7 +667,9 @@ sys.exit(0 if ok else 1)
                 self.agents.start(agent, kind, str(clone),
                                   args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.implement_prompt(
-                    t.id, t.projection(), self._laws_text(), clone=str(clone)))
+                    t.id, t.projection(), self._laws_text(),
+                    attempt_fail_cmd=self._submission_command(
+                        "worker", t, name=f"w-{slug}", epoch=epoch)))
                 if cap.coding_agent(kind).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001
@@ -667,6 +697,8 @@ sys.exit(0 if ok else 1)
             c8 = t.commit[:8]
             agent = f"rev-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
             if self.agents.live(agent):
+                continue
+            if self._stage_guarded("review", t):
                 continue
             differ = ({cap.family(t.model)}
                       if (cap.enabled and t.model and cap.strict_family_separation)
@@ -701,7 +733,10 @@ sys.exit(0 if ok else 1)
                                   args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.review_prompt(
                     t.id, t.projection(), t.commit, diff, self._laws_text(),
-                    evidence=self._evidence_text(t), clone=str(reviewdir)))
+                    evidence=self._evidence_text(t),
+                    submit_cmd=self._submission_command(
+                        "review", t, name=agent, epoch=t.lease_epoch,
+                        env={"model": model})))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
@@ -729,6 +764,8 @@ sys.exit(0 if ok else 1)
             c8 = t.commit[:8]
             agent = f"appr-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
             if self.agents.live(agent):
+                continue
+            if self._stage_guarded("approve", t):
                 continue
             differ = set()
             if (cap.enabled and cap.strict_family_separation
@@ -767,7 +804,10 @@ sys.exit(0 if ok else 1)
                                   args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.approve_prompt(
                     t.id, t.projection(), t.commit, diff, self._laws_text(),
-                    evidence=self._evidence_text(t), clone=str(reviewdir)))
+                    evidence=self._evidence_text(t),
+                    submit_cmd=self._submission_command(
+                        "approve", t, name=agent, epoch=t.lease_epoch,
+                        env={"model": model})))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
@@ -785,92 +825,235 @@ sys.exit(0 if ok else 1)
         return launched
 
     def _finalize_agents(self) -> list[str]:
-        """Poll native agents; when one reports done (sentinel or DECISION), the
-        controller finalizes the commit/verdict/approval and closes the agent."""
+        """Reconcile owned agent sessions by lifecycle state, every tick.
+
+        The journal is the only authority: a stage is complete when its
+        submission transition landed (implementer `submit`, reviewer
+        `verdict`, approver `approve`, integrator `accept`). Herdr's own
+        agent lifecycle — working, idle, blocked, done, gone — says when a
+        session stopped producing, never what it decided. A settled session
+        without a submission gets one bounded correction request (the exact
+        controller-issued command) after `idle_grace_secs`; if it still has
+        not submitted within `correction_grace_secs`, the attempt is fenced
+        and routed through the existing repair/requeue machinery. Prompt
+        output and pane text are never parsed as verdicts. Unexpected
+        process exit is fenced on the next tick, not at the lease deadline;
+        lease expiry stays the last-resort fallback in the reconciler."""
         if self.execution != "real" or self.agents is None:
             return []
         from . import agent_worker
+        cap = self.c.capacity
+        grace = int(cap.harness.get("idle_grace_secs", 120))
+        cgrace = int(cap.harness.get("correction_grace_secs", 120))
+        state = self.c.state()
+        now = _parse(now_utc())
         acts: list[str] = []
         for name, intent in list(self.intents.by_session().items()):
             kind = intent.get("kind")
             if kind not in ("worker", "review", "approve", "acceptance"):
                 continue
-            a = self.agents.get(name)
-            status = a.get("agent_status") if a else "gone"
-            if status not in ("idle", "done", "gone"):
-                continue
-            text = self.agents.read(name) if a else ""
-            env = intent.get("env") or {}
-            model = env.get("model", "")
-            epoch = int(intent.get("lease_epoch") or 0)
             tid = str(intent.get("ticket") or "")
-            clone = intent.get("cwd") or ""
-            marker = (Path(clone) / ".codic") if clone else None
+            t = state.get(tid)
+            env = intent.get("env") or {}
+            epoch = int(intent.get("lease_epoch") or 0)
+            if _submission_landed(t, kind):
+                self._retire_agent(name, intent)
+                acts.append(name)
+                continue
+            if (t is not None and kind in ("worker", "acceptance")
+                    and epoch != t.lease_epoch):
+                self._retire_agent(name, intent)   # superseded attempt
+                acts.append(name)
+                continue
+            st = self.agents.status(name)
+            if st == "gone":
+                self._protocol_fail(name, intent, t,
+                                    "session exited without a valid submission")
+                acts.append(name)
+                continue
+            if st == "working":
+                # Long-running tool execution: activity resets the window.
+                if self._lc_read(name):
+                    self._lc_clear(name)
+                continue
+            if st in ("blocked", "unknown"):
+                # Awaiting an approval dialog, or unclassifiable: never
+                # auto-answered, never nudged mid-thought. The lease
+                # deadline remains the fallback.
+                if self._lc_read(name):
+                    self._lc_clear(name)
+                continue
+            # idle / done: the turn has settled. Start or read the window.
+            lc = self._lc_read(name)
+            idle_since = lc.get("idle_since", "")
+            if not idle_since:
+                self._lc_write(name, {"idle_since": _fmt(now)})
+                continue
+            idle_age = (now - _parse(idle_since)).total_seconds()
             if kind == "worker":
-                done = (marker / "DONE") if marker else None
-                if status != "done" and not (done and done.exists()):
-                    continue
-                if done and done.exists():
+                # The controller builds the implementer submission from the
+                # clone once the turn has settled for the grace period; the
+                # transition lands as `submit` or a substantive `attempt-fail`.
+                if idle_age >= grace:
                     try:
-                        text = done.read_text()
-                    except OSError:
-                        pass
-                agent_worker.finalize_implement(
-                    self.c.f.root, self.c.f.repo, self.bin, tid, epoch,
-                    f"w-{_slug(tid)}", model, clone)
-            elif kind == "review":
-                dec = (marker / "decision") if marker else None
-                if dec and dec.exists():
+                        agent_worker.finalize_implement(
+                            self.c.f.root, self.c.f.repo, self.bin, tid, epoch,
+                            str(env.get("worker") or f"w-{_slug(tid)}"),
+                            str(env.get("model", "")), str(intent.get("cwd") or ""))
+                    except Exception as e:  # noqa: BLE001
+                        self._protocol_fail(
+                            name, intent, t, f"controller finalize failed: {e}")
+                    else:
+                        self._retire_agent(name, intent)
+                    acts.append(name)
+                continue
+            cmd = self._submission_command(kind, t, name=name, epoch=epoch,
+                                           env=env)
+            nudged_at = lc.get("nudged_at", "")
+            if not nudged_at:
+                if idle_age >= grace and cmd:
                     try:
-                        text = dec.read_text()
-                    except OSError:
+                        self.agents.prompt(
+                            name, "You finished this turn without recording "
+                            "your decision. Run exactly this command now, "
+                            "replacing only the decision word and the "
+                            f"reason/finding text, then stop:\n{cmd}")
+                        self._lc_write(name, {"idle_since": idle_since,
+                                              "nudged_at": _fmt(now)})
+                    except Exception:  # noqa: BLE001 - death caught next read
                         pass
-                elif status != "done":
-                    continue
-                if "DECISION:" not in text.upper():
-                    continue
-                agent_worker.finalize_review(self.c.f.root, self.bin, tid,
-                                             env.get("commit", ""), f"r-{_slug(tid)}",
-                                             model, text)
-                try:
-                    self.c.worker_end(f"wend-{name}", name, actor=REV)
-                except Rejection:
-                    pass
-            elif kind == "approve":
-                dec = (marker / "decision") if marker else None
-                if dec and dec.exists():
-                    try:
-                        text = dec.read_text()
-                    except OSError:
-                        pass
-                elif status != "done":
-                    continue
-                if "DECISION:" not in text.upper():
-                    continue
-                agent_worker.finalize_approve(self.c.f.root, self.bin, tid,
-                                              env.get("commit", ""), f"a-{_slug(tid)}",
-                                              model, text)
-                try:
-                    self.c.worker_end(f"wend-{name}", name, actor=APP)
-                except Rejection:
-                    pass
-            elif kind == "acceptance":
-                acc = (marker / "acceptance.json") if marker else None
-                if not (acc and acc.exists()) and status != "done":
-                    continue
-                agent_worker.finalize_acceptance(
-                    self.c.f.root, self.bin, tid, epoch,
-                    env.get("worker", f"w-{_slug(tid)}"), env, clone)
-                try:
-                    self.c.worker_end(f"wend-{name}", name, actor=INTEG)
-                except Rejection:
-                    pass
-            self.agents.stop(name)
-            if kind in ("review", "approve") and "/.codic/state/reviews/" in str(clone):
-                from . import worktree
-                worktree.cleanup(clone)
-            acts.append(name)
+                continue
+            if (now - _parse(nudged_at)).total_seconds() >= cgrace:
+                self._protocol_fail(name, intent, t,
+                                    "no valid submission after one correction")
+                acts.append(name)
         return acts
+
+    # -- lifecycle bookkeeping (mutable runner notes, not journal truth) ---
+    def _lc_path(self, name: str) -> Path:
+        d = self.c.f.state / "lifecycle"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{name}.json"
+
+    def _lc_read(self, name: str) -> dict:
+        try:
+            return json.loads(self._lc_path(name).read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _lc_write(self, name: str, data: dict) -> None:
+        fs.atomic_write(self._lc_path(name), json.dumps(data, sort_keys=True))
+
+    def _lc_clear(self, name: str) -> None:
+        try:
+            self._lc_path(name).unlink()
+        except OSError:
+            pass
+
+    def _guards_path(self) -> Path:
+        d = self.c.f.state / "lifecycle"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "guards.json"
+
+    def _guards_read(self) -> dict:
+        try:
+            return json.loads(self._guards_path().read_text())
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _guard_key(kind: str, t) -> str:
+        return f"{kind}:{getattr(t, 'id', '?')}:{(getattr(t, 'evidence', '') or '')[:12]}"
+
+    def _stage_guarded(self, kind: str, t) -> bool:
+        """A stage that produced GUARD_CAP protocol failures at the same
+        evidence stops being re-dispatched and waits for the maintainer;
+        any evidence change opens a fresh key."""
+        return int(self._guards_read().get(self._guard_key(kind, t), 0)) >= self.GUARD_CAP
+
+    def _guard_bump(self, kind: str, t) -> None:
+        guards = self._guards_read()
+        key = self._guard_key(kind, t)
+        guards[key] = int(guards.get(key, 0)) + 1
+        fs.atomic_write(self._guards_path(), json.dumps(guards, sort_keys=True))
+
+    def _retire_agent(self, name: str, intent: dict) -> None:
+        try:
+            self.agents.stop(name)
+        except Exception:  # noqa: BLE001
+            pass
+        clone = str(intent.get("cwd") or "")
+        if "/.codic/state/reviews/" in clone:
+            from . import worktree
+            try:
+                worktree.cleanup(clone)
+            except Exception:  # noqa: BLE001
+                pass
+        self._lc_clear(name)
+
+    def _protocol_fail(self, name: str, intent: dict, t, why: str) -> None:
+        """A session finished or died with no valid submission. This is a
+        protocol failure: fence through the existing repair/requeue path. It
+        is never a substantive engineering rejection, never a profile
+        escalation, and a late submission can only land via the normal
+        fenced transition (or be refused as stale)."""
+        kind = str(intent.get("kind") or "")
+        tid = str(intent.get("ticket") or "")
+        env = intent.get("env") or {}
+        if t is not None and kind != "worker":
+            self._guard_bump(kind, t)
+        self._retire_agent(name, intent)
+        try:
+            if kind in ("worker", "acceptance") and t is not None \
+                    and t.status == "implementing":
+                worker = str(env.get("worker") or t.leased_to
+                             or f"w-{_slug(tid)}")
+                self.c.attempt_fail(f"af-{tid}-{t.lease_epoch}", tid,
+                                    worker=worker, lease_epoch=t.lease_epoch,
+                                    reason=f"protocol failure: {why}",
+                                    actor=CONT)
+            else:
+                actor = {"review": REV, "approve": APP}.get(kind, INTEG)
+                self.c.worker_end(f"wend-{name}", name, actor=actor)
+        except Rejection:
+            pass  # superseded by a concurrent transition
+
+    def _submission_command(self, kind: str, t, *, name: str, epoch: int,
+                            env: dict | None = None) -> str:
+        """The exact controller-issued submission command embedded in agent
+        prompts. Identity (ticket, reviewer/approver/worker, commit, lease
+        epoch) and the idempotent op id are fixed by the controller; the
+        agent may fill only the decision word and reason/finding text."""
+        py, binp, root = sys.executable, self.bin, str(self.c.f.root)
+        env = env or {}
+        tid = t.id
+        commit = t.commit or str(env.get("commit", ""))
+        if kind == "worker":
+            return (f"{py} {binp} --codic {root} attempt-fail {tid} "
+                    f"--worker {name} --epoch {epoch} "
+                    f"--reason \"<why you cannot complete>\" "
+                    f"--op af-{tid}-{epoch}")
+        if kind == "review":
+            return (f"{py} {binp} --codic {root} verdict {tid} accept|reject "
+                    f"--reviewer {name} --commit {commit} "
+                    f"--model {env.get('model', '')} "
+                    f"--finding \"<your findings>\" "
+                    f"--op verdict-{tid}-{commit[:8]}")
+        if kind == "approve":
+            return (f"{py} {binp} --codic {root} approve {tid} accept|reject "
+                    f"--approver {name} --commit {commit} "
+                    f"--model {env.get('model', '')} "
+                    f"--finding \"<your findings>\" "
+                    f"--op approve-{tid}-{commit[:8]}")
+        if kind == "acceptance":
+            worker = str(env.get("worker") or f"w-{_slug(tid)}")
+            return (f"{py} {binp} --codic {root} accept {tid} "
+                    f"--worker {worker} --epoch {epoch} "
+                    f"--decision accept|reject --commit {commit} "
+                    f"--reason \"<specific evidence>\" "
+                    f"--evidence-file {env.get('evidence', '')} "
+                    f"--role integrator --op accept-{tid}-{epoch}")
+        return ""
 
     # -- resources: acquire, deferred launch, restore, release ------------
     def _resources(self) -> list[str]:
