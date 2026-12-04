@@ -167,6 +167,13 @@ def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Write scope (modify ONLY these paths): {files}\n"
         f"{rework}"
+        "\nWhile working, record every gate, suite or check you run in "
+        "`.codic-evidence.md` in the clone root: the exact command, each "
+        "result line, the exit status, the commit you tested and the "
+        "container identity where applicable. The harness appends this file "
+        "to your submission evidence under `# run.md` and removes it before "
+        "committing; it never reaches the tree. If nothing ran, say so in "
+        "the file.\n"
         f"\n# Laws\n{laws}\n\n"
         "Implement the ticket now. Do not run git commands; the harness commits "
         "and records evidence. Stop when the acceptance criteria are met."
@@ -582,6 +589,15 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
     attempt failure, the only class eligible for escalation."""
     clone = Path(clone)
     (clone / "opencode.json").unlink(missing_ok=True)
+    # The worker's own run log: commands, results, exit statuses, tested
+    # commit, container identity. It belongs to the immutable submission
+    # evidence, not to the tree: collected here, removed before the commit.
+    runfile = clone / ".codic-evidence.md"
+    try:
+        run_md = runfile.read_text(errors="replace").strip()
+    except OSError:
+        run_md = ""
+    runfile.unlink(missing_ok=True)
     _g(clone, "add", "-A")
     if _g(clone, "diff", "--cached", "--quiet").returncode != 0:
         _g(clone, "commit", "-q", "-m", f"ticket {tid}")
@@ -604,6 +620,11 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
                        str(epoch), "--reason", f"write-scope violation: {viol}",
                        "--substantive", op=f"af-{tid}-{epoch}").returncode
     ev = f"model={model} commit={sha}"
+    if run_md:
+        # A reviewer must be able to verify the tested tip and what actually
+        # ran from the evidence alone; `model=... commit=...` is not enough
+        # when the contract has gate requirements (T24).
+        ev += f"\n\n# run.md\n{run_md}"
     return _cli_at(root, binp, "submit", tid, "--worker", worker, "--epoch", str(epoch),
                    "--commit", sha, "--evidence", ev,
                    op=f"submit-{tid}-{epoch}").returncode

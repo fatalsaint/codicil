@@ -456,6 +456,38 @@ def t_resource_pass_ignores_ordinary_dead_workers(tmp):
     assert acts == []
 
 
+def t_worker_run_log_lands_in_submission_evidence(tmp):
+    # T24: an implementer ran the full gate yet submitted evidence with
+    # only `model=... commit=...`; the reviewer could not verify the tip.
+    from codic import agent_worker, worktree
+    f, repo = base(tmp)
+    c = Controller(f)
+    c.add_ticket("add-1", "1", title="t1", role="implementer", question="Q?",
+                 acceptance="run the suite and report", files=["a.txt"],
+                 deps=[], priority=0, actor=MAINT)
+    out = c.claim("c-1", "1", worker="w-1", actor=IMPL, session="s-1")
+    epoch = out.result["lease_epoch"]
+    clone = worktree.ensure(repo, "1", epoch, "main")
+    git(clone, "config", "user.email", "w@e")
+    git(clone, "config", "user.name", "w")
+    (clone / "a.txt").write_text("B\n")
+    (clone / ".codic-evidence.md").write_text(
+        "gate: `make test` exit 0\nsuite: 42 passed\ncontainer: devbox-7\n")
+    rc = agent_worker.finalize_implement(f.root, repo, BIN, "1", epoch,
+                                         "w-1", "free", str(clone))
+    assert rc == 0, "finalize must submit"
+    t = c.state().get("1")
+    assert t.status == "review_ready", t.status
+    art = (f.evidence_dir / t.evidence).read_text()
+    assert "# run.md" in art and "42 passed" in art, art
+    assert "container: devbox-7" in art, art
+    assert f"commit={t.commit}" in art, "the log must sit beside the bound commit"
+    # the log is evidence, not source: it must not reach the tree
+    files = git(repo, "show", "--name-only", "--format=",
+                t.commit).stdout.splitlines()
+    assert ".codic-evidence.md" not in files, files
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("merge recovery requires verification evidence", t_merge_recovery_needs_verification),
@@ -468,6 +500,7 @@ if __name__ == "__main__":
         ("repair clone starts at rejected commit with findings", t_repair_clone_starts_at_rejected_commit_with_findings),
         ("repair scope covers the whole branch", t_repair_scope_covers_the_whole_branch),
         ("resource pass ignores ordinary dead workers", t_resource_pass_ignores_ordinary_dead_workers),
+        ("worker run log lands in submission evidence", t_worker_run_log_lands_in_submission_evidence),
     ]:
         check(name, fn)
     print()
