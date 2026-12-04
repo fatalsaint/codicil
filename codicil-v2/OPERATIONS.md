@@ -214,11 +214,26 @@ picture: blockers, objectives, `needs_planning`, and quarantined resources.
 ```
 codic doctor
 codic blockers        # specific, deduplicated asks that need a maintainer
+codic decisions       # alias for blockers (indexed)
+codic decide N        # safe mechanical resolution; else prints the action
 ```
 
-Blockers are only things the fleet cannot resolve itself: a quarantine, an
-exhausted repair budget, work with no authorized model, a quarantined resource,
-a stagnant objective, or genuine exhaustion. Ordinary waits are not blockers.
+Escalation is pull-based. The runner does not page a human; blockers are
+derived from durable state, so they survive restarts and disappear when the
+condition is resolved. `codic blockers` exits non-zero when any exist. Each
+blocker carries `kind`, `subject`, `detail` and an `action`.
+
+Blockers are only things the fleet cannot resolve itself: a ticket or resource
+quarantine, an exhausted repair or acceptance budget, work with no authorized
+model, a failed acceptance gate, an objective with no active work, a missing
+project acceptance gate, or genuine planning exhaustion. Ordinary waits
+(concurrency, dependencies, held resources) are not blockers.
+
+`codic decide N` only acts on the two safe mechanical cases: it starts verified
+resource restoration, or clears a ticket quarantine so the ticket can be
+reconciled. Every other decision prints the exact operator action. Maintainer
+verbs remain explicit: `codic amend`, `requeue`, `hold`, `resume`, `cancel`,
+`law apply`, `policy`, `plan apply|trigger`, and `resource resume`.
 
 ## Migration (V1 → V2)
 

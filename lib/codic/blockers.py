@@ -21,7 +21,7 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared) -> list[
         if t.quarantined:
             out.append({"kind": "quarantine", "subject": f"ticket {t.id}",
                         "detail": "external ownership is uncertain; the ticket is fenced",
-                        "action": f"codic ticket resume {t.id} after resolving the worker"})
+                        "action": f"codic resume {t.id} after resolving the worker"})
         if cap is not None and t.repairs >= cap and t.status == "proposed":
             out.append({"kind": "repair_limit", "subject": f"ticket {t.id}",
                         "detail": f"{t.repairs} unsuccessful repairs at the max_attempts "
