@@ -84,16 +84,23 @@ def fetch_into(repo: Path, wt: Path, ticket: str, epoch: int) -> bool:
     return r.returncode == 0
 
 
-def changed_paths(repo: Path, commit: str) -> list[str]:
-    """Paths changed by `commit` relative to its first parent."""
-    r = _git(repo, "diff", "--name-only", f"{commit}^", commit)
+def changed_paths(repo: Path, commit: str, base: str = "") -> list[str]:
+    """Paths changed by `commit` relative to its first parent, or — when `base`
+    is given — relative to the merge-base with `base`. The base form is the
+    cumulative ticket delta: a repair commit's diff against its own parent
+    hides paths the rejected implementation introduced."""
+    if base:
+        r = _git(repo, "diff", "--name-only", f"{base}...{commit}")
+    else:
+        r = _git(repo, "diff", "--name-only", f"{commit}^", commit)
     return [p for p in r.stdout.splitlines() if p.strip()]
 
 
-def verify_scope(repo: Path, commit: str, allowed: list[str]) -> list[str]:
+def verify_scope(repo: Path, commit: str, allowed: list[str],
+                 base: str = "") -> list[str]:
     """Return changed paths outside the declared write scope. An empty scope
     permits nothing (fail closed). Supports exact paths and shell-style globs."""
-    return [p for p in changed_paths(repo, commit)
+    return [p for p in changed_paths(repo, commit, base)
             if not any(fnmatch.fnmatch(p, a) or p == a for a in allowed)]
 
 

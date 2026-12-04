@@ -155,6 +155,9 @@ def t_merge_recovery_needs_verification(tmp):
     c.merge_start("ms-A", "A", actor=MAINT)
     r = runner(f, gates=["false"])
     r.tick()
+    # integration runs as a detached child: wait for it to settle instead of
+    # assuming the fast-path window is enough (a slow gate ticks past 0.4s)
+    run_until(r, lambda st: st.get("A").status != "merging", ticks=400)
     t = c.state().get("A")
     assert t.status != "done", "ancestry alone must not complete a reverted integration"
     assert t.merge_evidence, "failed gate must leave durable evidence"
@@ -328,6 +331,94 @@ def t_long_acceptance_does_not_block_scheduling(tmp):
         c.state().get("B").status
 
 
+class FakeAgents:
+    def __init__(self):
+        self.started = []
+        self.prompts = {}
+
+    def live(self, name):
+        return False
+
+    def start(self, name, kind, cwd, args=None):
+        self.started.append((name, str(cwd)))
+        return True
+
+    def prompt(self, name, text):
+        self.prompts[name] = text
+
+    def press_enter(self, name):
+        pass
+
+
+def t_repair_clone_starts_at_rejected_commit_with_findings(tmp):
+    from codic import worktree
+    f, repo = base(tmp)
+    c = Controller(f)
+    a = commit_file(repo, "A", "a.txt", "A\n")
+    c.add_ticket("add-1", "1", title="t1", role="implementer", question="Q?",
+                 acceptance="true", files=["a.txt"], deps=[], priority=0,
+                 actor=MAINT)
+    cl = c.claim("c-1", "1", worker="w-1", actor=IMPL, session="w-1")
+    c.submit("s-1", "1", worker="w-1", lease_epoch=cl.result["lease_epoch"],
+             commit=a, evidence="e1", actor=IMPL)
+    c.verdict("v-1", "1", reviewer="r1", decision="reject",
+              findings=["missing empty-file handling"], review_of=a, actor=REV)
+    t = c.state().get("1")
+    assert t.status == "proposed" and t.repairs == 1 and t.commit == a, \
+        "reject must requeue with the rejected commit retained"
+    assert t.projection().get("findings"), "projection must carry findings"
+    # a fresh ticket in the same pass must still branch from the target
+    c.add_ticket("add-2", "2", title="t2", role="implementer", question="Q?",
+                 acceptance="true", files=["b.txt"], deps=[], priority=0,
+                 actor=MAINT)
+    main_tip = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    r = runner(f)
+    ag = FakeAgents()
+    r.agents = ag
+    import os
+    os.environ["CODIC_ROOT"] = str(f.root)  # normally set by Runner.run
+    acts = r._schedule_native()
+    assert set(acts) == {"1", "2"}, acts
+    t1 = c.state().get("1")
+    clone1 = worktree.path_for(repo, "1", t1.lease_epoch)
+    head1 = git(clone1, "rev-parse", "HEAD").stdout.strip()
+    assert head1 == a, "repair clone must start at the rejected commit"
+    t2 = c.state().get("2")
+    clone2 = worktree.path_for(repo, "2", t2.lease_epoch)
+    head2 = git(clone2, "rev-parse", "HEAD").stdout.strip()
+    assert head2 == main_tip, "a fresh attempt must branch from the target"
+    name = next(n for n, cwd in ag.started if cwd == str(clone1))
+    p = ag.prompts[name]
+    assert "missing empty-file handling" in p, "repair prompt must carry findings"
+    assert a in p, "repair prompt must name the rejected commit"
+    assert "continue from it" in p
+
+
+def t_repair_scope_covers_the_whole_branch(tmp):
+    from codic import worktree
+    f, repo = base(tmp)
+    # implementation A adds its file plus an out-of-scope sneaky file
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "checkout", "-q", "-B", "repairdemo", sha)
+    (repo / "a.txt").write_text("A\n")
+    (repo / "sneaky.txt").write_text("out of scope\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "A")
+    a = git(repo, "rev-parse", "HEAD").stdout.strip()
+    # the repair touches only the declared scope
+    (repo / "a.txt").write_text("A fixed\n")
+    git(repo, "add", "a.txt")
+    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "repair")
+    repair = git(repo, "rev-parse", "HEAD").stdout.strip()
+    # the repair delta alone is scope-blind: that is the bug
+    assert worktree.verify_scope(repo, repair, ["a.txt"]) == [], \
+        "single-commit diff should (by design) miss the earlier violation"
+    # with the integration base the cumulative violation is caught
+    viol = worktree.verify_scope(repo, repair, ["a.txt"], base="main")
+    assert viol == ["sneaky.txt"], viol
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("merge recovery requires verification evidence", t_merge_recovery_needs_verification),
@@ -337,6 +428,8 @@ if __name__ == "__main__":
         ("acceptance resources use the window lifecycle", t_acceptance_resource_lifecycle),
         ("long integration does not block scheduling", t_long_integration_does_not_block_scheduling),
         ("long acceptance does not block scheduling", t_long_acceptance_does_not_block_scheduling),
+        ("repair clone starts at rejected commit with findings", t_repair_clone_starts_at_rejected_commit_with_findings),
+        ("repair scope covers the whole branch", t_repair_scope_covers_the_whole_branch),
     ]:
         check(name, fn)
     print()

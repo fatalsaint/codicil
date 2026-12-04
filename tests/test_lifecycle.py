@@ -304,7 +304,7 @@ def t_worker_idle_grace_builds_submission(tmp):
     seen = []
     real = agent_worker.finalize_implement
 
-    def fake(root, repo, binp, tid, ep, worker, model, clone):
+    def fake(root, repo, binp, tid, ep, worker, model, clone, base="main"):
         seen.append((tid, ep, worker, model))
         c.submit(f"su-{tid}", tid, worker=worker, lease_epoch=ep,
                  commit="ca", evidence="e1", actor=IMPL)

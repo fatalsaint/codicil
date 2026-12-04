@@ -139,14 +139,35 @@ def _run_agent(cap: Capacity, model: str, prompt: str, cwd: Path) -> tuple[int, 
 
 def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
     files = ", ".join(t.get("files", [])) or "(none declared)"
+    repairs = int(t.get("repairs", 0) or 0)
+    rework = ""
+    if repairs:
+        findings = t.get("findings") or []
+        rejected = ""
+        lines = []
+        for x in findings:
+            if isinstance(x, dict) and x.get("rejected_commit"):
+                rejected = str(x["rejected_commit"])
+            elif isinstance(x, dict):
+                lines.extend(f"- {k}: {v}" for k, v in x.items())
+            elif x:
+                lines.append(f"- {x}")
+        rej = f" The previous attempt at commit {rejected} was rejected." if rejected else ""
+        rework = ("\n# Repair (attempt {n}){rej}\n"
+                  "The reviewed implementation is checked out in this clone; "
+                  "continue from it and fix the findings. Do not re-implement "
+                  "from scratch.\nFindings from the rejection:\n"
+                  "{lines}\n").format(n=repairs + 1, rej=rej,
+                                      lines="\n".join(lines) or "- (none recorded)")
     return (
         f"{_skill('implementer')}\n\n"
         f"# Ticket {tid}: {t.get('title', tid)}\n"
         f"Repository: {_repo()}\n"
         f"Question: {t.get('question', '')}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
-        f"Write scope (modify ONLY these paths): {files}\n\n"
-        f"# Laws\n{laws}\n\n"
+        f"Write scope (modify ONLY these paths): {files}\n"
+        f"{rework}"
+        f"\n# Laws\n{laws}\n\n"
         "Implement the ticket now. Do not run git commands; the harness commits "
         "and records evidence. Stop when the acceptance criteria are met."
     )
@@ -552,7 +573,8 @@ def approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
     return _build_approve_prompt(tid, t, commit, diff, laws, evidence) + tail
 
 
-def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone) -> int:
+def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
+                       base="main") -> int:
     """Build the implementer submission from the clone after the agent's turn
     has settled (Herdr lifecycle, never a marker file): commit it, enforce
     write scope, bring the commit into the repo, and submit. The resulting
@@ -573,7 +595,9 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone) -> in
                        "--substantive", op=f"af-{tid}-{epoch}").returncode
     worktree.fetch_into(Path(repo), clone, tid, int(epoch))
     t = _ticket_at(root, binp, tid)
-    viol = worktree.verify_scope(clone, sha, list(t.get("files", [])))
+    # Cumulative scope: for a repair the diff against the commit's own parent
+    # hides paths the rejected implementation introduced.
+    viol = worktree.verify_scope(clone, sha, list(t.get("files", [])), base=base)
     if viol:
         # Work-product failure: the attempt violated its write scope.
         return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",

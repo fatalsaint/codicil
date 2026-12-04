@@ -85,6 +85,7 @@ class Ticket:
             "deps": list(self.deps), "lease_epoch": self.lease_epoch,
             "leased_to": self.leased_to, "attempts": self.attempts,
             "repairs": self.repairs, "objective": self.objective,
+            "findings": list(self.findings),
             "contract_rev": self.contract_rev,
             "contract_digest": self.contract_digest, "commit": self.commit,
             "evidence": self.evidence, "pinned_contract": self.pinned_contract,

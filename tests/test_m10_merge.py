@@ -108,6 +108,19 @@ def head(repo: Path) -> str:
     return git(repo, "rev-parse", "refs/heads/main").stdout.strip()
 
 
+def settle(r: Runner, timeout: float = 90.0) -> None:
+    """Integration runs as a detached child; give it time to settle instead of
+    trusting the synchronous fast-path window. Re-runs only the merge phase:
+    a full extra tick would dispatch released dependents early."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r._merge()
+        if not any(t.status == "merging"
+                   for t in r.c.state().tickets.values()):
+            return
+        time.sleep(0.05)
+
+
 def t_combined_gates_fail_and_leave_target(tmp):
     f, repo = repo_with_capacity(tmp, ["test ! -f b.txt"])
     a = commit_file(repo, "fa", "a.txt", "A\n")
@@ -116,10 +129,12 @@ def t_combined_gates_fail_and_leave_target(tmp):
     add_approved(c, "A", a, ["a.txt"])
     r = runner(f, ["test ! -f b.txt"])
     r.tick()
+    settle(r)
     assert c.state().get("A").status == "done", c.state().get("A").status
     mid = head(repo)
     add_approved(c, "B", b, ["b.txt"])
     r.tick()
+    settle(r)
     tb = c.state().get("B")
     assert tb.status == "proposed", tb.status
     assert head(repo) == mid, "failed gate must not move the target branch"
@@ -146,6 +161,7 @@ def t_head_change_is_retried(tmp):
     add_approved(c, "A", a, ["a.txt"])
     r = runner(f, [gate])
     r.tick()
+    settle(r)
     assert c.state().get("A").status == "done", c.state().get("A").status
     subjects = git(repo, "log", "--format=%s", "main").stdout
     assert "external" in subjects and "Integrate ticket A" in subjects, subjects
@@ -165,6 +181,7 @@ def t_interrupted_publish_reconciled(tmp):
     # controller died before merge_complete; a restart must reconcile, not merge twice
     r = runner(f, [])
     r.tick()
+    settle(r)
     assert c.state().get("A").status == "done", c.state().get("A").status
     assert head(repo) == published
     merges = int(git(repo, "rev-list", "--count", "--merges",
@@ -187,6 +204,7 @@ def t_success_releases_dependents(tmp):
         assert "blocked" in str(e), str(e)
     r = runner(f, ["test -f a.txt"])
     r.tick()
+    settle(r)
     assert c.state().get("A").status == "done"
     assert (repo / "a.txt").read_text() == "A\n", "clean worktree must follow main"
     c.claim("cb2", "B", worker="w2", actor=IMPL)
@@ -208,10 +226,12 @@ def t_conflict_is_durable_and_repairable(tmp):
     add_approved(c, "A", a, ["same.txt"])
     r = runner(f, [])
     r.tick()
+    settle(r)
     assert c.state().get("A").status == "done"
     mid = head(repo)
     add_approved(c, "B", b, ["same.txt"])
     r.tick()
+    settle(r)
     tb = c.state().get("B")
     assert tb.status == "proposed", tb.status
     assert head(repo) == mid
@@ -230,6 +250,7 @@ def t_failed_gate_records_durable_evidence(tmp):
     before = head(repo)
     r = runner(f, ["false"])
     r.tick()
+    settle(r)
     t = c.state().get("A")
     assert t.status == "proposed" and t.merge_evidence, t.projection()
     ev = (f.evidence_dir / t.merge_evidence).read_text()
