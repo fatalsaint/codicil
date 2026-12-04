@@ -615,8 +615,13 @@ def cmd_agents(f: Codic, a) -> int:
     except Exception:  # noqa: BLE001
         ws = None
     rows = []
+    if not ws:
+        # Never list the whole session: an unknown workspace means we cannot
+        # tell our agents from anyone else's.
+        print(json.dumps(rows, sort_keys=True))
+        return 0
     for name, ag in h.list().items():
-        if ws and ag.get("workspace_id") != ws:
+        if ag.get("workspace_id") != ws:
             continue
         it = intents.get(name, {})
         rows.append({"name": name, "role": it.get("kind"), "ticket": it.get("ticket"),
