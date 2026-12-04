@@ -24,6 +24,7 @@ ENVELOPE = ("v", "seq", "op_id", "type", "at", "actor", "ticket", "payload", "re
 # policy language and no free-form event.
 PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.add":       {"contract": True, "deps": False, "priority": False,
+                         "priority_class": False,
                          "role": True, "title": True, "objective": False},
     "ticket.claim":     {"worker": True, "lease_epoch": True, "contract_digest": True,
                          "law_rev": True, "lease_deadline": False, "session": False,
@@ -54,8 +55,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.requeue":   {"reason": True},
     "ticket.amend":     {"contract": True, "contract_digest": True,
                          "contract_rev": True, "by": False, "deps": False,
-                         "priority": False},
-    "ticket.priority":  {"priority": True},
+                         "priority": False, "priority_class": False},
+    "ticket.priority":  {"priority": True, "priority_class": False},
     "ticket.hold":      {"reason": True},
     "ticket.resume":    {},
     "ticket.cancel":    {"reason": True},

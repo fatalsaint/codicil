@@ -166,7 +166,7 @@ class Runner:
                     acceptance=("Independent acceptance at one commit: the "
                                 "configured commands pass and the integration "
                                 "review finds no unaddressed cohesion gap."),
-                    files=[], deps=cand["deps"], priority=0, actor=CONT,
+                    files=[], deps=cand["deps"], priority=None, actor=CONT,
                     objective=obj.id, kind="acceptance",
                     gate_for=obj.id, scope_digest=cand["scope_digest"],
                     spec=self._spec_for(obj), commands=cand["commands"],
@@ -472,9 +472,9 @@ class Runner:
         state = self.c.state()
         cap = self.c.capacity
         launched: list[str] = []
-        for t in state.tickets.values():
-            if t.status != "review_ready" or not t.commit:
-                continue
+        candidates = [t for t in state.tickets.values()
+                      if t.status == "review_ready" and t.commit]
+        for t in eligibility.priority_order(state, candidates):
             c8 = t.commit[:8]
             agent = f"rev-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
             if self.agents.live(agent):
@@ -531,9 +531,9 @@ class Runner:
         state = self.c.state()
         cap = self.c.capacity
         launched: list[str] = []
-        for t in state.tickets.values():
-            if t.status != "approval_ready" or not t.commit:
-                continue
+        candidates = [t for t in state.tickets.values()
+                      if t.status == "approval_ready" and t.commit]
+        for t in eligibility.priority_order(state, candidates):
             c8 = t.commit[:8]
             agent = f"appr-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
             if self.agents.live(agent):
@@ -733,10 +733,11 @@ class Runner:
             except Rejection:
                 pass
 
-        # 2. launch workers deferred behind pre-exec readiness.
-        for t in state.tickets.values():
-            if t.status != "implementing" or not t.session:
-                continue
+        # 2. launch workers deferred behind pre-exec readiness, highest
+        #    effective priority first.
+        waiting = [t for t in state.tickets.values()
+                   if t.status == "implementing" and t.session]
+        for t in eligibility.priority_order(state, waiting):
             if self.backend.live(t.session):
                 continue
             intent = by_sess.get(t.session)
@@ -777,9 +778,9 @@ class Runner:
         state = self.c.state()
         cap = self.c.capacity
         launched, held = [], []
-        for t in state.tickets.values():
-            if t.status != "review_ready" or not t.commit:
-                continue
+        candidates = [t for t in state.tickets.values()
+                      if t.status == "review_ready" and t.commit]
+        for t in eligibility.priority_order(state, candidates):
             c8 = t.commit[:8]
             session = f"r-{_slug(t.id)}-{_slug(c8)}"
             if self.backend.live(session):
@@ -817,9 +818,9 @@ class Runner:
         state = self.c.state()
         cap = self.c.capacity
         launched, held = [], []
-        for t in state.tickets.values():
-            if t.status != "approval_ready" or not t.commit:
-                continue
+        candidates = [t for t in state.tickets.values()
+                      if t.status == "approval_ready" and t.commit]
+        for t in eligibility.priority_order(state, candidates):
             c8 = t.commit[:8]
             session = f"a-{_slug(t.id)}-{_slug(c8)}"
             if self.backend.live(session):
@@ -859,17 +860,17 @@ class Runner:
         state = self.c.state()
         merged = []
         # 1. move approved tickets into merging (re-checks the reviewed revision)
-        for t in state.tickets.values():
-            if t.status == "merge_ready":
-                try:
-                    self.c.merge_start(f"ms-{t.id}-{t.commit[:8]}", t.id, actor=MERGE)
-                except Rejection:
-                    continue
+        approved = [t for t in state.tickets.values() if t.status == "merge_ready"]
+        for t in eligibility.priority_order(state, approved):
+            try:
+                self.c.merge_start(f"ms-{t.id}-{t.commit[:8]}", t.id, actor=MERGE)
+            except Rejection:
+                continue
         # 2. integrate every merging ticket; verify against actual external state
         state = self.c.state()
-        for t in state.tickets.values():
-            if t.status != "merging" or not t.commit:
-                continue
+        merging = [t for t in state.tickets.values()
+                   if t.status == "merging" and t.commit]
+        for t in eligibility.priority_order(state, merging):
             c8 = t.commit[:8]
             self.intents.record(f"merge-{t.id}-{c8}", kind="merge", ticket=t.id,
                                 session=f"merge-{t.id}-{c8}", cmd=["merge", t.commit],

@@ -82,6 +82,14 @@ class Controller:
         pol = policy_mod.Policy.load(self.f.policy_path)
         self.capacity, self.policy = cap, pol
 
+    def _priority(self, value) -> tuple[int, str]:
+        """Resolve a priority class/integer before the transaction; an unknown
+        class is a refusal, never an implicit default."""
+        try:
+            return self.capacity.resolve_priority(value)
+        except ValueError as e:
+            raise Rejection(f"priority: {e}") from None
+
     # -- transaction core --------------------------------------------------
     def _transact(self, op_id: str, etype: str, ticket: str | None,
                   actor: dict, build) -> Outcome:
@@ -97,12 +105,12 @@ class Controller:
                       result=result)
             self.journal.append(ev)
             model.apply(state, ev)
-            projections.render(self.f, state)
+            projections.render(self.f, state, capacity=self.capacity)
             return Outcome(result, False, ev.seq)
 
     # -- planning ----------------------------------------------------------
     def add_ticket(self, op_id, tid, *, title, role, question, acceptance,
-                   files, deps, priority, actor, objective="",
+                   files, deps, priority=None, actor, objective="",
                    resources=None, kind="", workload="",
                    workload_timeout=0, gate_for="", scope_digest="",
                    spec="", commands=None, attempt=0,
@@ -130,14 +138,19 @@ class Controller:
                 raise Rejection("an acceptance gate needs at least one command")
 
         def build(state: model.State):
+            priority_value, priority_class = self._priority(priority)
             if str(tid) in state.tickets:
                 raise Rejection(f"ticket {tid} already exists")
             dep_ids = [str(d) for d in deps]
             eligibility.check_deps(state, dep_ids)
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
-            payload = {"contract": contract, "deps": dep_ids, "priority": int(priority),
+            payload = {"contract": contract, "deps": dep_ids,
+                       "priority": priority_value,
+                       "priority_class": priority_class,
                        "role": role, "title": title, "objective": str(objective)}
-            result = {"ticket": str(tid), "status": "proposed", "contract_digest": digest}
+            result = {"ticket": str(tid), "status": "proposed",
+                      "contract_digest": digest, "priority": priority_value,
+                      "priority_class": priority_class}
             return payload, result
         return self._transact(op_id, "ticket.add", str(tid), actor, build)
 
@@ -784,8 +797,18 @@ class Controller:
         the amendment is refused as an out-of-authority decision. The new
         contract is stored as a new revision, the prior one is kept in history,
         and any verdict bound to the superseded contract is invalidated (the
-        ticket returns to proposed if it had advanced)."""
+        ticket returns to proposed if it had advanced). A priority-only
+        amendment is routed through set_priority, so it never fences active
+        work or invalidates a verdict."""
+        if (priority is not None and question is None and acceptance is None
+                and files is None and deps is None and resources is None
+                and kind is None and workload is None
+                and workload_timeout is None):
+            return self.set_priority(op_id, tid, priority=priority, actor=actor)
+
         def build(state: model.State):
+            priority_value, priority_class = (
+                self._priority(priority) if priority is not None else (None, None))
             t = self._need(state, tid)
             if t.status in ("done", "cancelled"):
                 raise Rejection(f"ticket {tid} is {t.status}; cannot amend")
@@ -819,21 +842,27 @@ class Controller:
             payload = {"contract": contract, "contract_digest": digest,
                        "contract_rev": t.contract_rev + 1, "by": actor.get("id", ""),
                        "deps": dep_ids,
-                       "priority": int(priority) if priority is not None else t.priority}
+                       "priority": priority_value,
+                       "priority_class": priority_class}
             return payload, {"ticket": str(tid), "contract_rev": t.contract_rev + 1,
                              "contract_digest": digest,
+                             "priority": t.priority if priority_value is None else priority_value,
+                             "priority_class": t.priority_class if priority_class is None else priority_class,
                              "verdict_invalidated": bool(t.review) or t.status != "proposed"}
         return self._transact(op_id, "ticket.amend", str(tid), actor, build)
 
     def set_priority(self, op_id, tid, *, priority, actor) -> Outcome:
-        """Maintainer prioritization: higher runs first among equally-unblocking
-        ready work (see eligibility ranking)."""
+        """Maintainer prioritization. The new class/value affects future
+        scheduling only; an active lease, review or merge is never preempted."""
+
         def build(state: model.State):
+            priority_value, priority_class = self._priority(priority)
             t = self._need(state, tid)
             if t.status in ("done", "cancelled"):
                 raise Rejection(f"ticket {tid} is {t.status}; cannot reprioritize")
-            return ({"priority": int(priority)},
-                    {"ticket": str(tid), "priority": int(priority)})
+            return ({"priority": priority_value, "priority_class": priority_class},
+                    {"ticket": str(tid), "priority": priority_value,
+                     "priority_class": priority_class})
         return self._transact(op_id, "ticket.priority", str(tid), actor, build)
 
     # -- planning / adaptation (SPEC 8) -----------------------------------
@@ -898,6 +927,7 @@ class Controller:
             self._check_plan_acyclic(state, new_deps)
             p_adds = []
             for a in adds:
+                prio_value, prio_class = self._priority(a.get("priority"))
                 contract = {"question": a.get("question", ""),
                             "acceptance": a.get("acceptance", ""),
                             "files": list(a.get("files", [])), "role": a["role"],
@@ -907,7 +937,8 @@ class Controller:
                             "workload_timeout": int(a.get("workload_timeout", 0) or 0)}
                 digest = contracts.store(self.f.contracts_dir, str(a["id"]), contract)
                 p_adds.append({"id": str(a["id"]), "title": a.get("title", str(a["id"])),
-                               "role": a["role"], "priority": int(a.get("priority", 0)),
+                               "role": a["role"], "priority": prio_value,
+                               "priority_class": prio_class,
                                "objective": str(a.get("objective", "")),
                                "deps": [str(d) for d in a.get("deps", [])],
                                "contract": contract, "contract_digest": digest})
@@ -930,10 +961,14 @@ class Controller:
                                          if m.get("workload_timeout") is not None
                                          else int(t.contract.get("workload_timeout", 0) or 0))}
                 digest = contracts.store(self.f.contracts_dir, str(m["id"]), contract)
+                prio_value, prio_class = (
+                    self._priority(m["priority"]) if m.get("priority") is not None
+                    else (None, None))
                 p_amends.append({"id": str(m["id"]), "contract": contract,
                                  "contract_digest": digest, "contract_rev": t.contract_rev + 1,
                                  "deps": ([str(d) for d in m["deps"]] if m.get("deps") is not None else None),
-                                 "priority": (int(m["priority"]) if m.get("priority") is not None else None),
+                                 "priority": prio_value,
+                                 "priority_class": prio_class,
                                  "by": actor.get("id", "")})
             return ({"adds": p_adds, "amends": p_amends},
                     {"added": [a["id"] for a in p_adds],
@@ -1056,7 +1091,7 @@ class Controller:
                         continue  # superseded by a concurrent transition; nothing to do
                     if not out.deduped:
                         expired.append(t.id)
-        drift = projections.verify(self.f, self.state())
+        drift = projections.verify(self.f, self.state(), capacity=self.capacity)
         return {"seq": self.state().seq, "expired_leases": expired, "projection_drift": drift}
 
     # -- helpers -----------------------------------------------------------

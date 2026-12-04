@@ -24,7 +24,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import __version__, contracts, laws, model, projections, resources as res_mod
+from . import (__version__, contracts, eligibility, laws, model, projections,
+               resources as res_mod)
 from .controller import Controller, Outcome, Rejection
 from .journal import Journal, JournalError
 from .paths import Codic
@@ -95,11 +96,19 @@ def cmd_ticket_priority(f: Codic, a) -> int:
 
 
 def cmd_ticket_show(f: Codic, a) -> int:
-    t = Controller(f).state().get(a.id)
+    c = Controller(f)
+    state = c.state()
+    t = state.get(a.id)
     if t is None:
         print(f"no ticket {a.id}", file=sys.stderr)
         return 1
-    print(json.dumps(t.projection(), sort_keys=True, indent=1))
+    out = t.projection()
+    out["priority_class"] = (t.priority_class
+                             or c.capacity.priority_class_name(t.priority))
+    effective = eligibility.effective_priority(state, t.id)
+    out["effective_priority"] = effective
+    out["effective_priority_class"] = c.capacity.priority_class_name(effective)
+    print(json.dumps(out, sort_keys=True, indent=1))
     return 0
 
 
@@ -318,21 +327,40 @@ def _ready_ids(c: Controller) -> list[str]:
 
 
 def cmd_board(f: Codic, a) -> int:
-    state = Controller(f).state()
-    projections.render(f, state)
+    c = Controller(f)
+    state = c.state()
+    projections.render(f, state, capacity=c.capacity)
     print(f.board_path.read_text())
     return 0
 
 
 def cmd_status(f: Codic, a) -> int:
-    state = Controller(f).state()
+    c = Controller(f)
+    state = c.state()
     counts: dict[str, int] = {}
     for t in state.tickets.values():
         key = "ready" if model.is_ready(state, t) else (
             "blocked" if model.is_blocked(state, t) else t.status)
         counts[key] = counts.get(key, 0) + 1
-    print(json.dumps({"admission": state.admission, "law_rev": state.law_rev,
-                      "seq": state.seq, "counts": counts}, sort_keys=True))
+    memo = eligibility.effective_priorities(state)
+    ordered = eligibility.priority_order(state, state.tickets.values(), memo)
+    tickets = [
+        {"id": t.id, "status": t.status,
+         "declared": t.priority,
+         "declared_class": (t.priority_class
+                            or c.capacity.priority_class_name(t.priority)),
+         "effective": memo.get(t.id, t.priority),
+         "effective_class": c.capacity.priority_class_name(
+             memo.get(t.id, t.priority))}
+        for t in ordered
+    ]
+    print(json.dumps({
+        "admission": state.admission, "law_rev": state.law_rev,
+        "seq": state.seq, "counts": counts,
+        "priorities": {"default": c.capacity.priority_default,
+                       "classes": c.capacity.priority_classes,
+                       "tickets": tickets},
+    }, sort_keys=True))
     return 0
 
 
@@ -778,21 +806,9 @@ def cmd_runner(f: Codic, a) -> int:
     return 2
 
 
-PRIORITY_NAMES = {"low": 0, "normal": 50, "high": 100, "urgent": 200}
-
-
 def cmd_ticket_prioritize(f: Codic, a) -> int:
-    level = a.level.lower()
-    if level in PRIORITY_NAMES:
-        priority = PRIORITY_NAMES[level]
-    else:
-        try:
-            priority = int(level)
-        except ValueError:
-            print(f"priority {a.level!r}: use low|normal|high|urgent or an integer",
-                  file=sys.stderr)
-            return 2
-    return _emit(Controller(f).set_priority(_op(a), a.id, priority=priority, actor=MAINT))
+    return _emit(Controller(f).set_priority(_op(a), a.id, priority=a.level,
+                                            actor=MAINT))
 
 
 def _parse_amend_doc(text: str) -> dict:
@@ -809,7 +825,7 @@ def _parse_amend_doc(text: str) -> dict:
         if k in ("files", "deps"):
             data[k] = [x.strip() for x in v.strip("[]").split(",") if x.strip()]
         elif k == "priority":
-            data[k] = int(v)
+            data[k] = v
         else:
             data[k] = v
     return data
@@ -974,7 +990,9 @@ def build_parser() -> argparse.ArgumentParser:
     ta.add_argument("id"); ta.add_argument("--title", required=True)
     ta.add_argument("--role", required=True); ta.add_argument("--question", required=True)
     ta.add_argument("--accept", required=True); ta.add_argument("--file", action="append")
-    ta.add_argument("--blocked-by", action="append"); ta.add_argument("--priority", type=int, default=0)
+    ta.add_argument("--blocked-by", action="append")
+    ta.add_argument("--priority", default=None,
+                    help="priority class name or integer (default: normal)")
     ta.add_argument("--resource", action="append", help="required managed resource")
     ta.add_argument("--kind", default="", help="validation for a supervised window")
     ta.add_argument("--workload", default="", help="validation workload command")
@@ -987,9 +1005,11 @@ def build_parser() -> argparse.ArgumentParser:
     tam.add_argument("--kind", default=None); tam.add_argument("--workload", default=None)
     tam.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=None)
     tam.add_argument("--amend-file", dest="amend_file", default="")
-    tam.add_argument("--priority", type=int); tam.set_defaults(fn=cmd_ticket_amend)
+    tam.add_argument("--priority", default=None,
+                     help="priority class name or integer")
+    tam.set_defaults(fn=cmd_ticket_amend)
     tp = t.add_parser("priority"); mut(tp)
-    tp.add_argument("id"); tp.add_argument("priority", type=int)
+    tp.add_argument("id"); tp.add_argument("priority")
     tp.set_defaults(fn=cmd_ticket_priority)
     tpr = t.add_parser("prioritize"); mut(tpr)
     tpr.add_argument("id"); tpr.add_argument("level")

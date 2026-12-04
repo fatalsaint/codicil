@@ -38,13 +38,45 @@ codic submit 1 --worker w1 --epoch 1 --commit SHA --evidence EV
 codic verdict 1 accept --reviewer r1 --commit SHA --model mr
 codic approve 1 accept --approver a1 --commit SHA --model ma
 codic requeue|hold|resume|cancel 1 --reason ...
-codic ticket priority 1 100
-codic ticket amend 1 --accept "new scope"   # invalidates bound verdicts
+codic ticket priority 1 high              # class name or integer
+codic ticket prioritize 1 urgent          # equivalent
+codic ticket amend 1 --priority high      # prospective; active work is not preempted
+codic ticket amend 1 --accept "new scope" # invalidates bound verdicts
 ```
 
 Run the fleet: `codic run --max-workers 3 --interval 1.0`. The runner is a
 foreground loop, not a daemon; stop it any time. Restart reconciles from the
 journal and never double-launches or leaks capacity.
+
+## Priority classes
+
+Priorities are optional named classes mapped to integers. Higher values run
+first; the default class is `normal`. Configure them in `capacity.toml`:
+
+```toml
+[priority]
+default = "normal"
+[priority.classes]
+low = -100
+normal = 0
+high = 100
+urgent = 1000
+```
+
+`codic ticket add` and `codic ticket amend` accept a class name or an integer.
+Priority changes are journaled and apply to future claims, reviews, approvals
+and integrations; an active worker is never preempted.
+
+Selection uses the effective priority: a ticket inherits the highest declared
+priority of every unfinished ticket that transitively depends on it. Urgent
+downstream work therefore accelerates its prerequisites. Equal effective
+priorities are FIFO by creation sequence. Priority never makes blocked work
+eligible and never bypasses dependencies, resource restrictions, reviewer or
+approver independence, policy or spending authority.
+
+`codic status`, `codic board` and `codic ticket show` expose both the declared
+and effective priority. The planner assigns a class to each proposed ticket
+based on its value to the current milestone or project acceptance.
 
 ## Laws, policy, authority, budget
 

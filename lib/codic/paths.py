@@ -185,6 +185,14 @@ CAPACITY_TEMPLATE = """\
 # [policy]
 # strict_family_separation = false # false only when one model family is all you have
 #
+# [priority]                       # named classes; higher values run first
+# default = "normal"
+# [priority.classes]
+# low = -100
+# normal = 0
+# high = 100
+# urgent = 1000
+#
 # [notifications]
 # command = "notify-send codic"   # JSON event on stdin; detached, bounded
 # timeout_secs = 30

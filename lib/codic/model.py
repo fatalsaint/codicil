@@ -30,6 +30,7 @@ class Ticket:
     priority: int
     contract: dict
     contract_digest: str
+    priority_class: str = ""
     deps: list = field(default_factory=list)
     status: str = "proposed"
     held: bool = False
@@ -70,7 +71,8 @@ class Ticket:
             "question": self.contract.get("question", ""),
             "acceptance": self.contract.get("acceptance", ""),
             "files": list(self.contract.get("files", [])),
-            "priority": self.priority, "status": self.status, "held": self.held,
+            "priority": self.priority, "priority_class": self.priority_class,
+            "status": self.status, "held": self.held,
             "deps": list(self.deps), "lease_epoch": self.lease_epoch,
             "leased_to": self.leased_to, "attempts": self.attempts,
             "repairs": self.repairs, "objective": self.objective,
@@ -156,9 +158,14 @@ def _release(state: "State", t: "Ticket", *, restored: bool = False) -> None:
 
 
 def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
-           deps, priority, by: str, at: str) -> None:
-    """Apply a contract amendment and invalidate any verdict bound to the
-    superseded contract. Shared by ticket.amend and a plan batch."""
+           deps, priority, priority_class, by: str, at: str) -> None:
+    """Apply a contract amendment. Only a contract or dependency change
+    invalidates bound verdicts and fences active work; a priority-only change
+    is prospective and non-preemptive."""
+    old_digest = t.contract_digest
+    old_deps = list(t.deps)
+    invalidate = digest != old_digest or (
+        deps is not None and list(deps) != old_deps)
     t.contract = contract
     t.contract_digest = digest
     t.contract_rev = int(rev)
@@ -166,17 +173,20 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
         t.deps = list(deps)
     if priority is not None:
         t.priority = int(priority)
+    if priority_class is not None:
+        t.priority_class = str(priority_class)
     t.contract_history.append({"rev": int(rev), "digest": digest, "at": at, "by": by})
-    t.review = {}
-    if t.status in ("implementing", "review_ready", "approval_ready",
-                    "merge_ready", "merging"):
-        t.status = "proposed"
-        t.lease_epoch += 1        # fence any in-flight worker on the old contract
-        t.leased_to = None
-        t.lease_deadline = ""
-        t.model = t.provider = None
-        t.resources = []
-        _release(state, t)
+    if invalidate:
+        t.review = {}
+        if t.status in ("implementing", "review_ready", "approval_ready",
+                        "merge_ready", "merging"):
+            t.status = "proposed"
+            t.lease_epoch += 1    # fence any in-flight worker on the old contract
+            t.leased_to = None
+            t.lease_deadline = ""
+            t.model = t.provider = None
+            t.resources = []
+            _release(state, t)
     t.updated_at = at
 
 
@@ -190,6 +200,7 @@ def apply(state: State, ev: Event) -> State:
         c = p["contract"]
         state.tickets[cid] = Ticket(
             id=cid, title=p["title"], role=p["role"], priority=int(p.get("priority", 0)),
+            priority_class=str(p.get("priority_class", "")),
             contract=c, contract_digest=contracts.digest(c), deps=list(p.get("deps", [])),
             objective=str(p.get("objective", "")),
             status="proposed", created_at=at, updated_at=at, created_seq=ev.seq)
@@ -354,10 +365,13 @@ def apply(state: State, ev: Event) -> State:
     elif ev.type == "ticket.amend":
         t = state.tickets[str(ev.ticket)]
         _amend(state, t, p["contract"], p["contract_digest"], int(p["contract_rev"]),
-               p.get("deps"), p.get("priority"), p.get("by", ""), at)
+               p.get("deps"), p.get("priority"), p.get("priority_class"),
+               p.get("by", ""), at)
     elif ev.type == "ticket.priority":
         t = state.tickets[str(ev.ticket)]
         t.priority = int(p["priority"])
+        if "priority_class" in p:
+            t.priority_class = str(p.get("priority_class") or "")
         t.updated_at = at
     elif ev.type == "ticket.cancel":
         t = state.tickets[str(ev.ticket)]
@@ -554,7 +568,8 @@ def apply(state: State, ev: Event) -> State:
             c = a["contract"]
             state.tickets[cid] = Ticket(
                 id=cid, title=a["title"], role=a["role"],
-                priority=int(a.get("priority", 0)), contract=c,
+                priority=int(a.get("priority", 0)),
+                priority_class=str(a.get("priority_class", "")), contract=c,
                 contract_digest=contracts.digest(c), deps=list(a.get("deps", [])),
                 objective=str(a.get("objective", "")), status="proposed",
                 created_at=at, updated_at=at, created_seq=ev.seq)
@@ -562,7 +577,7 @@ def apply(state: State, ev: Event) -> State:
             t = state.tickets[str(m["id"])]
             _amend(state, t, m["contract"], m["contract_digest"],
                    int(m["contract_rev"]), m.get("deps"), m.get("priority"),
-                   m.get("by", ""), at)
+                   m.get("priority_class"), m.get("by", ""), at)
     elif ev.type == "plan.trigger":
         state.plan_sig = p["sig"]
     else:  # events.from_dict already rejects unknown types; belt and braces

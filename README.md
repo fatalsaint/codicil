@@ -317,7 +317,7 @@ codic law apply            # record the current law revision
 | `codic runner status|stop` | background runner control |
 | `codic start|pause|resume|drain|stop` | fleet admission |
 | `codic status` / `codic board` / `codic events` | observe |
-| `codic ticket add|show|amend|prioritize` | author and adjust work |
+| `codic ticket add|show|amend|priority|prioritize` | author and adjust work, including priority class |
 | `codic claim` / `codic submit` | manual worker protocol |
 | `codic verdict` / `codic approve` | independent review and approval |
 | `codic requeue|hold|resume|cancel` | maintainer lifecycle |

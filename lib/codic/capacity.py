@@ -33,6 +33,13 @@ from pathlib import Path
 
 QUOTA_STATES = ("unknown", "available", "exhausted")
 
+# Lightweight priority classes (Kubernetes PriorityClass at heart): names map
+# to integers, higher runs first. `normal` is the default for anything that
+# does not name a class.
+DEFAULT_PRIORITY_CLASSES = {"low": -100, "normal": 0, "high": 100,
+                            "urgent": 1000}
+DEFAULT_PRIORITY_CLASS = "normal"
+
 
 class CapacityError(Exception):
     pass
@@ -86,6 +93,9 @@ class Capacity:
     pairings: list = field(default_factory=list)
     notification_command: str = ""
     notification_timeout: int = 30
+    priority_classes: dict = field(
+        default_factory=lambda: dict(DEFAULT_PRIORITY_CLASSES))
+    priority_default: str = DEFAULT_PRIORITY_CLASS
 
     @property
     def enabled(self) -> bool:
@@ -127,8 +137,70 @@ class Capacity:
         cap.notification_timeout = int(notif.get("timeout_secs", 30) or 30)
         if cap.notification_timeout < 1:
             raise CapacityError("notifications.timeout_secs must be >= 1")
+        prio = raw.get("priority", {})
+        if not isinstance(prio, dict):
+            raise CapacityError("[priority] must be a table")
+        classes = prio.get("classes")
+        if classes is None:
+            classes = dict(DEFAULT_PRIORITY_CLASSES)
+        if not isinstance(classes, dict) or not classes:
+            raise CapacityError("priority.classes must be a non-empty table")
+        parsed: dict[str, int] = {}
+        for name, value in classes.items():
+            key = str(name).strip()
+            if not key:
+                raise CapacityError("priority class name must not be empty")
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise CapacityError(
+                    f"priority class {key!r} must map to an integer")
+            parsed[key] = int(value)
+        if DEFAULT_PRIORITY_CLASS not in parsed:
+            raise CapacityError(
+                f"priority.classes must include {DEFAULT_PRIORITY_CLASS!r}")
+        default = str(prio.get("default", DEFAULT_PRIORITY_CLASS)).strip()
+        if default.lower() != DEFAULT_PRIORITY_CLASS:
+            raise CapacityError(
+                f"priority.default must be {DEFAULT_PRIORITY_CLASS!r}")
+        cap.priority_classes = parsed
+        cap.priority_default = DEFAULT_PRIORITY_CLASS
         cap._validate()
         return cap
+
+    # -- priority classes --------------------------------------------------
+    def resolve_priority(self, value) -> tuple[int, str]:
+        """Resolve a class name, integer or None (default class) to
+        (integer value, canonical class name). Unknown names fail closed."""
+        if value is None:
+            name = self.priority_default
+            return int(self.priority_classes[name]), name
+        if isinstance(value, bool):
+            raise ValueError("priority must be a class name or an integer")
+        if isinstance(value, int):
+            return int(value), self.priority_class_name(int(value))
+        key = str(value).strip()
+        if key in self.priority_classes:
+            return int(self.priority_classes[key]), key
+        matches = [n for n in self.priority_classes if n.lower() == key.lower()]
+        if len(matches) == 1:
+            name = matches[0]
+            return int(self.priority_classes[name]), name
+        try:
+            number = int(key)
+        except ValueError:
+            raise ValueError(
+                f"unknown priority {value!r}; classes are "
+                f"{sorted(self.priority_classes)} or an integer") from None
+        return number, self.priority_class_name(number)
+
+    def priority_value(self, value) -> int:
+        return self.resolve_priority(value)[0]
+
+    def priority_class_name(self, value) -> str:
+        number = int(value)
+        for name in sorted(self.priority_classes):
+            if int(self.priority_classes[name]) == number:
+                return name
+        return str(number)
 
     def _validate(self) -> None:
         for role, rc in self.roles.items():

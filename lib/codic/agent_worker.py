@@ -211,7 +211,7 @@ def acceptance_prompt(tid: str, t: dict, spec: str, evidence: str,
         '{"decision":"accept"|"reject","reason":"specific evidence",'
         '"corrective":{"add":[{"id":"...","title":"...","role":"implementer",'
         '"question":"...","acceptance":"...","files":["..."],"deps":[],'
-        '"priority":0,"objective":"<objective>"}],"amend":[]}}\n'
+        '"objective":"<objective>"}],"amend":[]}}\n'
         "An accept requires no corrective work."
     )
 
@@ -261,8 +261,15 @@ def finalize_acceptance(root, binp, tid: str, epoch: int, worker: str,
     return _cli_at(root, binp, *args, op=f"accept-{tid}-{epoch}").returncode
 
 
-def _build_planner_prompt(spec: str, roles: list[str], context: str = "") -> str:
+def _build_planner_prompt(spec: str, roles: list[str], context: str = "",
+                          priority_classes: dict | None = None,
+                          default_priority: str = "normal") -> str:
     role_list = ", ".join(roles) or "implementer"
+    classes = priority_classes or {"low": -100, "normal": 0, "high": 100,
+                                   "urgent": 1000}
+    priority_text = ", ".join(
+        f"{name}={value}" for name, value in sorted(
+            classes.items(), key=lambda kv: (kv[1], kv[0])))
     ctx = f"\n\n# Failure context to correct\n{context[:20000]}\n" if context else ""
     return (
         f"{_skill('architect')}\n\n"
@@ -277,11 +284,19 @@ def _build_planner_prompt(spec: str, roles: list[str], context: str = "") -> str
         '"spec":"SPEC.md","acceptance":["<end-to-end command>"]}],'
         ' "add": [{"id":"T1","title":"...","role":"implementer",'
         '"question":"...","acceptance":"...","files":["src/x.py"],'
-        '"deps":[],"priority":0,"objective":"m1"}], "amend": []}\n\n'
+        f'"deps":[],"priority":"{default_priority}","objective":"m1"}}], '
+        '"amend": []}\n\n'
         f"Every ticket MUST use one of these configured roles: {role_list}. "
         "Use 'implementer' for code work; do not invent roles such as tester. "
         "Create ONLY implementation tickets. Do NOT create review, approval or "
         "acceptance-gate tickets: those are created by the controller.\n\n"
+        f"Priority classes (higher runs first): {priority_text}. Default: "
+        f"{default_priority}. Assign each ticket a configured class based on its "
+        "value to the project: higher values for work that directly unblocks the "
+        f"current milestone or project acceptance, {default_priority} for ordinary "
+        "work, lower values for optional polish. Priority only orders eligible "
+        "work; it never bypasses dependencies, capacity, independence, policy or "
+        "spending authority.\n\n"
         "Planning must account for component integration, executable entry "
         "points and actual operator workflows from the start. Do not produce a "
         "board of isolated components. Each milestone must declare observable "
@@ -447,7 +462,10 @@ def plan_from_spec(spec_paths: list[Path], cwd: Path, context: str = "") -> dict
     if not spec.strip():
         raise SystemExit(f"agent_worker: no spec content in {[str(p) for p in spec_paths]}")
     roles = sorted(cap.roles.keys())
-    rc, out, err = _run_agent(cap, model, _build_planner_prompt(spec, roles, context), cwd)
+    rc, out, err = _run_agent(
+        cap, model,
+        _build_planner_prompt(spec, roles, context, cap.priority_classes,
+                              cap.priority_default), cwd)
     if rc != 0:
         raise SystemExit(f"planner agent failed (rc={rc}): {(err or out).strip()[-800:]}")
     data = extract_json(out)
