@@ -877,6 +877,14 @@ sys.exit(0 if ok else 1)
                 continue
             st = self.agents.status(name)
             if st == "gone":
+                if t is not None and self._stage_guarded(kind, t):
+                    # Already fenced and guarded: retire the dead intent, do
+                    # not re-fence. Re-fencing here inflated the guard every
+                    # tick and kept the stage blocked even after the guard
+                    # was cleared (the stale intent re-tripped it instantly).
+                    self._retire_agent(name, intent)
+                    acts.append(name)
+                    continue
                 self._protocol_fail(name, intent, t,
                                     "session exited without a valid submission")
                 acts.append(name)
@@ -985,7 +993,9 @@ sys.exit(0 if ok else 1)
     def _guard_bump(self, kind: str, t) -> None:
         guards = self._guards_read()
         key = self._guard_key(kind, t)
-        guards[key] = int(guards.get(key, 0)) + 1
+        # The counter only matters up to GUARD_CAP; letting it grow (observed
+        # 273 on one key) hides the real number and never changes semantics.
+        guards[key] = min(int(guards.get(key, 0)) + 1, self.GUARD_CAP)
         fs.atomic_write(self._guards_path(), json.dumps(guards, sort_keys=True))
 
     def _retire_agent(self, name: str, intent: dict) -> None:
@@ -999,6 +1009,16 @@ sys.exit(0 if ok else 1)
             try:
                 worktree.cleanup(clone)
             except Exception:  # noqa: BLE001
+                pass
+        # The intent is reconciled (landed, superseded or fenced): retire it.
+        # A dead intent left behind is re-processed every tick: the guard
+        # re-inflates past any cap, and a retry's stable op id no-ops
+        # against the stale record instead of recording the new action.
+        op = str(intent.get("op_id") or "")
+        if op:
+            try:
+                self.intents.remove(op)
+            except Exception:  # noqa: BLE001 - never block retirement
                 pass
         self._lc_clear(name)
 

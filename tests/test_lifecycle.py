@@ -301,6 +301,55 @@ def t_held_ticket_does_not_advance(tmp):
         "resumed ticket must advance again"
 
 
+def t_dead_intent_fences_once(tmp):
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "gone"})
+    review_ready(c, r, ag, tmp)
+    key = r._guard_key("review", c.state().get("A"))
+    acts = r._finalize_agents()
+    assert "rev-a-123456" in acts
+    assert r._guards_read()[key] == 1
+    assert "rev-a-123456" in ag.stopped
+    assert r.intents.by_session() == {}, \
+        "a reconciled intent must be retired, not left for the next tick"
+    # a later tick has nothing to re-fence: no guard growth, no new events
+    n = len(events(f))
+    assert r._finalize_agents() == []
+    assert r._guards_read()[key] == 1, "dead intent must fence exactly once"
+    assert len(events(f)) == n
+
+
+def t_guarded_dead_intent_retires_without_refence(tmp):
+    # legacy state: a guard inflated by the old re-fence loop and a stale
+    # intent from before the fix. Reconciling must retire it silently.
+    f, c, r, ag = rig(tmp, **{"rev-a-123456": "gone"})
+    review_ready(c, r, ag, tmp)
+    t = c.state().get("A")
+    key = r._guard_key("review", t)
+    guards = r._guards_read()
+    guards[key] = 273
+    import json
+    from codic import fs
+    fs.atomic_write(r._guards_path(), json.dumps(guards))
+    acts = r._finalize_agents()
+    assert "rev-a-123456" in acts
+    assert r._guards_read()[key] == 273, "retire-only must not touch the guard"
+    assert r.intents.by_session() == {}
+
+
+def t_guard_counter_is_capped(tmp):
+    f, c, r, ag = rig(tmp)
+    add(c, "A")
+    out = c.claim("cl-A", "A", worker="w-A", actor=IMPL)
+    c.submit("su-A", "A", worker="w-A", lease_epoch=out.result["lease_epoch"],
+             commit="c1", evidence="e1", actor=IMPL)
+    t = c.state().get("A")
+    for _ in range(r.GUARD_CAP + 7):
+        r._guard_bump("review", t)
+    key = r._guard_key("review", t)
+    assert r._guards_read()[key] == r.GUARD_CAP
+    assert r._stage_guarded("review", t)
+
+
 # -- lifecycle states must not be mistaken for completion -------------------
 
 def t_working_tool_run_is_untouched(tmp):
@@ -485,6 +534,9 @@ if __name__ == "__main__":
         ("failed correction fences without verdict", t_correction_failure_fences_without_verdict),
         ("guard blocks stage until evidence changes", t_guard_blocks_stage_until_evidence_changes),
         ("held ticket does not advance", t_held_ticket_does_not_advance),
+        ("dead intent fences once", t_dead_intent_fences_once),
+        ("guarded dead intent retires without refence", t_guarded_dead_intent_retires_without_refence),
+        ("guard counter is capped", t_guard_counter_is_capped),
         ("working tool run is untouched", t_working_tool_run_is_untouched),
         ("blocked is not completion", t_blocked_is_not_completion),
         ("unrelated panes are never touched", t_unrelated_panes_are_never_touched),
