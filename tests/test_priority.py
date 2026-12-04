@@ -308,21 +308,44 @@ def t_runner_approval_and_merge_priority(tmp):
 
 
 def t_deferred_launch_priority(tmp):
-    f, c = ctl(tmp)
+    # After #127 the resource pass launches ONLY workers deferred behind a
+    # pre-exec readiness hook, highest priority first. An ordinary dead
+    # worker must not be relaunched here: the reconciler fences it and the
+    # normal dispatch re-dispatches (on the interactive backend a blind
+    # relaunch crashed the runner).
+    from datetime import timedelta
+    from codic.controller import _fmt, _parse
+    from codic.fs import now_utc
+    SUP = {"role": "supervisor", "id": "test"}
+    f = Codic(tmp / ".codic")
+    f.ensure()
+    f.capacity_path.write_text(CAP + """
+[resources.gpu]
+capacity = 2
+[resources.gpu.hooks]
+pre_exec = ["true"]
+""")
+    c = Controller(f)
     add(c, "A", priority="low")
     add(c, "B", priority="high")
-    for tid in ("A", "B"):
+    add(c, "C")  # ordinary ticket: no resource, no hook
+    for tid in ("A", "B", "C"):
         c.claim(f"c-{tid}", tid, worker=f"w{tid}", actor=IMPL,
-                session=f"w-{tid}")
+                session=f"w-{tid}", resources=["gpu"] if tid != "C" else [])
+    c.resource_acquire("ag-gpu", "gpu", session="w-A",
+                       deadline=_fmt(_parse(now_utc()) + timedelta(seconds=60)),
+                       actor=SUP)
+    c.resource_ready("rdy-gpu", "gpu", actor=SUP)
     r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root),
                max_workers=2, bin_path=BIN)
-    for tid in ("A", "B"):
+    for tid in ("A", "B", "C"):
         r.intents.record(f"launch-{tid}", kind="worker", ticket=tid,
                          session=f"w-{tid}", cmd=[], cwd=str(f.root), env={})
     calls: list[str] = []
     r._launch = lambda session, cmd, env: calls.append(session) or True
     assert r._resources() == ["launch:B", "launch:A"], calls
-    assert calls == ["w-B", "w-A"], calls
+    assert calls == ["w-B", "w-A"], \
+        f"deferred launches keep priority order; C must not be relaunched: {calls}"
 
 
 def t_proposal_and_planner(tmp):
