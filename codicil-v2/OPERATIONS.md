@@ -249,9 +249,11 @@ through the normal proposal/authority path. The controller does not recreate a
 failed gate for the same scope; planning fires once with the failure evidence
 and, after a planner trigger has already been attempted, `codic blockers`
 reports `acceptance_failed`. A new gate opens only after
-corrective work changes the scope. `max_attempts` bounds repeated failures.
-Acceptance gate tickets are not amendable and cannot be created by proposals;
-the controller owns them.
+corrective work changes the scope. `max_attempts` bounds repeated failures of
+the same acceptance question (the current scope digest): successful gates
+never consume the budget, and amended criteria are a new question with a
+fresh budget. Acceptance gate tickets are not amendable and cannot be
+created by proposals; the controller owns them.
 
 ```
 codic objectives
