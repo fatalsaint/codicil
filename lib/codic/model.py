@@ -21,6 +21,12 @@ from .events import Event
 STAGES = ("proposed", "implementing", "review_ready", "approval_ready",
           "merge_ready", "merging", "done", "cancelled")
 
+# Consecutive agent-launch failures after which a ticket's claims pause and
+# a visible blocker replaces the claim/attempt loop (issue #140). One retry
+# absorbs a transient; the second proves the environment, not the agent, is
+# at fault, and every further claim would burn an attempt for nothing.
+LAUNCH_LIMIT = 2
+
 
 @dataclass
 class Ticket:

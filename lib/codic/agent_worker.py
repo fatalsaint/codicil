@@ -389,7 +389,13 @@ def run_worker() -> int:
 
     # bring the commit into the main repo so scope verification and the merge
     # backend can see it, then verify the changed paths in the clone.
-    worktree.fetch_into(_repo(), wt, tid, int(epoch))
+    if not worktree.fetch_into(_repo(), wt, sha):
+        # Infrastructure failure: submitting a commit the controller cannot
+        # resolve strands the next attempt (#140). No submission, explicit
+        # evidence; not work product, so no repair is consumed.
+        return _attempt_fail(tid, worker, epoch,
+                             f"infra: commit {sha} never reached the main "
+                             "repository (clone fetch failed)")
     viol = worktree.verify_scope(wt, sha,
                                  list(t.get("write_scope") or t.get("files", [])))
     if viol:
@@ -618,7 +624,16 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
         return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",
                        str(epoch), "--reason", "agent produced no changes",
                        "--substantive", op=f"af-{tid}-{epoch}").returncode
-    worktree.fetch_into(Path(repo), clone, tid, int(epoch))
+    if not worktree.fetch_into(Path(repo), clone, sha):
+        # Infrastructure failure, not work product: a sha the main repo has
+        # never seen passes scope verification (the clone has the objects)
+        # and then poisons the next claim's worktree (#140). Fail the
+        # attempt with explicit evidence; record no submission.
+        return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker,
+                       "--epoch", str(epoch), "--reason",
+                       f"infra: commit {sha} never reached the main repository "
+                       "(clone fetch failed)",
+                       op=f"af-fetch-{tid}-{epoch}").returncode
     t = _ticket_at(root, binp, tid)
     # Cumulative scope: for a repair the diff against the commit's own parent
     # hides paths the rejected implementation introduced.

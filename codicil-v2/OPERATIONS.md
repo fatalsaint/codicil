@@ -126,6 +126,22 @@ appears in `codic blockers`, `codic decisions` and `codic status`
 (`"orphaned": true`) until the ticket leaves the attempt or the pointer
 returns.
 
+**A submission is only recorded once the repo can resolve it.** Finalization
+fetches the clone's actual `HEAD` — never a branch name reconstructed from
+ticket and epoch, which can differ from what the clone has checked out — and
+verifies the submitted commit exists in the main repository before
+`ticket.submit`. A failed fetch is an infrastructure `attempt.fail` with
+explicit evidence; the absent commit is never recorded, so the next repair's
+worktree cannot be created from a sha the repo has never seen.
+
+**Launch failures block visibly, not silently.** Two consecutive agent-launch
+failures on one ticket (poisoned base commit, clone or checkout failure)
+pause its claims: no further attempts burn, and a `launch_blocked` high
+decision in `codic blockers`/`codic decisions` (`"launch_blocked": true` in
+`codic status`) carries the last error and the repair action. `codic launch
+clear <id>` re-enables claims after the environment is fixed; a successful
+launch resets the streak on its own.
+
 ## Priority classes
 
 Priorities are optional named classes mapped to integers. Higher values run

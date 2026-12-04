@@ -358,6 +358,24 @@ def cmd_hold(f: Codic, a) -> int:
     return _emit(Controller(f).hold(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
+def cmd_launch(f: Codic, a) -> int:
+    """`codic launch clear <id>`: after repairing the environment, re-enable
+    claims for a ticket whose consecutive launch failures paused them
+    (#140). A successful launch also clears the counter on its own."""
+    from . import fs
+    from .runner import read_launch_failures
+    notes = read_launch_failures(f)
+    cleared = a.id in notes
+    if cleared:
+        del notes[a.id]
+        d = f.state / "lifecycle"
+        d.mkdir(parents=True, exist_ok=True)
+        fs.atomic_write(d / "launch.json", json.dumps(notes, sort_keys=True))
+    print(json.dumps({"cleared": cleared, "ok": True, "ticket": a.id},
+                     sort_keys=True))
+    return 0
+
+
 def cmd_resume(f: Codic, a) -> int:
     # `codic resume` (no id) resumes the fleet; `codic resume <id>` the ticket.
     if not getattr(a, "id", None):
@@ -396,12 +414,15 @@ def cmd_status(f: Codic, a) -> int:
         counts[key] = counts.get(key, 0) + 1
     memo = eligibility.effective_priorities(state)
     ordered = eligibility.priority_order(state, state.tickets.values(), memo)
-    from .runner import read_orphans
+    from .runner import read_launch_failures, read_orphans
     orph = read_orphans(f)
+    lfail = read_launch_failures(f)
     tickets = [
         {"id": t.id, "status": t.status,
          "orphaned": (t.status == "implementing"
                       and f"{t.id}|e{t.lease_epoch}" in orph),
+         "launch_blocked": (int((lfail.get(t.id) or {}).get("count") or 0)
+                            >= model.LAUNCH_LIMIT),
          "reservations": list(t.res_paths),
          "declared": t.priority,
          "declared_class": (t.priority_class
@@ -531,13 +552,14 @@ def cmd_objectives(f: Codic, a) -> int:
 
 def cmd_blockers(f: Codic, a) -> int:
     from . import blockers, objectives as obj_mod
-    from .runner import read_orphans
+    from .runner import read_launch_failures, read_orphans
     c = Controller(f)
     state = c.state()
     out = blockers.compute(state, capacity=c.capacity, policy=c.policy,
                            laws_list=laws.load(f.laws_dir),
                            objectives_declared=obj_mod.load(f.objectives_path),
-                           worker_orphans=read_orphans(f))
+                           worker_orphans=read_orphans(f),
+                           launch_failures=read_launch_failures(f))
     print(json.dumps(out, sort_keys=True))
     return 1 if out else 0
 
@@ -756,12 +778,13 @@ def cmd_planner(f: Codic, a) -> int:
 
 def _human_decisions(c: Controller) -> list[dict]:
     from . import blockers, objectives as obj_mod
-    from .runner import read_orphans
+    from .runner import read_launch_failures, read_orphans
     return blockers.compute(
         c.state(), capacity=c.capacity, policy=c.policy,
         laws_list=laws.load(c.f.laws_dir),
         objectives_declared=obj_mod.load(c.f.objectives_path),
-        worker_orphans=read_orphans(c.f))
+        worker_orphans=read_orphans(c.f),
+        launch_failures=read_launch_failures(c.f))
 
 
 def cmd_decisions(f: Codic, a) -> int:
@@ -1149,6 +1172,10 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--epoch", type=int, default=0)
     sc.add_argument("--role", default="implementer")
     mut(sc); sc.set_defaults(fn=cmd_scope)
+
+    ln = sub.add_parser("launch")
+    ln.add_argument("action", choices=["clear"])
+    ln.add_argument("id"); ln.set_defaults(fn=cmd_launch)
 
     hb = sub.add_parser("heartbeat"); mut(hb)
     hb.add_argument("id"); hb.add_argument("--worker", required=True)

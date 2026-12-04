@@ -134,6 +134,17 @@ def read_orphans(f) -> dict:
         return {}
 
 
+def read_launch_failures(f) -> dict:
+    """Per-ticket consecutive agent-launch failure notes (issue #140): a
+    broken base commit or checkout failure must pause claims and raise a
+    visible blocker instead of burning attempts in a claim/attempt-fail
+    loop. Operational state, never journal input."""
+    try:
+        return json.loads((Path(f.state) / "lifecycle" / "launch.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 class Runner:
     # Protocol failures (finished without submission after correction) at
     # the same evidence stop re-dispatch for a stage after this many.
@@ -640,7 +651,14 @@ sys.exit(0 if ok else 1)
             return []
         cap = self.c.capacity
         launched: list[str] = []
+        failures = read_launch_failures(self.c.f)
+        from .model import LAUNCH_LIMIT   # `model` is reassigned per ticket below
         for t in eligibility.claimable(state):
+            if int((failures.get(t.id) or {}).get("count") or 0) >= LAUNCH_LIMIT:
+                # The environment cannot start an agent for this ticket;
+                # further claims would only burn attempts. The blocker names
+                # the cause and the clear command.
+                continue
             attempt = t.attempts + 1
             slug = _slug(t.id)
             is_window = str(t.contract.get("kind", "")) == "validation"
@@ -659,6 +677,7 @@ sys.exit(0 if ok else 1)
             if is_acceptance:
                 if self._prepare_acceptance(t, epoch, attempt, session,
                                             out.result.get("drains") or []):
+                    self._launch_ok(t.id)
                     launched.append(t.id)
                 else:
                     try:
@@ -668,6 +687,7 @@ sys.exit(0 if ok else 1)
                                             actor=IMPL)
                     except Rejection:
                         pass
+                    self._launch_failed(t.id, "acceptance preparation failed")
                 continue
             if is_window:
                 # A validation window has no agent: the detached supervisor runs
@@ -684,9 +704,9 @@ sys.exit(0 if ok else 1)
                 launched.append(t.id)
                 continue
             agent = session
-            model = out.result.get("model")
+            launcher_model = out.result.get("model")
             try:
-                if not model:
+                if not launcher_model:
                     raise RuntimeError("no model selected for a real agent")
                 # Fresh project directory per launch: opencode pins a project
                 # to the model chosen on first use, so a reused clone keeps a
@@ -694,10 +714,11 @@ sys.exit(0 if ok else 1)
                 worktree.remove(self.c.f.repo, t.id, epoch)
                 clone = worktree.ensure(self.c.f.repo, t.id, epoch,
                                         implementation_base(t, self.target))
-                self._write_agent_model(clone, model)
-                kind = cap.agent_kind(model)
+                self._write_agent_model(clone, launcher_model)
+                kind = cap.agent_kind(launcher_model)
                 self.agents.start(agent, kind, str(clone),
-                                  args=agent_worker.native_agent_args(cap, model))
+                                  args=agent_worker.native_agent_args(cap,
+                                                                      launcher_model))
                 self.agents.prompt(agent, agent_worker.implement_prompt(
                     t.id, t.projection(), self._laws_text(),
                     attempt_fail_cmd=self._submission_command(
@@ -715,10 +736,13 @@ sys.exit(0 if ok else 1)
                                         actor=IMPL)
                 except Rejection:
                     pass
+                self._launch_failed(t.id, f"agent launch: {e}")
                 continue
             self.intents.record(f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
                                 session=agent, cmd=[], cwd=str(clone),
-                                env={"model": model, "commit": ""}, lease_epoch=epoch)
+                                env={"model": launcher_model, "commit": ""},
+                                lease_epoch=epoch)
+            self._launch_ok(t.id)
             launched.append(t.id)
         return launched
 
@@ -1064,6 +1088,25 @@ sys.exit(0 if ok else 1)
         d = self.c.f.state / "lifecycle"
         d.mkdir(parents=True, exist_ok=True)
         fs.atomic_write(d / "orphans.json", json.dumps(notes, sort_keys=True))
+
+    def _launch_failed(self, tid: str, reason: str) -> None:
+        """One more consecutive launch failure for this ticket. At
+        model.LAUNCH_LIMIT the scheduler stops claiming it and the blocker
+        surfaces the cause (issue #140): attempts stop burning, a human
+        repairs the environment, `codic launch clear` resumes claims."""
+        notes = read_launch_failures(self.c.f)
+        rec = notes.get(tid) or {"count": 0}
+        rec["count"] = int(rec.get("count") or 0) + 1
+        rec["reason"] = str(reason)[-400:]
+        rec["at"] = _fmt(_parse(now_utc()))
+        notes[tid] = rec
+        self._lc_write("launch", notes)
+
+    def _launch_ok(self, tid: str) -> None:
+        notes = read_launch_failures(self.c.f)
+        if tid in notes:
+            del notes[tid]
+            self._lc_write("launch", notes)
 
     def _guards_path(self) -> Path:
         d = self.c.f.state / "lifecycle"
