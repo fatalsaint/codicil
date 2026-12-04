@@ -287,7 +287,42 @@ codic law apply            # record the current law revision
 | `codic policy [show|validate]` | authority and budget |
 | `codic reconcile --backend herdr` | classify external sessions against the journal |
 | `codic doctor` | one-shot recovery report |
-| `codic migrate --from EXPORT [--apply]` | explicit V1 to V2 migration |
+| `codic migrate --from EXPORT [--apply]` | import a V1 ticket export |
+| `codic migrate --legacy V1 [--apply] [--force]` | import a V1 `.codic` (config, laws, open tickets) |
+
+## Migrating a legacy installation
+
+A V1 install (`main` branch) keeps `codic.toml`, the curated `## Law` section
+of `state/STATE.md`, and ticket files under `state/queue/<state>/`. Import it:
+
+```bash
+codic migrate --legacy /path/to/repo            # dry run, prints the mapping
+codic migrate --legacy /path/to/repo --apply    # write V2 files and propose
+```
+
+The legacy tree is read-only. Mapping:
+
+- `[agents.*]` and `[llm].model` become `models`/`providers`/`roles` and
+  `pool.global` in `capacity.toml`; launchers get V2 flags (OMP gets
+  `cli_model` and `submit_enter`).
+- `[harness]` becomes `[harness]`; `tmux` maps to `none` because V2 has no
+  tmux backend.
+- Each current Law line becomes `laws/LEGACY-NNN.md` as a `judgment` law. The
+  ledger is history, not law, and is not imported.
+- Open tickets (`ready`, `doing`, `review`, `reviewed`, `held`, `blocked`)
+  become proposed tickets preserving files, acceptance, and `blocked-by`.
+  Done tickets are reported and skipped: V2 requires accepted+integrated
+  evidence, not a status flag.
+- Imported tickets are grouped under the `legacy` objective.
+
+`--apply` never overwrites an existing `capacity.toml`, `policy.toml`, or law
+unless `--force`; ticket import is idempotent. The dry-run report names
+missing models, synthesized providers, assumed `free` cost classes, dropped
+dangling dependencies, write-scope conflicts, unsupported roles
+(`orchestrator`, `supervisor`), and each skipped ticket. Evidence, runs,
+dispatch state, skills, gates, and scenarios stay behind; they have no V2
+equivalent. Held and blocked V1 tickets arrive as proposed; re-hold them after
+import if that state matters.
 
 ## How a ticket moves
 

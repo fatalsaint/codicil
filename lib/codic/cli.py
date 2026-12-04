@@ -720,10 +720,64 @@ def cmd_law_history(f: Codic, a) -> int:
     return 0
 
 
-def cmd_migrate(f: Codic, a) -> int:
-    from . import migration
+def _migrate_legacy(f: Codic, a, root: Path) -> int:
+    from . import legacy as legacy_mod
     from .fs import sha256_bytes
     c = Controller(f)
+    project = legacy_mod.read(root)
+    data = legacy_mod.plan(project, c.state())
+    if not getattr(a, "apply", False):
+        print(json.dumps({"dry_run": True, "legacy": str(root),
+                          "capacity_report": data["capacity_report"],
+                          "tickets_report": data["tickets_report"],
+                          "laws": [n for n, _ in data["laws"]],
+                          "adds": data["adds"]}, sort_keys=True))
+        return 0
+    f.ensure()
+    force = bool(getattr(a, "force", False))
+    files = []
+    for path, text in ((f.capacity_path, data["capacity"]),
+                       (f.policy_path, data["policy"])):
+        if path.exists() and not force:
+            files.append({"file": str(path), "written": False, "reason": "exists"})
+        else:
+            path.write_text(text)
+            files.append({"file": str(path), "written": True})
+    for name, text in data["laws"]:
+        path = f.laws_dir / name
+        if path.exists() and not force:
+            files.append({"file": str(path), "written": False, "reason": "exists"})
+        else:
+            path.write_text(text)
+            files.append({"file": str(path), "written": True})
+    if data["adds"] and not f.objectives_path.exists():
+        f.objectives_path.write_text(data["objectives"])
+        files.append({"file": str(f.objectives_path), "written": True})
+    proposed = None
+    if data["adds"]:
+        op = _op(a) or ("migrate-legacy-" + sha256_bytes(
+            json.dumps(sorted(x["id"] for x in data["adds"])).encode()).hexdigest()[:16])
+        proposed = c.propose(op, adds=data["adds"], amends=[], actor=MAINT).result
+    print(json.dumps({"applied": True, "legacy": str(root), "files": files,
+                      "proposed": proposed,
+                      "tickets_report": data["tickets_report"],
+                      "capacity_report": data["capacity_report"]},
+                     sort_keys=True))
+    return 0
+
+
+def cmd_migrate(f: Codic, a) -> int:
+    from . import legacy as legacy_mod, migration
+    from .fs import sha256_bytes
+    c = Controller(f)
+    source = getattr(a, "legacy", "") or getattr(a, "from_path", "")
+    legacy_root = legacy_mod.find(Path(source)) if source else None
+    if legacy_root is not None:
+        return _migrate_legacy(f, a, legacy_root)
+    if not getattr(a, "from_path", ""):
+        print("migrate: pass --from <export> or --legacy <v1 .codic>",
+              file=sys.stderr)
+        return 2
     export = migration.load_export(Path(a.from_path))
     adds, report = migration.plan(c.state(), export)
     if not a.apply:
@@ -924,7 +978,11 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--from", dest="from_", action="append")
     pl.add_argument("--apply", action="store_true")
     pl.add_argument("--actor-id", default=""); mut(pl); pl.set_defaults(fn=cmd_plan)
-    mg2 = sub.add_parser("migrate"); mg2.add_argument("--from", dest="from_path", required=True)
+    mg2 = sub.add_parser("migrate"); mg2.add_argument("--from", dest="from_path", default="")
+    mg2.add_argument("--legacy", default="",
+                     help="path to a V1 .codic (or its repository) to import")
+    mg2.add_argument("--force", action="store_true",
+                     help="overwrite existing capacity/policy/laws")
     mg2.add_argument("--apply", action="store_true"); mut(mg2); mg2.set_defaults(fn=cmd_migrate)
     ev = sub.add_parser("events"); ev.add_argument("--limit", type=int, default=0)
     ev.set_defaults(fn=cmd_events)
