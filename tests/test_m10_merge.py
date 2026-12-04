@@ -136,11 +136,13 @@ def t_combined_gates_fail_and_leave_target(tmp):
     r.tick()
     settle(r)
     tb = c.state().get("B")
-    assert tb.status == "proposed", tb.status
+    assert tb.status == "integration_conflict", tb.status
     assert head(repo) == mid, "failed gate must not move the target branch"
     assert not mb_contains(repo, b), "failed candidate must not be published"
-    assert tb.merge_evidence, "gate failure evidence must be recorded"
-    assert any("merge_failure" in str(x) for x in tb.findings), tb.findings
+    assert tb.integration.get("evidence"), "gate failure evidence must be recorded"
+    assert tb.integration.get("classification") == "gate", tb.integration
+    assert tb.commit == b, "the accepted implementation must survive recovery entry"
+    assert any("integration_failure" in str(x) for x in tb.findings), tb.findings
 
 
 def mb_contains(repo: Path, commit: str) -> bool:
@@ -233,10 +235,16 @@ def t_conflict_is_durable_and_repairable(tmp):
     r.tick()
     settle(r)
     tb = c.state().get("B")
-    assert tb.status == "proposed", tb.status
+    # Issue #142: a recoverable conflict is an integration-stage condition.
+    # The accepted commit and lease stay intact; no implementation repair is
+    # charged and the target branch never moves.
+    assert tb.status == "integration_conflict", tb.status
     assert head(repo) == mid
-    assert tb.merge_evidence
-    ev = (f.evidence_dir / tb.merge_evidence).read_text()
+    assert tb.commit == b, "the accepted implementation must be preserved"
+    assert tb.repairs == 0, "a mechanical conflict is not a repair"
+    assert tb.integration.get("classification") == "conflict", tb.integration
+    assert tb.integration.get("impl_commit") == b, tb.integration
+    ev = (f.evidence_dir / tb.integration["evidence"]).read_text()
     assert "merge conflict" in ev, ev
 
 
@@ -252,8 +260,10 @@ def t_failed_gate_records_durable_evidence(tmp):
     r.tick()
     settle(r)
     t = c.state().get("A")
-    assert t.status == "proposed" and t.merge_evidence, t.projection()
-    ev = (f.evidence_dir / t.merge_evidence).read_text()
+    assert t.status == "integration_conflict", t.status
+    assert t.integration.get("evidence"), t.projection()
+    assert t.integration.get("classification") == "gate", t.integration
+    ev = (f.evidence_dir / t.integration["evidence"]).read_text()
     assert "integration gate failed" in ev, ev
     assert head(repo) == before, "failed gate moved the target branch"
 

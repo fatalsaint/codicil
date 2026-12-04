@@ -19,6 +19,7 @@ lease was expired or requeued presents an old epoch and is refused.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -847,6 +848,13 @@ class Controller:
                     and actor_identity == t.review["reviewer"]):
                 raise Rejection(f"{role} independence violated: refuses to approve "
                                 f"its own review (agent {actor_identity!r})")
+            resolver = str((t.integration or {}).get("resolver") or "")
+            if resolver and actor_identity == resolver:
+                # Issue #142: the resolution is new engineering; whoever
+                # produced it cannot certify it.
+                raise Rejection(f"{role} independence violated: the integration "
+                                f"resolver cannot {role} its own resolution "
+                                f"(agent {actor_identity!r})")
         if not self.capacity.enabled:
             return
         if str(t.contract.get("kind", "")) == "validation":
@@ -1039,6 +1047,126 @@ class Controller:
                     {"ticket": str(tid), "status": "proposed",
                      "evidence_digest": digest})
         return self._transact(op_id, "ticket.merge_fail", str(tid), actor, build)
+
+    # -- integration recovery (issue #142) ----------------------------------
+
+    def integration_conflict(self, op_id, tid, *, classification, reason,
+                             evidence="", base="", conflict_paths=None,
+                             actor) -> Outcome:
+        """Integration failed RECOVERABLY: a Git conflict against the accepted
+        commit, or an integration gate red on the candidate. The ticket enters
+        its own recovery stage with its own attempt counter; the accepted
+        implementation and its review history are preserved and no
+        implementation attempt or repair is charged. A substantive defect
+        goes through `merge_fail`; infrastructure failures record nothing and
+        retry."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status != "merging":
+                raise Rejection(f"ticket {tid} is {t.status}, not merging")
+            cls = str(classification or "conflict")
+            if cls not in ("conflict", "gate"):
+                raise Rejection(f"unknown integration failure classification {cls!r}")
+            digest = (evstore.store(self.f.evidence_dir, str(evidence))
+                      if evidence else "")
+            impl = str((t.integration or {}).get("impl_commit") or t.commit or "")
+            if not impl:
+                raise Rejection(f"ticket {tid} has no accepted commit to preserve")
+            return ({"classification": cls, "reason": str(reason),
+                     "evidence": digest, "base": str(base or ""),
+                     "conflict_paths": [str(p) for p in (conflict_paths or [])],
+                     "impl_commit": impl},
+                    {"ticket": str(tid), "status": "integration_conflict"})
+        return self._transact(op_id, "ticket.integration_conflict", str(tid),
+                              actor, build)
+
+    def recover_claim(self, op_id, tid, *, integrator, base="", actor) -> Outcome:
+        """Take (or re-take) the integration resolver role. The current
+        resolver is whoever claimed last: a superseded integrator's later
+        submission is refused as stale, so re-dispatch after a dead resolver
+        is deterministic. Fenced or held tickets cannot be recovered."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status != "integration_conflict":
+                raise Rejection(f"ticket {tid} is {t.status}, "
+                                "not integration_conflict")
+            if t.quarantined:
+                raise Rejection(f"ticket {tid} is quarantined; integration "
+                                "recovery waits for the maintainer")
+            if t.held:
+                raise Rejection(f"ticket {tid} is held")
+            epoch = int((t.integration or {}).get("resolve_epoch")
+                        or t.lease_epoch) + 1
+            return ({"integrator": str(integrator), "resolve_epoch": epoch,
+                     "base": str(base or "")},
+                    {"ticket": str(tid), "resolver": str(integrator),
+                     "resolve_epoch": epoch})
+        return self._transact(op_id, "ticket.recover_claim", str(tid),
+                              actor, build)
+
+    def resolve_submit(self, op_id, tid, *, integrator, commit, evidence,
+                       actor) -> Outcome:
+        """Submit an integration resolution: a commit whose parents are the
+        current integration target and the accepted implementation. The
+        resolved tree is a NEW tree: the original acceptance never authorizes
+        it, so the ticket re-enters review for a focused delta review. The
+        runner enforces the mechanical rules (both parents, resolution scope,
+        conflict markers gone, objects fetched) before calling this; a manual
+        maintainer submission is itself an authority act."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            integ = t.integration or {}
+            if t.status != "integration_conflict":
+                raise Rejection(f"ticket {tid} is {t.status}, "
+                                "not integration_conflict")
+            if t.quarantined:
+                raise Rejection(f"ticket {tid} is quarantined")
+            if not integ.get("resolver"):
+                raise Rejection(f"ticket {tid} has no integration resolver; "
+                                "claim recovery first")
+            if str(integ["resolver"]) != str(integrator):
+                raise Rejection(
+                    f"integration recovery for {tid} is leased to "
+                    f"{integ['resolver']!r}, not {integrator!r}")
+            sha = str(commit or "").strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+                raise Rejection(f"resolution commit {commit!r} is not an "
+                                "object id")
+            digest = evstore.store(self.f.evidence_dir,
+                                   str(evidence or "integration resolution"))
+            return ({"integrator": str(integrator), "commit": sha,
+                     "evidence": digest},
+                    {"ticket": str(tid), "status": "review_ready",
+                     "commit": sha})
+        return self._transact(op_id, "ticket.resolution_submit", str(tid),
+                              actor, build)
+
+    def resolve_escalate(self, op_id, tid, *, integrator, reason, actor) -> Outcome:
+        """The resolver established the failure is NOT mechanical: resolving
+        it would change product behavior beyond reconciling the conflict. The
+        affected work returns to implementation with the finding as a
+        substantive repair - the one charged transition of the recovery path,
+        made by engineering evidence rather than by default."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            integ = t.integration or {}
+            if t.status != "integration_conflict":
+                raise Rejection(f"ticket {tid} is {t.status}, "
+                                "not integration_conflict")
+            if t.quarantined:
+                raise Rejection(f"ticket {tid} is quarantined")
+            if not integ.get("resolver"):
+                raise Rejection(f"ticket {tid} has no integration resolver")
+            if str(integ["resolver"]) != str(integrator):
+                raise Rejection(
+                    f"integration recovery for {tid} is leased to "
+                    f"{integ['resolver']!r}, not {integrator!r}")
+            if not str(reason or "").strip():
+                raise Rejection("escalation needs the engineering reason")
+            return ({"integrator": str(integrator), "reason": str(reason)},
+                    {"ticket": str(tid), "status": "proposed", "repairs": 1})
+        return self._transact(op_id, "ticket.integration_escalate", str(tid),
+                              actor, build)
 
     # -- maintainer lifecycle ---------------------------------------------
     def requeue(self, op_id, tid, *, reason, actor) -> Outcome:

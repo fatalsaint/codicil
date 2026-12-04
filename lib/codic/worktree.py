@@ -115,6 +115,88 @@ def remove(repo: Path, ticket: str, epoch: int) -> None:
     shutil.rmtree(path_for(Path(repo), ticket, epoch), ignore_errors=True)
 
 
+def recover_path(repo: Path, tag: str) -> Path:
+    """Directory of an integration-recovery merge worktree inside Codicil's
+    own root (issue #142)."""
+    import re as _re
+    repo = Path(repo)
+    return (repo / ".codic" / "state" / "recoveries"
+            / _re.sub(r"[^A-Za-z0-9_.-]", "-", str(tag))[:120])
+
+
+def ensure_recovery(repo: Path, tag: str, base: str, impl: str) -> bool:
+    """Create a fresh clone checked out at the current integration target and
+    attempt `git merge --no-ff --no-commit impl`. Conflicts are LEFT IN THE
+    TREE: the resolver agent works the actual conflicted state. Returns True
+    when the merge applied cleanly (no agent needed)."""
+    repo = Path(repo)
+    path = recover_path(repo, tag)
+    shutil.rmtree(path, ignore_errors=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["git", "clone", "--quiet", "--shared", str(repo),
+                        str(path)], capture_output=True, text=True, timeout=180)
+    if r.returncode != 0:
+        raise RuntimeError(f"clone failed: {r.stderr.strip()}")
+    b = _git(path, "checkout", "-q", "-B", f"codic-recover-{tag}", base)
+    if b.returncode != 0:
+        raise RuntimeError(f"checkout {base} failed: {b.stderr.strip()}")
+    m = _git(path, "merge", "--no-ff", "--no-commit", impl)
+    return m.returncode == 0
+
+
+def validate_resolution(repo: Path, workdir, sha: str, impl: str, base: str,
+                        conflict_paths: list) -> list[str]:
+    """Mechanical rules an integration resolution must satisfy (issue #142).
+    Returns problem strings; empty means publishable. `repo` must already
+    contain `sha`; `workdir` (the recovery tree, when available) is checked
+    for unresolved conflict entries."""
+    repo = Path(repo)
+    problems: list[str] = []
+    if not sha:
+        return ["resolution commit missing"]
+    if _git(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
+        return ["resolution commit is not in the main repository"]
+    if impl and _git(repo, "merge-base", "--is-ancestor", impl, sha).returncode != 0:
+        problems.append("resolution does not contain the accepted "
+                        f"implementation {impl[:12]}")
+    if base and _git(repo, "merge-base", "--is-ancestor", base,
+                     sha).returncode != 0:
+        problems.append("resolution does not contain the integration "
+                        f"target {base[:12]}")
+    if workdir:
+        w = Path(workdir)
+        if (w / ".git").exists() and _git(w, "ls-files", "-u").stdout.strip():
+            problems.append("unresolved conflict entries remain in the "
+                            "resolution worktree")
+    paths = [str(p) for p in (conflict_paths or [])]
+    if paths:
+        g = _git(repo, "grep", "-l", "-E", "^(<<<<<<<|>>>>>>>)", sha, "--", *paths)
+        if g.returncode == 0 and g.stdout.strip():
+            problems.append("conflict markers remain in: "
+                            + ", ".join(g.stdout.split()[:10]))
+    # Resolution scope: content edits beyond the conflict paths are only
+    # legitimate where the TARGET itself changed those files. Anything else
+    # means the resolver rewrote accepted, uncontested engineering.
+    if impl and base:
+        mb = _git(repo, "merge-base", impl, base)
+        if mb.returncode != 0:
+            problems.append("no merge base between the accepted commit and "
+                            "the integration target")
+        else:
+            mbb = mb.stdout.strip()
+            tgt = set(p for p in _git(repo, "diff", "--name-only",
+                                      f"{mbb}..{base}").stdout.splitlines()
+                      if p.strip())
+            res = set(p for p in _git(repo, "diff", "--name-only",
+                                      f"{impl}..{sha}").stdout.splitlines()
+                      if p.strip())
+            out = sorted(res - tgt - set(paths))
+            if out:
+                problems.append("resolution edits outside conflict scope: "
+                                + ", ".join(out[:10]))
+    return problems
+
+
 def review_path(repo: Path, tag: str) -> Path:
     """Directory of a reviewer/approver clone inside Codicil's own root."""
     repo = Path(repo)

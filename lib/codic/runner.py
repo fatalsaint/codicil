@@ -66,6 +66,10 @@ def _submission_landed(t, kind: str) -> bool:
         return t.status != "approval_ready"
     if kind == "acceptance":
         return t.status in ("done", "cancelled")
+    if kind == "recover":
+        # resolution_submit (-> review_ready) or integration_escalate
+        # (-> proposed) is the integrator's submission
+        return t.status != "integration_conflict"
     return True
 
 IMPL = {"role": "implementer", "id": "runner"}
@@ -145,6 +149,16 @@ def read_launch_failures(f) -> dict:
         return {}
 
 
+def read_merge_infra(f) -> dict:
+    """Per-ticket consecutive infrastructure failures during integration
+    (issue #142 classification: infra is operational - retried, blocked
+    after a streak - never an implementation failure)."""
+    try:
+        return json.loads((Path(f.state) / "lifecycle" / "mergeinfra.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 class Runner:
     # Protocol failures (finished without submission after correction) at
     # the same evidence stop re-dispatch for a stage after this many.
@@ -188,6 +202,7 @@ class Runner:
         report["reviewed"] = self._dispatch_reviews()
         report["approved"] = self._dispatch_approvals()
         report["merged"] = self._merge()
+        report["recovered"] = self._recover()
         report["planned"] = self._plan()
         report["decisions"] = self._sync_decisions()
         return report
@@ -791,7 +806,10 @@ sys.exit(0 if ok else 1)
             try:
                 self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
                                   args=agent_worker.native_agent_args(cap, model))
-                self.agents.prompt(agent, agent_worker.review_prompt(
+                prompt_fn = (agent_worker.resolution_review_prompt
+                             if (t.integration or {}).get("resolved")
+                             else agent_worker.review_prompt)
+                self.agents.prompt(agent, prompt_fn(
                     t.id, t.projection(), t.commit, diff, self._laws_text(),
                     evidence=self._evidence_text(t),
                     submit_cmd=self._submission_command(
@@ -910,19 +928,29 @@ sys.exit(0 if ok else 1)
         acts: list[str] = []
         for name, intent in list(self.intents.by_session().items()):
             kind = intent.get("kind")
-            if kind not in ("worker", "review", "approve", "acceptance"):
+            if kind not in ("worker", "review", "approve", "acceptance",
+                            "recover"):
                 continue
             tid = str(intent.get("ticket") or "")
             t = state.get(tid)
             env = intent.get("env") or {}
             epoch = int(intent.get("lease_epoch") or 0)
             if _submission_landed(t, kind):
+                if kind == "recover" and intent.get("cwd"):
+                    from . import worktree as _wt
+                    _wt.cleanup(str(intent.get("cwd")))
                 self._retire_agent(name, intent)
                 acts.append(name)
                 continue
             if (t is not None and kind in ("worker", "acceptance")
                     and epoch != t.lease_epoch):
                 self._retire_agent(name, intent)   # superseded attempt
+                acts.append(name)
+                continue
+            if (t is not None and kind == "recover"
+                    and int((t.integration or {}).get("resolve_epoch") or 0)
+                        != epoch):
+                self._retire_agent(name, intent)   # superseded resolver
                 acts.append(name)
                 continue
             st = self.agents.status(name)
@@ -974,6 +1002,32 @@ sys.exit(0 if ok else 1)
                             name, intent, t, f"controller finalize failed: {e}")
                     else:
                         self._retire_agent(name, intent)
+                    acts.append(name)
+                continue
+            if kind == "recover":
+                # Same controller-side finalize for an integration resolver:
+                # commit the reconciliation, verify parents/scope/markers,
+                # publish the resolution. A rejected resolution is a protocol
+                # failure: bounded guard, no implementation charge.
+                if idle_age >= grace:
+                    integ = (t.integration or {}) if t is not None else {}
+                    try:
+                        ok, note, _sha = agent_worker.finalize_resolution(
+                            self.c.f.root, self.c.f.repo, self.bin, tid,
+                            str(env.get("worker") or name),
+                            str(intent.get("cwd") or ""),
+                            str(integ.get("impl_commit") or ""),
+                            str(env.get("base") or integ.get("base") or ""),
+                            list(integ.get("conflict_paths") or []))
+                    except Exception as e:  # noqa: BLE001
+                        ok, note = False, f"finalize failed: {e}"
+                    if ok:
+                        from . import worktree as _wt
+                        _wt.cleanup(str(intent.get("cwd") or ""))
+                        self._retire_agent(name, intent)
+                    else:
+                        self._protocol_fail(name, intent, t,
+                                            f"resolution rejected: {note}")
                     acts.append(name)
                 continue
             cmd = self._submission_command(kind, t, name=name, epoch=epoch,
@@ -1143,7 +1197,7 @@ sys.exit(0 if ok else 1)
         except Exception:  # noqa: BLE001
             pass
         clone = str(intent.get("cwd") or "")
-        if "/.codic/state/reviews/" in clone:
+        if "/.codic/state/reviews/" in clone or "/.codic/state/recoveries/" in clone:
             from . import worktree
             try:
                 worktree.cleanup(clone)
@@ -1586,21 +1640,23 @@ sys.exit(0 if ok else 1)
                     self._cleanup_worktree(t)
                     merged.append(t.id)
                 elif data.get("ok"):
-                    try:
-                        self.c.merge_fail(
-                            f"mf-{t.id}-{c8}", t.id,
-                            reason="integration reported success but commit is not "
-                                   "on the target branch",
-                            evidence=data.get("evidence", ""), actor=MERGE)
-                    except Rejection:
-                        pass
+                    # inconsistent report: operational, retried; never a
+                    # repair charge and never silence (#142 classification).
+                    self._merge_infra(t, "integration reported success but "
+                                         "commit is not on the target branch")
                 else:
-                    try:
-                        self.c.merge_fail(f"mf-{t.id}-{c8}", t.id,
-                                          reason=data.get("reason", "integration failed"),
-                                          evidence=data.get("evidence", ""), actor=MERGE)
-                    except Rejection:
-                        pass
+                    reason = str(data.get("reason", "integration failed"))
+                    if reason.startswith(("merge conflict", "integration conflict")):
+                        self._integration_conflict(
+                            t, "conflict", reason, data.get("evidence", ""),
+                            data.get("base", ""),
+                            data.get("conflict_paths") or [])
+                    elif reason.startswith("integration gate failed"):
+                        self._integration_conflict(
+                            t, "gate", reason, data.get("evidence", ""),
+                            data.get("base", ""), [])
+                    else:
+                        self._merge_infra(t, reason)
                 continue
             res = self.merge.integrate(t.id, t.commit, self.target)
             if res.ok and self.merge.contains(t.commit, self.target):
@@ -1619,18 +1675,177 @@ sys.exit(0 if ok else 1)
                 self._cleanup_worktree(t)
                 merged.append(t.id)
             elif not res.ok:
+                reason = str(res.reason or "integration failed")
+                if reason.startswith(("merge conflict", "integration conflict")):
+                    self._integration_conflict(t, "conflict", reason,
+                                               res.evidence or "", "", [])
+                elif reason.startswith("integration gate failed"):
+                    self._integration_conflict(t, "gate", reason,
+                                               res.evidence or "", "", [])
+                else:
+                    self._merge_infra(t, reason)
+        return merged
+
+    # -- integration recovery (issue #142) -----------------------------------
+
+    def _integration_conflict(self, t, classification, reason, evidence,
+                              base, paths) -> None:
+        """Record a RECOVERABLE integration failure: the accepted commit is
+        preserved and the recovery stage owns the next action. Implementation
+        attempts and repairs are never charged here."""
+        self._merge_infra_clear(t.id)
+        integ = t.integration or {}
+        seq = int(integ.get("attempts") or 0) + 1
+        try:
+            self.c.integration_conflict(
+                f"ic-{t.id}-{t.commit[:8]}-{seq}", t.id,
+                classification=classification, reason=reason,
+                evidence=evidence or "", base=base or "",
+                conflict_paths=list(paths or []), actor=MERGE)
+        except Rejection:
+            pass
+
+    def _merge_infra(self, t, reason: str) -> None:
+        """Infrastructure failure during integration: operational. Retry on
+        the next tick without touching attempts; three consecutive failures
+        on the same candidate raise a visible blocker instead of an infinite
+        quiet loop."""
+        notes = self._lc_read("mergeinfra")
+        rec = notes.get(t.id) or {"count": 0}
+        if str(rec.get("commit") or "") != str(t.commit or ""):
+            rec = {"count": 0}
+        rec["count"] = int(rec.get("count") or 0) + 1
+        rec["commit"] = str(t.commit or "")
+        rec["reason"] = str(reason)[-400:]
+        rec["at"] = _fmt(_parse(now_utc()))
+        notes[t.id] = rec
+        self._lc_write("mergeinfra", notes)
+
+    def _merge_infra_clear(self, tid) -> None:
+        notes = self._lc_read("mergeinfra")
+        if tid in notes:
+            del notes[tid]
+            self._lc_write("mergeinfra", notes)
+
+    def _recover(self) -> list[str]:
+        """Dispatch integration resolvers (issue #142). Real execution only:
+        resolution needs a live agent on a conflict worktree; in mock/test
+        mode a maintainer drives the controller transitions directly. A
+        resolver sees the actual conflicted tree produced by merging the
+        accepted implementation into the CURRENT target head."""
+        if self.execution != "real" or self.agents is None:
+            return []
+        from . import agent_worker, worktree
+        state = self.c.state()
+        cap = self.c.capacity
+        launched: list[str] = []
+        cands = [t for t in state.tickets.values()
+                 if t.status == "integration_conflict" and not t.held
+                 and not t.quarantined]
+        for t in eligibility.priority_order(state, cands):
+            integ = t.integration or {}
+            if int(integ.get("attempts") or 0) > model.RECOVER_CAP:
+                continue    # the blocker raises; humans decide next
+            resolver = str(integ.get("resolver") or "")
+            # A human-claimed resolver keeps the assignment until released;
+            # a dead fleet resolver is replaceable by the next dispatch.
+            if resolver and (not resolver.startswith("int-")
+                             or self.agents.live(resolver)):
+                continue
+            if self._stage_guarded("recover", t):
+                continue
+            impl = str(integ.get("impl_commit") or "")
+            if not impl:
+                continue
+            agent = f"int-{_slug(t.id)}"[:32]
+            role = "integrator" if (cap.enabled
+                                    and cap.role_models("integrator")) \
+                else "implementer"
+            m = cap.select_model(
+                role, usage_from(state), set(),
+                ledger=state.resource_ledger,
+                restrict=eligibility.profile_models(cap, t, role),
+            ) if cap.enabled else None
+            if cap.enabled and m is None:
+                continue    # no eligible integrator capacity: operational hold
+            base_head = self._head()
+            try:
+                out = self.c.recover_claim(
+                    f"rc-{t.id}-{int(integ.get('resolve_epoch') or 0) + 1}",
+                    t.id, integrator=agent, base=base_head, actor=INTEG)
+            except Rejection:
+                continue
+            epoch = int(out.result["resolve_epoch"])
+            try:
+                self.c.worker_start(f"wstart-{agent}-{epoch}", agent,
+                                    role="integrator", ticket=t.id,
+                                    kind="recover", model=m,
+                                    resources=self._worker_resources(role, m),
+                                    actor=INTEG)
+            except Rejection:
+                continue
+            tag = f"{_slug(t.id)}-r{epoch}"
+            try:
+                worktree.cleanup(worktree.recover_path(self.c.f.repo, tag))
+                clean = worktree.ensure_recovery(self.c.f.repo, tag,
+                                                 base_head, impl)
+                recdir = worktree.recover_path(self.c.f.repo, tag)
+                self._write_agent_model(recdir, m)
+                conflicts = [p for p in subprocess.run(
+                    ["git", "-C", str(recdir), "ls-files", "-u"],
+                    capture_output=True, text=True).stdout.splitlines() if p.strip()]
+            except Exception:  # noqa: BLE001 - infra; retry next tick
                 try:
-                    self.c.merge_fail(f"mf-{t.id}-{c8}", t.id, reason=res.reason,
-                                      evidence=res.evidence, actor=MERGE)
+                    self.c.worker_end(f"wend-{agent}-{epoch}", agent,
+                                      actor=INTEG)
                 except Rejection:
                     pass
-        return merged
+                continue
+            if clean:
+                # The target already reconciles cleanly: commit the merge and
+                # publish it as the resolution without waking an agent.
+                ok, note, sha = agent_worker.finalize_resolution(
+                    self.c.f.root, self.c.f.repo, self.bin, t.id, agent,
+                    str(recdir), impl, base_head, conflicts)
+                worktree.cleanup(recdir)
+                if ok:
+                    launched.append(t.id)
+                continue
+            try:
+                self.agents.start(agent, cap.agent_kind(m), str(recdir),
+                                  args=agent_worker.native_agent_args(cap, m))
+                self.agents.prompt(agent, agent_worker.recover_prompt(
+                    t.id, t.projection(), self._laws_text(), conflicts,
+                    base_head, impl,
+                    gates=list(self.c.capacity.integration_gates),
+                    evidence=self._evidence_text(t),
+                    binp=str(self.bin), root=str(self.c.f.root),
+                    integrator=agent))
+                if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
+                    self.agents.press_enter(agent)
+            except Exception:  # noqa: BLE001
+                worktree.cleanup(recdir)
+                try:
+                    self.c.worker_end(f"wend-{agent}-{epoch}", agent,
+                                      actor=INTEG)
+                except Rejection:
+                    pass
+                continue
+            self.intents.record(f"recover-{t.id}-r{epoch}", kind="recover",
+                                ticket=t.id, session=agent, cmd=[],
+                                cwd=str(recdir),
+                                env={"model": m, "worker": agent,
+                                     "base": base_head},
+                                lease_epoch=epoch)
+            launched.append(t.id)
+        return launched
 
     def _complete(self, tid, c8, merge_commit) -> None:
         try:
             self.c.merge_complete(f"mc-{tid}-{c8}", tid, merge_commit=merge_commit, actor=MERGE)
         except Rejection:
             pass
+        self._merge_infra_clear(tid)
 
     def _scope_violation(self, t) -> list[str]:
         """Changed paths in the commit outside the ticket's authorized scope

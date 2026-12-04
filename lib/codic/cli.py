@@ -358,6 +358,63 @@ def cmd_hold(f: Codic, a) -> int:
     return _emit(Controller(f).hold(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
+def cmd_resolve(f: Codic, a) -> int:
+    """Integration recovery surface (issue #142): show state, claim the
+    resolver role, submit a resolution for focused re-review, or escalate a
+    non-mechanical conflict back to implementation."""
+    from . import worktree
+    c = Controller(f)
+    integrator = str(a.integrator or "").strip()
+    actor = {"role": "integrator", "id": integrator or "integrator"}
+    if a.action == "show":
+        t = c.state().get(a.id)
+        if t is None:
+            print(json.dumps({"ok": False, "error": f"no ticket {a.id}"}))
+            return 2
+        print(json.dumps({"integration": dict(t.integration), "ok": True,
+                          "status": t.status, "ticket": a.id}, sort_keys=True))
+        return 0
+    if a.action == "claim":
+        if not integrator:
+            print(json.dumps({"ok": False, "error": "--integrator is required"}))
+            return 2
+        return _emit(c.recover_claim(_op(a), a.id, integrator=integrator,
+                                     actor=actor))
+    if a.action == "escalate":
+        if not integrator:
+            print(json.dumps({"ok": False, "error": "--integrator is required"}))
+            return 2
+        return _emit(c.resolve_escalate(_op(a), a.id, integrator=integrator,
+                                        reason=a.reason, actor=actor))
+    # submit: validate the mechanical rules before the transition. The agent
+    # commits in its recovery worktree, so collect the objects from CWD.
+    if not integrator:
+        print(json.dumps({"ok": False, "error": "--integrator is required"}))
+        return 2
+    t = c.state().get(a.id)
+    integ = dict((t.integration or {}) if t else {})
+    sha = str(a.commit or "").strip()
+    cwd = Path.cwd()
+    workdir = cwd if (cwd / ".git").exists() else None
+    if workdir is not None:
+        worktree.fetch_into(f.repo, cwd, sha)
+    base = str(integ.get("recover_base") or integ.get("base") or "")
+    if not base:
+        base = subprocess.run(
+            ["git", "-C", str(f.repo), "rev-parse",
+             c.capacity.integration_branch],
+            capture_output=True, text=True).stdout.strip()
+    problems = worktree.validate_resolution(f.repo, workdir, sha,
+                                            str(integ.get("impl_commit") or ""),
+                                            base,
+                                            list(integ.get("conflict_paths") or []))
+    if problems:
+        print(json.dumps({"errors": problems, "ok": False}, sort_keys=True))
+        return 2
+    return _emit(c.resolve_submit(_op(a), a.id, integrator=integrator,
+                                  commit=sha, evidence=a.evidence, actor=actor))
+
+
 def cmd_launch(f: Codic, a) -> int:
     """`codic launch clear <id>`: after repairing the environment, re-enable
     claims for a ticket whose consecutive launch failures paused them
@@ -423,6 +480,7 @@ def cmd_status(f: Codic, a) -> int:
                       and f"{t.id}|e{t.lease_epoch}" in orph),
          "launch_blocked": (int((lfail.get(t.id) or {}).get("count") or 0)
                             >= model.LAUNCH_LIMIT),
+         "integration": (dict(t.integration) if t.integration else None),
          "reservations": list(t.res_paths),
          "declared": t.priority,
          "declared_class": (t.priority_class
@@ -552,14 +610,16 @@ def cmd_objectives(f: Codic, a) -> int:
 
 def cmd_blockers(f: Codic, a) -> int:
     from . import blockers, objectives as obj_mod
-    from .runner import read_launch_failures, read_orphans
+    from .runner import (read_launch_failures, read_merge_infra,
+                         read_orphans)
     c = Controller(f)
     state = c.state()
     out = blockers.compute(state, capacity=c.capacity, policy=c.policy,
                            laws_list=laws.load(f.laws_dir),
                            objectives_declared=obj_mod.load(f.objectives_path),
                            worker_orphans=read_orphans(f),
-                           launch_failures=read_launch_failures(f))
+                           launch_failures=read_launch_failures(f),
+                           merge_infra=read_merge_infra(f))
     print(json.dumps(out, sort_keys=True))
     return 1 if out else 0
 
@@ -778,13 +838,15 @@ def cmd_planner(f: Codic, a) -> int:
 
 def _human_decisions(c: Controller) -> list[dict]:
     from . import blockers, objectives as obj_mod
-    from .runner import read_launch_failures, read_orphans
+    from .runner import (read_launch_failures, read_merge_infra,
+                         read_orphans)
     return blockers.compute(
         c.state(), capacity=c.capacity, policy=c.policy,
         laws_list=laws.load(c.f.laws_dir),
         objectives_declared=obj_mod.load(c.f.objectives_path),
         worker_orphans=read_orphans(c.f),
-        launch_failures=read_launch_failures(c.f))
+        launch_failures=read_launch_failures(c.f),
+        merge_infra=read_merge_infra(c.f))
 
 
 def cmd_decisions(f: Codic, a) -> int:
@@ -1172,6 +1234,15 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--epoch", type=int, default=0)
     sc.add_argument("--role", default="implementer")
     mut(sc); sc.set_defaults(fn=cmd_scope)
+
+    rs = sub.add_parser("resolve")
+    rs.add_argument("action", choices=["show", "claim", "submit", "escalate"])
+    rs.add_argument("id")
+    rs.add_argument("--integrator", default="")
+    rs.add_argument("--commit", default="")
+    rs.add_argument("--evidence", default="")
+    rs.add_argument("--reason", default="")
+    mut(rs); rs.set_defaults(fn=cmd_resolve)
 
     ln = sub.add_parser("launch")
     ln.add_argument("action", choices=["clear"])

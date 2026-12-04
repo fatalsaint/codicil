@@ -45,6 +45,9 @@ def _ticket_md(t: model.Ticket, cap: Capacity, effective: int) -> str:
               "pinned_law", "created_at", "updated_at"):
         lines.append(f"{k}: {json.dumps(fm[k])}")
     lines.append(f"deps: {json.dumps(fm['deps'])}")
+    if t.integration:
+        integ = {k: v for k, v in t.integration.items() if k != "accepted"}
+        lines.append(f"integration: {json.dumps(integ, sort_keys=True)}")
     lines.append("---")
     return "\n".join(lines) + "\n"
 

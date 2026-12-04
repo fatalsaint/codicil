@@ -491,6 +491,7 @@ codic law apply            # record the current law revision
 | `codic ticket add\|show\|amend\|priority\|prioritize\|profile` | author and adjust work |
 | `codic claim` / `codic submit` / `codic attempt-fail` | manual worker protocol |
 | `codic verdict` / `codic approve` / `codic accept` | independent review, approval, gate decision |
+| `codic resolve show\|claim\|submit\|escalate` | integration-conflict recovery protocol |
 | `codic requeue\|hold\|resume\|cancel` | maintainer lifecycle |
 | `codic objectives` / `codic decisions` / `codic decide <id>` | progress and stable human decisions |
 | `codic blockers` | actionable human decisions (non-zero exit if any) |
@@ -563,6 +564,10 @@ import if that state matters.
 
 ```
 proposed -> implementing -> review_ready -> approval_ready -> merge_ready -> merging -> done
+                     ^                                          |
+                     |            (target moved / gate fails)   v
+                     +--- escalate (design defect) -- integration_conflict
+                                     (resolve) --> review_ready
 ```
 
 - A claim reserves a worker slot and pins the contract, model, lease epoch and
@@ -583,6 +588,16 @@ proposed -> implementing -> review_ready -> approval_ready -> merge_ready -> mer
   publishes with a compare-and-swap only if gates pass and HEAD is unchanged.
 - Merge is serialized per target branch and verified against real Git history
   before a ticket is marked done. Gate output is durable evidence on failure.
+- An accepted implementation that conflicts with the moved target, or fails a
+  gate, enters `integration_conflict`: the commit, review, and approval stay
+  valid and no implementation attempt is charged. A resolver reconciles the
+  actual conflicted merge in an isolated worktree (`codic resolve claim`),
+  then `codic resolve submit` publishes the resolution for a fresh focused
+  review and approval; `codic resolve escalate` returns it to implementation
+  when the defect is real. Mechanical recovery is bounded separately from
+  repair; exceeding the bound raises an `integration_unresolved` decision
+  instead of looping. Pure infrastructure failures (the merge tool itself
+  erroring) are retried operationally and never charged to the ticket.
 
 An agent never reviews or approves its own work; the controller refuses it by
 identity. When `strict_family_separation` is on, the reviewer and approver
