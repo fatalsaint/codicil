@@ -241,6 +241,66 @@ def t_guard_blocks_stage_until_evidence_changes(tmp):
     assert not r._stage_guarded("review", t)
 
 
+def t_held_ticket_does_not_advance(tmp):
+    class NativeAgents(FakeAgents):
+        """FakeAgents speaks the backend protocol; dispatch drives agents.* directly."""
+        def __init__(self):
+            super().__init__()
+            self.started = []
+            self.prompts = {}
+
+        def live(self, name):
+            return name in self.started
+
+        def start(self, name, kind, cwd, args=None):
+            self.started.append(name)
+
+        def prompt(self, name, text):
+            self.prompts[name] = text
+
+        def press_enter(self, name):
+            pass
+
+    f, c, r, ag = rig(tmp)
+    nag = NativeAgents()
+    add(c, "A")
+    out = c.claim("cl-A", "A", worker="w-A", actor=IMPL)
+    c.submit("su-A", "A", worker="w-A", lease_epoch=out.result["lease_epoch"],
+             commit="c1", evidence="e1", actor=IMPL)
+    r.execution = "real"  # exercise the native dispatch filters
+    r.agents = nag
+    import os
+    os.environ["CODIC_ROOT"] = str(f.root)  # normally set by Runner.run
+    # control: unheld review_ready dispatches a reviewer
+    assert r._dispatch_reviews() == ["A"]
+    assert nag.started, "control dispatch must have launched a reviewer"
+    c.hold("hd-A", "A", reason="late submission under review", actor=MAINT)
+    assert c.state().get("A").held
+    # a held review-ready ticket gets no reviewer
+    assert r._dispatch_reviews() == []
+    # ...and holding does not disturb the settled implementation state
+    assert c.state().get("A").status == "review_ready"
+    # approval stage: held blocks the approver
+    c.verdict("vd-A", "A", decision="accept", reviewer="rev-x", review_of="c1",
+              model_id="revm", findings=[], actor=REV)
+    c.resume("rs-A", "A", actor=MAINT)
+    assert r._dispatch_approvals() == ["A"]
+    c.hold("hd-A2", "A", reason="paused before approval", actor=MAINT)
+    assert r._dispatch_approvals() == []
+    # integration stage: held blocks merge start and continuation
+    c.approve("ap-A", "A", approver="a1", decision="accept", findings=[],
+              review_of="c1", model_id="apvm", actor=MAINT)
+    t = c.state().get("A")
+    assert t.status == "merge_ready", t.status
+    r._merge()
+    assert c.state().get("A").status == "merge_ready", \
+        "a held ticket must not enter merging"
+    c.resume("rs-A2", "A", actor=MAINT)
+    r._merge()
+    assert c.state().get("A").status != "merge_ready", \
+        "resumed ticket must advance again"
+
+
 # -- lifecycle states must not be mistaken for completion -------------------
 
 def t_working_tool_run_is_untouched(tmp):
@@ -424,6 +484,7 @@ if __name__ == "__main__":
         ("successful correction finalizes", t_correction_success),
         ("failed correction fences without verdict", t_correction_failure_fences_without_verdict),
         ("guard blocks stage until evidence changes", t_guard_blocks_stage_until_evidence_changes),
+        ("held ticket does not advance", t_held_ticket_does_not_advance),
         ("working tool run is untouched", t_working_tool_run_is_untouched),
         ("blocked is not completion", t_blocked_is_not_completion),
         ("unrelated panes are never touched", t_unrelated_panes_are_never_touched),
