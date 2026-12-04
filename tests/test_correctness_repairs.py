@@ -419,6 +419,43 @@ def t_repair_scope_covers_the_whole_branch(tmp):
     assert viol == ["sneaky.txt"], viol
 
 
+def t_resource_pass_ignores_ordinary_dead_workers(tmp):
+    # T24: the resource pass relaunched every implementing ticket whose
+    # session had died, whatever its resources, and crashed with
+    # AttributeError on the interactive backend (no raw launch).
+    f, repo = base(tmp)
+    c = Controller(f)
+    c.add_ticket("add-1", "1", title="t1", role="implementer", question="Q?",
+                 acceptance="true", files=["a.txt"], deps=[], priority=0,
+                 actor=MAINT)
+    out = c.claim("c-1", "1", worker="w-1", actor=IMPL, session="w-1")
+    r = runner(f)
+    r.intents.record("wi-1", kind="worker", ticket="1", session="w-1",
+                     cmd=["worker", "1"], cwd="/tmp", env={},
+                     lease_epoch=out.result["lease_epoch"])
+    recorded: list[str] = []
+
+    class Interactive:  # AgentBackend shape: wraps Herdr agents only
+        def live(self, name):
+            return False
+
+    class Raw:
+        def live(self, name):
+            return False
+
+        def launch(self, session, cmd, cwd, env):
+            recorded.append(session)
+
+    r.backend = Interactive()
+    r._resources()  # must not raise
+    r.backend = Raw()
+    acts = r._resources()
+    assert recorded == [], \
+        "an ordinary dead worker is reconciled and re-dispatched by the " \
+        "lifecycle path, not relaunched by the resource pass"
+    assert acts == []
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("merge recovery requires verification evidence", t_merge_recovery_needs_verification),
@@ -430,6 +467,7 @@ if __name__ == "__main__":
         ("long acceptance does not block scheduling", t_long_acceptance_does_not_block_scheduling),
         ("repair clone starts at rejected commit with findings", t_repair_clone_starts_at_rejected_commit_with_findings),
         ("repair scope covers the whole branch", t_repair_scope_covers_the_whole_branch),
+        ("resource pass ignores ordinary dead workers", t_resource_pass_ignores_ordinary_dead_workers),
     ]:
         check(name, fn)
     print()

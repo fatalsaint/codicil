@@ -1168,7 +1168,15 @@ sys.exit(0 if ok else 1)
             ready = all(state.resource_ledger.get(r, {}).get("phase") in
                         ("ready", "free") for r in res)
             needs_pre = any(cap.resource_hooks(r).get("pre_exec") for r in res)
-            if needs_pre and not ready:
+            if not needs_pre:
+                # An ordinary (non-deferred) dead worker is not this pass's
+                # business: relaunching it behind the lease protocol would
+                # re-run a settled attempt. The lifecycle reconciler fences
+                # it and the normal dispatch re-dispatches. (T24: this pass
+                # called _launch for every dead worker and crashed on the
+                # interactive backend which has no raw launch.)
+                continue
+            if not ready:
                 continue
             if self._launch(t.session, intent["cmd"], intent.get("env") or {}):
                 acts.append(f"launch:{t.id}")
@@ -1628,8 +1636,13 @@ sys.exit(0 if ok else 1)
         return env
 
     def _launch(self, session: str, cmd: list[str], env: dict) -> bool:
+        launch = getattr(self.backend, "launch", None)
+        if launch is None:
+            # The interactive agent backend wraps Herdr agents only; it has
+            # no raw command launcher. Nothing was started.
+            return False
         try:
-            self.backend.launch(session, cmd, self.cwd, env)
+            launch(session, cmd, self.cwd, env)
             return True
         except (BackendError, ValueError):
             return False  # already live or backend refused; reconciler will settle it
