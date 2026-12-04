@@ -675,7 +675,15 @@ def cmd_decide(f: Codic, a) -> int:
     if b["kind"] == "resource_quarantine":
         return _emit(c.resource_resume(_op(a), b["subject"].split(" ", 1)[1], actor=MAINT))
     if b["kind"] == "quarantine":
-        return _emit(c.resume(_op(a), b["subject"].split(" ", 1)[1], actor=MAINT))
+        tid = b["subject"].split(" ", 1)[1]
+        out = c.resume(_op(a), tid, actor=MAINT)
+        t = c.state().get(tid)
+        if t is not None and t.status == "implementing":
+            # The operator has resolved the uncertain worker; do not leave the
+            # ticket waiting for its old lease to expire.
+            return _emit(c.requeue(_op(a) + "-requeue", tid,
+                                   reason="quarantine resolved", actor=MAINT))
+        return _emit(out)
     print(json.dumps({"decision": b, "action": b["action"]}, sort_keys=True))
     return 0
 
