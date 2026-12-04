@@ -94,19 +94,73 @@ else the out-of-scope items are refused for a maintainer. Planning is triggered
 only on genuine exhaustion (no claimable and no active work) and only once per
 distinct state.
 
-## Resources
+## Resources and validation windows
 
-Generic external resources (a GPU, a service, a device) are managed by Codicil,
-not by agent scripts. Configure them under `[resources.<name>]` with
-`exclusive`/`capacity`, optional `depends_on`, `recovery_deadline_secs`, and
-`hooks` (`pre_exec`, `restore`, `health`). A resource releases only after
-verified restoration; a failed hook or an expired recovery deadline quarantines
-it. Unrelated work keeps scheduling.
+External resources (a GPU, a shared inference service, a device) are managed by
+Codicil, not by agent scripts.
+
+```toml
+[providers.local]
+depends_on = ["svc"]          # every model on this provider holds svc
+
+[models.m]
+provider = "local"
+depends_on = ["svc"]          # optional model-specific dependency
+
+[resources.svc]
+capacity = 4                  # shared service: four concurrent holders
+
+[resources.gpu0]
+exclusive = true
+drains = ["svc"]              # suspend svc admission; wait for its holders
+recovery_deadline_secs = 300
+[resources.gpu0.hooks]
+pre_exec = ["systemctl stop svc"]
+restore = ["systemctl start svc"]
+health = ["curl -fsS http://127.0.0.1:9000/health"]
+```
+
+A worker reserves its role's `resources`, the ticket's `--resource` entries,
+and the resources its model/provider depends on, atomically with the claim.
+Shared capacity is ordinary concurrency; `exclusive` means one holder.
+
+A validation window is a ticket whose workload is executed by the supervisor,
+not by an agent:
+
+```bash
+codic ticket add GPU-7 --role validation --kind validation \
+  --resource gpu0 --workload 'bash tests/device_validation.sh' \
+  --accept 'validation exits 0'
+```
+
+On claim it drains the configured dependencies (no new dependent model work),
+waits for existing holders to finish (non-preemptive; workers are never
+killed), acquires the device, runs exactly the pinned workload, restores the
+service, and verifies health before the device is freed and dependent
+scheduling resumes. Workload output is stored as ticket evidence and included
+in the reviewer/approver prompt; the ticket then follows normal review,
+approval and merge.
+
+One detached supervisor owns the whole sequence and restoration is
+unconditional, so a stopped service is restored even if the controller exits or
+is killed after shutdown. If the supervisor dies or its deadline expires, the
+reconciler attempts the configured restoration; only unverifiable restoration
+quarantines the resource.
+
+`codic resource resume` on a quarantined resource does not clear the unsafe
+state. It launches `restore` + `health` under a fresh supervisor; the resource
+frees only on a verified result, otherwise it stays quarantined. A drain
+without a quarantine is lifted immediately.
+
+Device commands live in the approved contract and capacity hooks; agents do not
+execute them. This is an operational fence, not a sandbox: a host shell can
+still run arbitrary commands, so credentials and permissions remain the
+isolation boundary.
 
 ```
 codic resources
 codic resource drain gpu0 --op-id D1     # suspend admission
-codic resource resume gpu0 --op-id R1    # lift a drain or clear a quarantine
+codic resource resume gpu0 --op-id R1    # lift a drain; verify a quarantine
 ```
 
 ## Recovery and blockers

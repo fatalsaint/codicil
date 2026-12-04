@@ -76,7 +76,7 @@ def runner_for(f: Codic, ctrl: str, *, max_workers=3, ttl=3600):
     return Runner(c, b, control=ctrl, cwd=str(f.root), max_workers=max_workers, bin_path=BIN)
 
 
-def drive(runner: Runner, *, max_ticks=400, settle=0.02):
+def drive(runner: Runner, *, max_ticks=1200, settle=0.02):
     """Tick until quiescent. Workers, reviewers and approvers are real
     subprocesses; the runner drives review, approval and merge to done."""
     for _ in range(max_ticks):

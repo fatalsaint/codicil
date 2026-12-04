@@ -64,7 +64,11 @@ def cmd_ticket_add(f: Codic, a) -> int:
                               question=a.question, acceptance=a.accept,
                               files=a.file or [], deps=a.blocked_by or [],
                               priority=a.priority, actor=MAINT,
-                              objective=a.objective or ""))
+                              objective=a.objective or "",
+                              resources=a.resource or [],
+                              kind=getattr(a, "kind", "") or "",
+                              workload=getattr(a, "workload", "") or "",
+                              workload_timeout=getattr(a, "workload_timeout", 0) or 0))
 
 
 def cmd_ticket_amend(f: Codic, a) -> int:
@@ -79,7 +83,11 @@ def cmd_ticket_amend(f: Codic, a) -> int:
         deps = data.get("deps", deps)
         prio = data.get("priority", prio)
     return _emit(c.amend_ticket(_op(a), a.id, question=q, acceptance=acc,
-                                files=files, deps=deps, priority=prio, actor=MAINT))
+                                files=files, deps=deps, priority=prio, actor=MAINT,
+                                resources=(a.resource if a.resource else None),
+                                kind=getattr(a, "kind", None),
+                                workload=getattr(a, "workload", None),
+                                workload_timeout=getattr(a, "workload_timeout", None)))
 
 
 def cmd_ticket_priority(f: Codic, a) -> int:
@@ -322,6 +330,9 @@ def cmd_resources(f: Codic, a) -> int:
             "in_use": res_mod.in_use(state.resource_ledger, name),
             "holders": e.get("holders", {}),
             "drained": bool(e.get("drained")),
+            "drain_by": e.get("drain_by", ""),
+            "drain_auto": bool(e.get("drain_auto")),
+            "drain_reason": e.get("drain_reason", ""),
             "sup": e.get("sup"),
             "deadline": e.get("deadline", ""),
             "reason": e.get("reason", ""),
@@ -331,10 +342,34 @@ def cmd_resources(f: Codic, a) -> int:
 
 
 def cmd_resource(f: Codic, a) -> int:
+    from datetime import datetime, timedelta, timezone
     c = Controller(f)
     if a.action == "drain":
         return _emit(c.resource_drain(_op(a), a.name, actor=MAINT))
     if a.action == "resume":
+        state = c.state()
+        e = state.resource_ledger.get(a.name, {})
+        if e.get("phase") == "quarantined":
+            cap = c.capacity
+            hooks = ((cap.resource_hooks(a.name).get("restore") or [])
+                     + (cap.resource_hooks(a.name).get("health") or []))
+            if not hooks:
+                print(f"resource {a.name} is quarantined and has no restore/health "
+                      f"hooks; cannot verify safe state", file=sys.stderr)
+                return 2
+            session = f"sup-{a.name}-verify"
+            deadline = (datetime.now(timezone.utc)
+                        + timedelta(seconds=cap.resource_recovery_deadline(a.name))
+                        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            out = c.resource_verify(_op(a), a.name, session=session,
+                                    deadline=deadline, actor=MAINT)
+            from .supervisor import Supervisor
+            Supervisor(f.state / "supervisors").launch(
+                session, hooks, timeout=cap.resource_recovery_deadline(a.name))
+            print(json.dumps({"resource": a.name, "verification": "started",
+                              "session": session,
+                              "result": out.result}, sort_keys=True))
+            return 0
         return _emit(c.resource_resume(_op(a), a.name, actor=MAINT))
     return 2
 
@@ -867,10 +902,17 @@ def build_parser() -> argparse.ArgumentParser:
     ta.add_argument("--role", required=True); ta.add_argument("--question", required=True)
     ta.add_argument("--accept", required=True); ta.add_argument("--file", action="append")
     ta.add_argument("--blocked-by", action="append"); ta.add_argument("--priority", type=int, default=0)
+    ta.add_argument("--resource", action="append", help="required managed resource")
+    ta.add_argument("--kind", default="", help="validation for a supervised window")
+    ta.add_argument("--workload", default="", help="validation workload command")
+    ta.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=0)
     ta.add_argument("--objective", default=""); ta.set_defaults(fn=cmd_ticket_add)
     tam = t.add_parser("amend"); mut(tam)
     tam.add_argument("id"); tam.add_argument("--question"); tam.add_argument("--accept")
     tam.add_argument("--file", action="append"); tam.add_argument("--blocked-by", action="append")
+    tam.add_argument("--resource", action="append")
+    tam.add_argument("--kind", default=None); tam.add_argument("--workload", default=None)
+    tam.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=None)
     tam.add_argument("--amend-file", dest="amend_file", default="")
     tam.add_argument("--priority", type=int); tam.set_defaults(fn=cmd_ticket_amend)
     tp = t.add_parser("priority"); mut(tp)

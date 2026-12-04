@@ -54,6 +54,8 @@ def usage_from(state) -> Usage:
     leaving implementing / lease expiry, so a restart recomputes it exactly."""
     u = Usage()
     for r in state.reservations.values():
+        if r.get("kind") == "window":
+            continue        # a validation window is not a worker slot
         u.global_used += 1
         role = r.get("role")
         if role:
@@ -219,6 +221,34 @@ class Capacity:
     def resource_hooks(self, name: str) -> dict:
         return dict(self.resources.get(name, {}).get("hooks", {}))
 
+    def resource_drains(self, name: str) -> list[str]:
+        """Resources a window on this resource must suspend and drain first."""
+        return [str(r) for r in self.resources.get(name, {}).get("drains", [])]
+
+    def model_resources(self, model: str) -> list[str]:
+        """Managed services/resources a model depends on, via the model or its
+        provider. A worker using such a model holds these for its lifetime."""
+        mc = self.models.get(model, {})
+        out = [str(r) for r in (mc.get("depends_on") or [])]
+        prov = self.provider_of(model)
+        if prov:
+            out += [str(r) for r in
+                    ((self.providers.get(prov) or {}).get("depends_on") or [])]
+        seen, deduped = set(), []
+        for r in out:
+            if r not in seen:
+                seen.add(r)
+                deduped.append(r)
+        return deduped
+
+    def resource_usable(self, name: str, ledger: dict) -> bool:
+        """A model may use a service resource only while it is free/ready and
+        not drained or fenced."""
+        e = ledger.get(name, {}) if ledger else {}
+        if e.get("drained"):
+            return False
+        return e.get("phase", "free") in ("free", "ready")
+
     def resource_needs_restore(self, name: str) -> bool:
         h = self.resource_hooks(name)
         return bool(h.get("restore") or h.get("health"))
@@ -266,10 +296,15 @@ class Capacity:
         return None
 
     def select_model(self, role: str, usage: Usage,
-                     differ_families: set[str] | None = None) -> str | None:
+                     differ_families: set[str] | None = None,
+                     ledger: dict | None = None) -> str | None:
         differ_families = differ_families or set()
         for m in self.role_models(role):
             if not self.model_usable(m):
+                continue
+            if ledger is not None and any(
+                    not self.resource_usable(r, ledger)
+                    for r in self.model_resources(m)):
                 continue
             if self.family(m) in differ_families:
                 continue

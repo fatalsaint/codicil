@@ -133,13 +133,27 @@ class Runner:
         for t in ready:
             attempt = t.attempts + 1
             slug = _slug(t.id)
-            session = f"w-{slug}-a{attempt}"
+            is_window = str(t.contract.get("kind", "")) == "validation"
+            session = (f"win-{slug}-a{attempt}" if is_window
+                       else f"w-{slug}-a{attempt}")
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
             except Rejection:
                 continue   # capacity/eligibility/law: try the next ticket
             if out.deduped:
+                continue
+            if is_window:
+                self.intents.record(
+                    f"window-{t.id}-{attempt}", kind="window", ticket=t.id,
+                    session=session, cmd=[], cwd=str(self.c.f.repo),
+                    env={"worker": f"w-{slug}", "commit": self._head(),
+                         "epoch": str(out.result["lease_epoch"]),
+                         "workload": out.result.get("workload", ""),
+                         "workload_timeout": out.result.get("workload_timeout", 0),
+                         "drains": out.result.get("drains", [])},
+                    lease_epoch=out.result["lease_epoch"])
+                launched.append(t.id)
                 continue
             env = self._env(t.id, ticket_extra={"CODIC_EPOCH": str(out.result["lease_epoch"]),
                                                 "CODIC_WORKER": f"w-{slug}"},
@@ -166,6 +180,28 @@ class Runner:
             return ""
         return "\n\n".join(p.read_text() for p in sorted(d.glob("*.md")))
 
+    def _worker_resources(self, role: str, model: str | None) -> list[str]:
+        cap = self.c.capacity
+        out = list(cap.role_resources(role))
+        if model:
+            for r in cap.model_resources(model):
+                if r not in out:
+                    out.append(r)
+        return out
+
+    def _evidence_text(self, t) -> str:
+        if not t.evidence:
+            return ""
+        try:
+            return (self.c.f.evidence_dir / t.evidence).read_text(errors="replace")
+        except OSError:
+            return ""
+
+    def _head(self) -> str:
+        cp = subprocess.run(["git", "-C", str(self.c.f.repo), "rev-parse", "HEAD"],
+                            capture_output=True, text=True)
+        return cp.stdout.strip() if cp.returncode == 0 else ""
+
     def _write_agent_model(self, cwd, model: str) -> None:
         """Give the interactive agent its role model via a per-clone config,
         removed before the controller commits."""
@@ -183,16 +219,33 @@ class Runner:
         for t in eligibility.claimable(state):
             attempt = t.attempts + 1
             slug = _slug(t.id)
-            agent = f"impl-{slug}-a{attempt}"[:32]
+            is_window = str(t.contract.get("kind", "")) == "validation"
+            session = (f"win-{slug}-a{attempt}" if is_window
+                       else f"impl-{slug}-a{attempt}")[:32]
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
-                                   actor=IMPL, session=agent)
+                                   actor=IMPL, session=session)
             except Rejection:
                 continue
             if out.deduped:
                 continue
-            model = out.result.get("model")
             epoch = out.result["lease_epoch"]
+            if is_window:
+                # A validation window has no agent: the detached supervisor runs
+                # the contract's workload under the resource lifecycle.
+                self.intents.record(
+                    f"window-{t.id}-{attempt}", kind="window", ticket=t.id,
+                    session=session, cmd=[], cwd=str(self.c.f.repo),
+                    env={"worker": f"w-{slug}", "commit": self._head(),
+                         "epoch": str(epoch),
+                         "workload": out.result.get("workload", ""),
+                         "workload_timeout": out.result.get("workload_timeout", 0),
+                         "drains": out.result.get("drains", [])},
+                    lease_epoch=epoch)
+                launched.append(t.id)
+                continue
+            agent = session
+            model = out.result.get("model")
             try:
                 if not model:
                     raise RuntimeError("no model selected for a real agent")
@@ -238,12 +291,15 @@ class Runner:
             differ = ({cap.family(t.model)}
                       if (cap.enabled and t.model and cap.strict_family_separation)
                       else set())
-            model = cap.select_model("reviewer", usage_from(state), differ) if cap.enabled else None
+            model = cap.select_model("reviewer", usage_from(state), differ,
+                                                 ledger=state.resource_ledger) if cap.enabled else None
             if cap.enabled and model is None:
                 continue
             try:
                 self.c.worker_start(f"wstart-{agent}", agent, role="reviewer",
-                                    ticket=t.id, kind="review", model=model, actor=REV)
+                                    ticket=t.id, kind="review", model=model,
+                                    resources=self._worker_resources("reviewer", model),
+                                    actor=REV)
             except Rejection:
                 continue
             clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
@@ -254,13 +310,15 @@ class Runner:
                 self._write_agent_model(reviewdir, model)
             except Exception:  # noqa: BLE001
                 reviewdir = cwd
-            diff = subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
-                                  capture_output=True, text=True).stdout
+            diff = ("" if str(t.contract.get("kind", "")) == "validation" else
+                    subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
+                                   capture_output=True, text=True).stdout)
             try:
                 self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
                                   args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.review_prompt(
-                    t.id, t.projection(), t.commit, diff, self._laws_text()))
+                    t.id, t.projection(), t.commit, diff, self._laws_text(),
+                    evidence=self._evidence_text(t)))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
@@ -290,17 +348,21 @@ class Runner:
             if self.agents.live(agent):
                 continue
             differ = set()
-            if cap.enabled and cap.strict_family_separation:
+            if (cap.enabled and cap.strict_family_separation
+                    and str(t.contract.get("kind", "")) != "validation"):
                 if t.impl_family:
                     differ.add(t.impl_family)
                 if t.review.get("family"):
                     differ.add(t.review["family"])
-            model = cap.select_model("approver", usage_from(state), differ) if cap.enabled else None
+            model = cap.select_model("approver", usage_from(state), differ,
+                                                 ledger=state.resource_ledger) if cap.enabled else None
             if cap.enabled and model is None:
                 continue
             try:
                 self.c.worker_start(f"wstart-{agent}", agent, role="approver",
-                                    ticket=t.id, kind="approve", model=model, actor=APP)
+                                    ticket=t.id, kind="approve", model=model,
+                                    resources=self._worker_resources("approver", model),
+                                    actor=APP)
             except Rejection:
                 continue
             clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
@@ -311,13 +373,15 @@ class Runner:
                 self._write_agent_model(reviewdir, model)
             except Exception:  # noqa: BLE001
                 reviewdir = cwd
-            diff = subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
-                                  capture_output=True, text=True).stdout
+            diff = ("" if str(t.contract.get("kind", "")) == "validation" else
+                    subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
+                                   capture_output=True, text=True).stdout)
             try:
                 self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
                                   args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.approve_prompt(
-                    t.id, t.projection(), t.commit, diff, self._laws_text()))
+                    t.id, t.projection(), t.commit, diff, self._laws_text(),
+                    evidence=self._evidence_text(t)))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
@@ -413,28 +477,59 @@ class Runner:
 
     # -- resources: acquire, deferred launch, restore, release ------------
     def _resources(self) -> list[str]:
+        from . import resources as res_mod
         c = self.c
         cap = c.capacity
         state = c.state()
         acts: list[str] = []
         by_sess = self.intents.by_session()
 
-        # 1. bring reserved-but-free resources up: run pre-exec hooks detached.
+        # 1. bring reserved resources up. A validation window runs pre-exec,
+        #    workload and restore in ONE detached supervisor; ordinary
+        #    resources only run pre-exec hooks and defer the worker launch.
         for name, e in list(state.resource_ledger.items()):
-            if e["phase"] == "free" and e["holders"]:
-                hooks = cap.resource_hooks(name).get("pre_exec") or []
-                if not hooks:
+            if e["phase"] != "free" or not e["holders"]:
+                continue
+            window = next((s for s in e["holders"]
+                           if by_sess.get(s, {}).get("kind") == "window"), None)
+            if window:
+                intent = by_sess[window]
+                env = intent.get("env") or {}
+                drains = list(env.get("drains") or cap.resource_drains(name))
+                ok, _why = res_mod.drains_clear(state.resource_ledger, drains)
+                if not ok:
+                    continue        # non-preemptive: wait for holders to finish
+                hooks = cap.resource_hooks(name)
+                if not (hooks.get("restore") or hooks.get("health")):
                     continue
-                sup = f"sup-{name}-acq"
                 deadline = _plus(cap.resource_recovery_deadline(name))
                 try:
-                    c.resource_acquire(f"racq-{name}-{deadline}", name, session=sup,
-                                       deadline=deadline, actor=RES)
-                    self.sup.launch(sup, hooks,
-                                    timeout=cap.resource_recovery_deadline(name))
-                    acts.append(f"acquire:{name}")
+                    c.resource_acquire(f"racq-{name}-{deadline}", name,
+                                       session=window, deadline=deadline, actor=RES)
+                    self.sup.launch_window(
+                        window, pre=hooks.get("pre_exec") or [],
+                        workload=str(env.get("workload", "")),
+                        restore=hooks.get("restore") or [],
+                        health=hooks.get("health") or [],
+                        timeout=int(env.get("workload_timeout")
+                                    or cap.resource_recovery_deadline(name)))
+                    acts.append(f"window:{name}")
                 except Rejection:
                     pass
+                continue
+            hooks = cap.resource_hooks(name).get("pre_exec") or []
+            if not hooks:
+                continue
+            sup = f"sup-{name}-acq"
+            deadline = _plus(cap.resource_recovery_deadline(name))
+            try:
+                c.resource_acquire(f"racq-{name}-{deadline}", name, session=sup,
+                                   deadline=deadline, actor=RES)
+                self.sup.launch(sup, hooks,
+                                timeout=cap.resource_recovery_deadline(name))
+                acts.append(f"acquire:{name}")
+            except Rejection:
+                pass
 
         # 2. launch workers deferred behind pre-exec readiness.
         for t in state.tickets.values():
@@ -443,8 +538,8 @@ class Runner:
             if self.backend.live(t.session):
                 continue
             intent = by_sess.get(t.session)
-            if not intent:
-                continue
+            if not intent or intent.get("kind") == "window":
+                continue        # windows are driven by the supervisor, not a worker
             res = t.resources or []
             ready = all(state.resource_ledger.get(r, {}).get("phase") in
                         ("ready", "free") for r in res)
@@ -490,13 +585,16 @@ class Runner:
             differ = ({cap.family(t.model)}
                       if (cap.enabled and t.model and cap.strict_family_separation)
                       else set())
-            model = cap.select_model("reviewer", usage_from(state), differ) if cap.enabled else None
+            model = cap.select_model("reviewer", usage_from(state), differ,
+                                                 ledger=state.resource_ledger) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent reviewer capacity: hold
                 continue
             try:
                 self.c.worker_start(f"wstart-{session}", session, role="reviewer",
-                                    ticket=t.id, kind="review", model=model, actor=REV)
+                                    ticket=t.id, kind="review", model=model,
+                                    resources=self._worker_resources("reviewer", model),
+                                    actor=REV)
             except Rejection:
                 continue
             env = self._env(t.id, ticket_extra={"CODIC_COMMIT": t.commit,
@@ -525,18 +623,22 @@ class Runner:
             if self.backend.live(session):
                 continue
             differ = set()
-            if cap.enabled and cap.strict_family_separation:
+            if (cap.enabled and cap.strict_family_separation
+                    and str(t.contract.get("kind", "")) != "validation"):
                 if t.impl_family:
                     differ.add(t.impl_family)
                 if t.review.get("family"):
                     differ.add(t.review["family"])
-            model = cap.select_model("approver", usage_from(state), differ) if cap.enabled else None
+            model = cap.select_model("approver", usage_from(state), differ,
+                                                 ledger=state.resource_ledger) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent approver capacity: hold
                 continue
             try:
                 self.c.worker_start(f"wstart-{session}", session, role="approver",
-                                    ticket=t.id, kind="approve", model=model, actor=APP)
+                                    ticket=t.id, kind="approve", model=model,
+                                    resources=self._worker_resources("approver", model),
+                                    actor=APP)
             except Rejection:
                 continue
             env = self._env(t.id, ticket_extra={"CODIC_COMMIT": t.commit,
@@ -608,6 +710,8 @@ class Runner:
         real Git integration can verify this; the mock backend returns none."""
         from .merge import GitMergeBackend
         from . import worktree
+        if str(t.contract.get("kind", "")) == "validation":
+            return []       # a window's commit is its base, not a code change
         if not isinstance(self.merge, GitMergeBackend):
             return []
         return worktree.verify_scope(self.merge.repo, t.commit,

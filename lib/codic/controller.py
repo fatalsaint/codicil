@@ -101,9 +101,19 @@ class Controller:
 
     # -- planning ----------------------------------------------------------
     def add_ticket(self, op_id, tid, *, title, role, question, acceptance,
-                   files, deps, priority, actor, objective="") -> Outcome:
+                   files, deps, priority, actor, objective="",
+                   resources=None, kind="", workload="",
+                   workload_timeout=0) -> Outcome:
         contract = {"question": question, "acceptance": acceptance,
-                    "files": list(files), "role": role}
+                    "files": list(files), "role": role,
+                    "resources": list(resources or []), "kind": str(kind or ""),
+                    "workload": str(workload or ""),
+                    "workload_timeout": int(workload_timeout or 0)}
+        if kind == "validation":
+            if not contract["workload"]:
+                raise Rejection("a validation ticket needs a workload command")
+            if not contract["resources"]:
+                raise Rejection("a validation ticket needs a resource")
 
         def build(state: model.State):
             if str(tid) in state.tickets:
@@ -147,19 +157,34 @@ class Controller:
                     f"raise the law)")
             # dynamic worker pool: reserve a slot + resources atomically with the
             # lease, against the fresh replayed state, and pin the selection.
+            is_window = str(t.contract.get("kind", "")) == "validation"
             provider = None
-            res: list[str] = list(resources or [])
+            explicit = list(resources or [])
+            ticket_res = [str(r) for r in (t.contract.get("resources", []) or [])]
+            if explicit:
+                # A manual claim names its exact resources (low-level protocol).
+                res = explicit + [r for r in ticket_res if r not in explicit]
+            else:
+                # Normal scheduling: role defaults plus the ticket's additions.
+                res = list(self.capacity.role_resources(t.role))
+                for r in ticket_res:
+                    if r not in res:
+                        res.append(r)
             sel_model = model_id
-            if self.capacity.enabled:
-                usage = usage_from(state)
+            usage = usage_from(state) if self.capacity.enabled else None
+            if self.capacity.enabled and not is_window:
                 if sel_model is None:
-                    sel_model = self.capacity.select_model(t.role, usage)
+                    sel_model = self.capacity.select_model(
+                        t.role, usage, ledger=state.resource_ledger)
                     if sel_model is None:
                         raise Rejection(f"no eligible model with capacity for role "
                                         f"{t.role!r} (limits, provider or spend)")
                 provider = self.capacity.provider_of(sel_model)
-            if not res:
-                res = self.capacity.role_resources(t.role)
+                # A model's provider may depend on a managed service; hold it
+                # for the worker's lifetime so a window can drain it.
+                for r in self.capacity.model_resources(sel_model):
+                    if r not in res:
+                        res.append(r)
             if res:
                 # reserve the resource dependency closure atomically with the
                 # lease; a resource that is drained, fenced or full refuses.
@@ -167,11 +192,7 @@ class Controller:
                 ok, why = res_mod.admit(self.capacity, state.resource_ledger, res)
                 if not ok:
                     raise Rejection(f"resource: {why}")
-                if self.capacity.enabled:
-                    ok, why = self.capacity.admit(t.role, sel_model, res, usage)
-                    if not ok:
-                        raise Rejection(f"capacity: {why}")
-            elif self.capacity.enabled:
+            if self.capacity.enabled and not is_window:
                 ok, why = self.capacity.admit(t.role, sel_model, res, usage)
                 if not ok:
                     raise Rejection(f"capacity: {why}")
@@ -192,6 +213,16 @@ class Controller:
                 ok, why = self.policy.budget_allows(True, self._metered_claims(state))
                 if not ok:
                     raise Rejection(f"budget: {why}")
+            drains: list[str] = []
+            if is_window:
+                for r in res:
+                    if not self.capacity.resource_needs_restore(r):
+                        raise Rejection(
+                            f"window resource {r!r} needs restore/health hooks; "
+                            f"refusing an unverifiable external window")
+                    for d in self.capacity.resource_drains(r):
+                        if d not in drains and d not in res:
+                            drains.append(d)
             family = self.capacity.family(sel_model) if (self.capacity.enabled and sel_model) else ""
             epoch = t.lease_epoch + 1
             deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
@@ -200,12 +231,20 @@ class Controller:
                        "lease_deadline": deadline, "model": sel_model,
                        "provider": provider, "resources": res, "session": session,
                        "family": family,
+                       "kind": "window" if is_window else "implement",
+                       "drains": drains,
+                       "drain_reason": (f"window {tid}" if is_window else ""),
+                       "workload": (str(t.contract.get("workload", "")) if is_window else ""),
+                       "workload_timeout": int(t.contract.get("workload_timeout", 0) or 0),
                        "resource_restore": {r: self.capacity.resource_needs_restore(r)
                                             for r in res}}
             result = {"ticket": str(tid), "lease_epoch": epoch,
                       "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,
                       "lease_deadline": deadline, "model": sel_model, "provider": provider,
-                      "resources": res, "attempts": t.attempts + 1}
+                      "resources": res, "attempts": t.attempts + 1,
+                      "kind": payload["kind"], "drains": drains,
+                      "workload": payload["workload"],
+                      "workload_timeout": payload["workload_timeout"]}
             return payload, result
         return self._transact(op_id, "ticket.claim", str(tid), actor, build)
 
@@ -290,7 +329,9 @@ class Controller:
                 provider = self.capacity.provider_of(model) if model else None
             payload = {"session": session, "role": role, "kind": kind,
                        "ticket": str(ticket), "model": model, "provider": provider,
-                       "resources": res}
+                       "resources": res,
+                       "resource_restore": {r: self.capacity.resource_needs_restore(r)
+                                            for r in res}}
             return payload, {"session": session, "role": role, "kind": kind,
                              "model": model, "provider": provider}
         return self._transact(op_id, "worker.start", str(ticket), actor, build)
@@ -352,14 +393,88 @@ class Controller:
                     {"resource": resource, "phase": "draining", "sup": session})
         return self._transact(op_id, "resource.restore", None, actor, build)
 
-    def resource_free(self, op_id, resource, *, actor) -> Outcome:
+    def window_complete(self, op_id, tid, *, worker, lease_epoch, commit,
+                        evidence, actor) -> Outcome:
+        """A validation window finished and its independent supervisor verified
+        restoration. Release the device, lift the automatic drains, and submit
+        the captured workload evidence for normal review."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if str(t.contract.get("kind", "")) != "validation":
+                raise Rejection(f"ticket {tid} is not a validation window")
+            digest = evstore.store(self.f.evidence_dir, evidence)
+            drains = [d for r in t.resources
+                      for d in self.capacity.resource_drains(r) if d not in t.resources]
+            payload = {"worker": worker, "lease_epoch": int(lease_epoch),
+                       "commit": commit, "evidence": digest, "drains": drains}
+            return payload, {"ticket": str(tid), "status": "review_ready",
+                             "commit": commit, "evidence_digest": digest,
+                             "drains_resumed": drains}
+        return self._transact(op_id, "ticket.window_complete", str(tid), actor, build)
+
+    def window_fail(self, op_id, tid, *, worker, lease_epoch, reason, restored,
+                    actor) -> Outcome:
+        """A validation window failed. If restoration was verified the drains
+        are lifted; otherwise the resource stays fenced for quarantine."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if str(t.contract.get("kind", "")) != "validation":
+                raise Rejection(f"ticket {tid} is not a validation window")
+            drains = [d for r in t.resources
+                      for d in self.capacity.resource_drains(r) if d not in t.resources]
+            payload = {"worker": worker, "lease_epoch": int(lease_epoch),
+                       "reason": reason, "restored": bool(restored), "drains": drains}
+            return payload, {"ticket": str(tid), "status": "proposed",
+                             "lease_epoch": t.lease_epoch + 1,
+                             "drains_resumed": drains if restored else []}
+        return self._transact(op_id, "ticket.window_fail", str(tid), actor, build)
+
+    def resource_recover(self, op_id, resource, *, session, deadline, actor) -> Outcome:
+        """Attempt restoration for an acquiring/draining/quarantined resource
+        whose supervisor was lost. The reconciler frees it only on a verified
+        result; a failed recovery re-quarantines."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if e["phase"] not in (res_mod.ACQUIRING, res_mod.DRAINING,
+                                  res_mod.QUARANTINED):
+                raise Rejection(f"resource {resource!r} is {e['phase']}, not recoverable")
+            return ({"resource": resource, "session": session, "deadline": deadline},
+                    {"resource": resource, "phase": "draining", "session": session})
+        return self._transact(op_id, "resource.recover", resource, actor, build)
+
+    def resource_verify(self, op_id, resource, *, session, deadline, actor) -> Outcome:
+        """Start an independent restore+health verification for a quarantined
+        resource. The reconciler frees it only on a successful hook result."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if e["phase"] != res_mod.QUARANTINED:
+                raise Rejection(f"resource {resource!r} is {e['phase']}, not quarantined")
+            return ({"resource": resource, "session": session, "deadline": deadline},
+                    {"resource": resource, "phase": "draining", "session": session})
+        return self._transact(op_id, "resource.verify", resource, actor, build)
+
+    def resource_resume(self, op_id, resource, *, actor) -> Outcome:
+        """Lift an admission suspension. A quarantined resource cannot be
+        resumed directly: it must pass verified restoration first."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if e["phase"] == res_mod.QUARANTINED:
+                raise Rejection(
+                    f"resource {resource!r} is quarantined; run "
+                    f"`codic resource resume` with configured restore/health hooks "
+                    f"to verify safe state first")
+            return {"resource": resource}, {"resource": resource, "drained": False}
+        return self._transact(op_id, "resource.resume", resource, actor, build)
+
+    def resource_free(self, op_id, resource, *, actor, resume: bool = False) -> Outcome:
         """Release ONLY after restoration + health verification succeed."""
         def build(state: model.State):
             e = res_mod.entry(state.resource_ledger, resource)
             if e["phase"] != res_mod.DRAINING:
                 raise Rejection(f"resource {resource!r} is {e['phase']}, not draining")
-            return {"resource": resource}, {"resource": resource, "phase": "free"}
-        return self._transact(op_id, "resource.free", None, actor, build)
+            return ({"resource": resource, "resume": bool(resume)},
+                    {"resource": resource, "phase": "free"})
+        return self._transact(op_id, "resource.free", resource, actor, build)
 
     def resource_quarantine(self, op_id, resource, *, reason, actor) -> Outcome:
         """Uncertain resource state (crash mid-hook, hook failure, recovery
@@ -376,13 +491,6 @@ class Controller:
             res_mod.entry(state.resource_ledger, resource)
             return {"resource": resource}, {"resource": resource, "drained": True}
         return self._transact(op_id, "resource.drain", None, actor, build)
-
-    def resource_resume(self, op_id, resource, *, actor) -> Outcome:
-        """Lift a drain or clear a quarantine, returning the resource to free."""
-        def build(state: model.State):
-            res_mod.entry(state.resource_ledger, resource)
-            return {"resource": resource}, {"resource": resource, "drained": False}
-        return self._transact(op_id, "resource.resume", None, actor, build)
 
     # -- verification / integration ---------------------------------------
     def _check_independence(self, role, actor_model, actor_family, actor_identity,
@@ -409,6 +517,10 @@ class Controller:
                 raise Rejection(f"{role} independence violated: refuses to approve "
                                 f"its own review (agent {actor_identity!r})")
         if not self.capacity.enabled:
+            return
+        if str(t.contract.get("kind", "")) == "validation":
+            # A window has no implementer model to separate from; identity
+            # independence above still applies.
             return
         indep = self.capacity.independent_of(role)
         if not indep:
@@ -569,7 +681,9 @@ class Controller:
         return self._transact(op_id, "ticket.cancel", str(tid), actor, build)
 
     def amend_ticket(self, op_id, tid, *, question=None, acceptance=None,
-                     files=None, deps=None, priority=None, actor) -> Outcome:
+                     files=None, deps=None, priority=None, actor,
+                     resources=None, kind=None, workload=None,
+                     workload_timeout=None) -> Outcome:
         """Amend a ticket contract. A maintainer may always amend; any other
         actor needs standing in-scope amendment authority (policy.toml), else
         the amendment is refused as an out-of-authority decision. The new
@@ -589,7 +703,18 @@ class Controller:
             contract = {
                 "question": question if question is not None else t.contract.get("question", ""),
                 "acceptance": acceptance if acceptance is not None else t.contract.get("acceptance", ""),
-                "files": new_files, "role": t.role}
+                "files": new_files, "role": t.role,
+                "resources": (list(resources) if resources is not None
+                              else list(t.contract.get("resources", []))),
+                "kind": (str(kind) if kind is not None
+                         else str(t.contract.get("kind", ""))),
+                "workload": (str(workload) if workload is not None
+                             else str(t.contract.get("workload", ""))),
+                "workload_timeout": (int(workload_timeout) if workload_timeout is not None
+                                     else int(t.contract.get("workload_timeout", 0) or 0))}
+            if contract["kind"] == "validation":
+                if not contract["workload"] or not contract["resources"]:
+                    raise Rejection("a validation ticket needs a workload and a resource")
             dep_ids = ([str(d) for d in deps] if deps is not None else list(t.deps))
             eligibility.check_deps(state, dep_ids)   # existence; cycles rechecked at claim
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
@@ -635,7 +760,8 @@ class Controller:
                 tid = str(a["id"])
                 if tid in state.tickets:
                     raise Rejection(f"proposal adds existing ticket {tid}")
-                if self.capacity.enabled and a.get("role") not in self.capacity.roles:
+                if (self.capacity.enabled and a.get("role") not in self.capacity.roles
+                        and str(a.get("kind", "")) != "validation"):
                     raise Rejection(
                         f"proposal ticket {tid} has unknown role {a.get('role')!r} "
                         f"(configured: {sorted(self.capacity.roles)})")
@@ -672,7 +798,11 @@ class Controller:
             for a in adds:
                 contract = {"question": a.get("question", ""),
                             "acceptance": a.get("acceptance", ""),
-                            "files": list(a.get("files", [])), "role": a["role"]}
+                            "files": list(a.get("files", [])), "role": a["role"],
+                            "resources": list(a.get("resources", []) or []),
+                            "kind": str(a.get("kind", "")),
+                            "workload": str(a.get("workload", "")),
+                            "workload_timeout": int(a.get("workload_timeout", 0) or 0)}
                 digest = contracts.store(self.f.contracts_dir, str(a["id"]), contract)
                 p_adds.append({"id": str(a["id"]), "title": a.get("title", str(a["id"])),
                                "role": a["role"], "priority": int(a.get("priority", 0)),
@@ -687,7 +817,16 @@ class Controller:
                     "acceptance": m.get("acceptance") if m.get("acceptance") is not None else t.contract.get("acceptance", ""),
                     "files": (list(m["files"]) if m.get("files") is not None
                               else list(t.contract.get("files", []))),
-                    "role": t.role}
+                    "role": t.role,
+                    "resources": (list(m["resources"]) if m.get("resources") is not None
+                                  else list(t.contract.get("resources", []))),
+                    "kind": (str(m["kind"]) if m.get("kind") is not None
+                             else str(t.contract.get("kind", ""))),
+                    "workload": (str(m["workload"]) if m.get("workload") is not None
+                                 else str(t.contract.get("workload", ""))),
+                    "workload_timeout": (int(m["workload_timeout"])
+                                         if m.get("workload_timeout") is not None
+                                         else int(t.contract.get("workload_timeout", 0) or 0))}
                 digest = contracts.store(self.f.contracts_dir, str(m["id"]), contract)
                 p_amends.append({"id": str(m["id"]), "contract": contract,
                                  "contract_digest": digest, "contract_rev": t.contract_rev + 1,

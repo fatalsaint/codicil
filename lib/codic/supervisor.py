@@ -48,6 +48,66 @@ os.replace(tmp, result_path)
 """
 
 
+_WINDOW_CHILD = r"""
+import json, os, subprocess, sys, time
+
+result_path, plan_path, prefix, timeout = sys.argv[1:5]
+timeout = float(timeout)
+plan = json.load(open(plan_path))
+outdir = os.path.dirname(result_path)
+
+def run(cmd, kind, index):
+    out_path = os.path.join(outdir, f"{prefix}.{kind}.{index}.out")
+    err_path = os.path.join(outdir, f"{prefix}.{kind}.{index}.err")
+    started = time.time()
+    try:
+        cp = subprocess.run(["bash", "-c", cmd], capture_output=True,
+                            text=True, timeout=timeout)
+        rc, out, err = cp.returncode, cp.stdout, cp.stderr
+    except subprocess.TimeoutExpired as e:
+        rc = 124
+        out = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = (e.stderr or b"").decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
+        err += "\ntimeout"
+    with open(out_path, "w") as fh:
+        fh.write(out or "")
+    with open(err_path, "w") as fh:
+        fh.write(err or "")
+    return {"hook": cmd, "rc": rc, "stdout": out_path, "stderr": err_path,
+            "duration": round(time.time() - started, 3)}
+
+pre, pre_ok = [], True
+for i, hook in enumerate(plan.get("pre") or []):
+    r = run(hook, "pre", i)
+    pre.append(r)
+    if r["rc"] != 0:
+        pre_ok = False
+        break
+
+workload, workload_ok = None, True
+if pre_ok and plan.get("workload"):
+    workload = run(plan["workload"], "workload", 0)
+    workload_ok = workload["rc"] == 0
+
+restore, restore_ok = [], True
+for i, hook in enumerate((plan.get("restore") or []) + (plan.get("health") or [])):
+    r = run(hook, "restore", i)
+    restore.append(r)
+    if r["rc"] != 0:
+        restore_ok = False
+
+result = {"ok": bool(pre_ok and workload_ok and restore_ok),
+          "pre_ok": pre_ok, "pre": pre,
+          "workload": workload, "workload_ok": workload_ok,
+          "restore_ok": restore_ok, "restored": restore_ok,
+          "restore": restore}
+tmp = result_path + ".tmp"
+with open(tmp, "w") as fh:
+    json.dump(result, fh)
+os.replace(tmp, result_path)
+"""
+
+
 class Supervisor:
     def __init__(self, results_dir: Path, pids_dir: Path | None = None):
         self.results = Path(results_dir)
@@ -60,6 +120,27 @@ class Supervisor:
 
     def _pp(self, session: str) -> Path:
         return self.pids / f"{session}.pid"
+
+    def launch_window(self, session: str, *, pre: list[str], workload: str,
+                      restore: list[str], health: list[str],
+                      timeout: int = 300) -> int:
+        """Run an exclusive window in ONE detached process: pre-execution,
+        workload, then restore+health. Restoration is unconditional, so the
+        external state is restored even if the controller dies after the
+        service was stopped. The result file is the reconciler's evidence."""
+        self.clear(session)
+        plan_path = self.results / f"{session}.plan.json"
+        plan_path.write_text(json.dumps({"pre": list(pre or []),
+                                         "workload": workload or "",
+                                         "restore": list(restore or []),
+                                         "health": list(health or [])}))
+        argv = [sys.executable, "-c", _WINDOW_CHILD, str(self._rp(session)),
+                str(plan_path), session, str(timeout)]
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        self._pp(session).write_text(f"{proc.pid}\n")
+        return proc.pid
 
     def launch(self, session: str, hooks: list[str], timeout: int = 120) -> int:
         """Start a detached supervisor for a hook phase. No hooks -> nothing to

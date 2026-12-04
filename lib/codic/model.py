@@ -116,11 +116,13 @@ def is_blocked(state: State, t: Ticket) -> bool:
     return t.status == "proposed" and not t.held and not deps_done(state, t)
 
 
-def _release(state: "State", t: "Ticket") -> None:
+def _release(state: "State", t: "Ticket", *, restored: bool = False) -> None:
     """Free the worker slot held by a ticket's current assignment and release
     the external resources it held. A resource that needs restoration is not
     freed: it enters draining (still fenced, capacity held) until the runner
-    verifies safe restoration; a resource with no restoration frees now."""
+    verifies safe restoration; a resource with no restoration frees now.
+    ``restored=True`` means an independent supervisor already verified
+    restoration, so the resource is freed and its automatic drain lifted."""
     if t.session:
         r = state.reservations.pop(t.session, None)
         held = list((r or {}).get("resources", [])) or list(t.resources)
@@ -129,8 +131,12 @@ def _release(state: "State", t: "Ticket") -> None:
             if not e:
                 continue
             e["holders"].pop(t.session, None)
-            if not e["holders"]:
-                if t.resource_restore.get(name):
+            if not e["holders"] and e.get("phase") != resources.QUARANTINED:
+                if restored:
+                    e["phase"] = resources.FREE
+                    e["sup"] = None
+                    e["deadline"] = ""
+                elif t.resource_restore.get(name):
                     e["phase"] = resources.DRAINING
                     e["sup"] = None
                     e["deadline"] = ""
@@ -194,10 +200,15 @@ def apply(state: State, ev: Event) -> State:
         t.impl_family = p.get("family", "") or ""
         t.impl_model = p.get("model")
         t.session = p.get("session", "")
+        for name in p.get("drains", []) or []:
+            resources.mark_drained(state.resource_ledger, name,
+                                   by=str(t.id), reason=p.get("drain_reason")
+                                   or f"window {t.id}")
         if t.session:
             state.reservations[t.session] = {
                 "role": t.role, "model": t.model, "provider": t.provider,
-                "resources": list(t.resources), "ticket": t.id, "kind": "implement"}
+                "resources": list(t.resources), "ticket": t.id,
+                "kind": p.get("kind", "implement")}
             resources.reserve(state.resource_ledger, t.resources, t.session, t.id)
         t.attempts += 1
         t.updated_at = at
@@ -341,11 +352,58 @@ def apply(state: State, ev: Event) -> State:
         state.reservations[p["session"]] = {
             "role": p["role"], "model": p.get("model"), "provider": p.get("provider"),
             "resources": list(p.get("resources", [])), "ticket": str(ev.ticket),
-            "kind": p["kind"]}
+            "kind": p["kind"], "restore": dict(p.get("resource_restore", {}))}
         resources.reserve(state.resource_ledger, p.get("resources", []),
                           p["session"], str(ev.ticket))
     elif ev.type == "worker.end":
-        state.reservations.pop(p["session"], None)
+        r = state.reservations.pop(p["session"], None)
+        if r:
+            for name in r.get("resources", []) or []:
+                e = state.resource_ledger.get(name)
+                if not e:
+                    continue
+                e["holders"].pop(p["session"], None)
+                if not e["holders"] and e.get("phase") != resources.QUARANTINED:
+                    if (r.get("restore") or {}).get(name):
+                        e["phase"] = resources.DRAINING
+                        e["sup"] = None
+                        e["deadline"] = ""
+                    else:
+                        e["phase"] = resources.FREE
+                        e["sup"] = None
+                        e["deadline"] = ""
+    elif ev.type == "ticket.window_complete":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "review_ready"
+        t.commit = p["commit"]
+        t.evidence = p["evidence"]
+        t.impl_worker = p["worker"]
+        t.leased_to = None
+        t.lease_deadline = ""
+        t.model = t.provider = None
+        for name in p.get("drains", []) or []:
+            resources.undrain(state.resource_ledger, name, by=str(t.id))
+        _release(state, t, restored=True)
+        t.resources = []
+        t.updated_at = at
+    elif ev.type == "ticket.window_fail":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "proposed"
+        t.repairs += 1
+        t.findings = list(t.findings) + [{"window_failure": p["reason"], "at": at}]
+        t.lease_epoch += 1
+        t.review = {}
+        t.leased_to = None
+        t.lease_deadline = ""
+        t.model = t.provider = None
+        if p.get("restored"):
+            for name in p.get("drains", []) or []:
+                resources.undrain(state.resource_ledger, name, by=str(t.id))
+            _release(state, t, restored=True)
+        else:
+            _release(state, t, restored=False)
+        t.resources = []
+        t.updated_at = at
     elif ev.type == "resource.acquire":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["phase"] = resources.ACQUIRING
@@ -380,19 +438,46 @@ def apply(state: State, ev: Event) -> State:
         e["holders"] = {}
         e["sup"] = None
         e["deadline"] = ""
+        e["verify"] = False
+        if p.get("resume"):
+            e["drained"] = False
+            e["drain_by"] = ""
+            e["drain_reason"] = ""
+            e["drain_auto"] = False
     elif ev.type == "resource.quarantine":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["phase"] = resources.QUARANTINED
         e["reason"] = p["reason"]
+        e["sup"] = None
+        e["deadline"] = ""
+    elif ev.type == "resource.recover":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["phase"] = resources.DRAINING
+        e["sup"] = p["session"]
+        e["deadline"] = p["deadline"]
+        e["verify"] = True
+    elif ev.type == "resource.verify":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["phase"] = resources.DRAINING
+        e["sup"] = p["session"]
+        e["deadline"] = p["deadline"]
+        e["reason"] = ""
+        e["verify"] = True
     elif ev.type == "resource.drain":
-        resources.entry(state.resource_ledger, p["resource"])["drained"] = True
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["drained"] = True
+        if p.get("by"):
+            e["drain_by"] = p["by"]
+            e["drain_auto"] = bool(p.get("auto"))
+            e["drain_reason"] = p.get("reason", "")
     elif ev.type == "resource.resume":
         e = resources.entry(state.resource_ledger, p["resource"])
+        # Clearing admission suspension is safe; clearing an unsafe phase is
+        # not. A quarantined resource must be verified first (resource.verify).
         e["drained"] = False
-        if e["phase"] == resources.QUARANTINED:
-            e["phase"] = resources.FREE
-            e["reason"] = ""
-            e["holders"] = {}
+        e["drain_by"] = ""
+        e["drain_reason"] = ""
+        e["drain_auto"] = False
     elif ev.type == "law.apply":
         state.law_rev = int(p["law_rev"])
         state.law_set = list(p.get("laws", []))

@@ -37,7 +37,9 @@ def entry(ledger: dict, name: str) -> dict:
     e = ledger.get(name)
     if e is None:
         e = {"phase": FREE, "holders": {}, "drained": False,
-             "sup": None, "deadline": "", "reason": ""}
+             "sup": None, "deadline": "", "reason": "",
+             "drain_by": "", "drain_auto": False, "drain_reason": "",
+             "verify": False}
         ledger[name] = e
     return e
 
@@ -72,6 +74,38 @@ def admit(cap, ledger: dict, resources: list[str]):
 def reserve(ledger: dict, resources: list[str], session: str, ticket) -> None:
     for name in resources:
         entry(ledger, name)["holders"][session] = str(ticket)
+
+
+def mark_drained(ledger: dict, name: str, *, by: str, reason: str) -> None:
+    e = entry(ledger, name)
+    e["drained"] = True
+    e["drain_by"] = str(by)
+    e["drain_auto"] = True
+    e["drain_reason"] = reason
+
+
+def undrain(ledger: dict, name: str, *, by: str | None = None) -> bool:
+    """Lift a drain. An automatic window drain may only be lifted by the
+    ticket that requested it (or by explicit maintainer action with by=None)."""
+    e = entry(ledger, name)
+    if by is not None and e.get("drain_by") not in (None, "", str(by)):
+        return False
+    e["drained"] = False
+    e["drain_by"] = ""
+    e["drain_reason"] = ""
+    e["drain_auto"] = False
+    return True
+
+
+def drains_clear(ledger: dict, names: list[str]) -> tuple[bool, str]:
+    """True when every drained dependency has no holders left. Holders are
+    productive workers; we wait for them, never terminate them."""
+    for name in names:
+        e = ledger.get(name, {})
+        n = len(e.get("holders", {}))
+        if n:
+            return False, f"resource {name!r} still has {n} holder(s)"
+    return True, ""
 
 
 def unreserve(ledger: dict, resources: list[str], session: str) -> None:

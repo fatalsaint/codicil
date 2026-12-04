@@ -29,11 +29,119 @@ for a maintainer, never silently reused or relaunched.
 """
 from __future__ import annotations
 
-from .controller import Controller, Rejection, _parse
+import json
+import subprocess
+from pathlib import Path
+
+from datetime import timedelta
+
+from .controller import Controller, Rejection, _fmt, _parse
 from .fs import now_utc
 from .intents import Intents
 
 ACTOR = {"role": "controller", "id": "reconcile"}
+
+
+def _read_tail(path: str, limit: int = 4000) -> str:
+    try:
+        return Path(path).read_text(errors="replace")[-limit:]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _window_evidence(res: dict) -> str:
+    parts = ["WINDOW RESULT",
+             json.dumps({k: res.get(k) for k in
+                         ("ok", "pre_ok", "workload_ok", "restored")},
+                        sort_keys=True)]
+    wl = res.get("workload") or {}
+    if wl:
+        parts.append(f"workload rc={wl.get('rc')} command={wl.get('command')}")
+        parts.append("stdout:\n" + _read_tail(wl.get("stdout", "")) )
+        parts.append("stderr:\n" + _read_tail(wl.get("stderr", "")))
+    for group in ("pre", "restore"):
+        for r in res.get(group) or []:
+            parts.append(f"{group} rc={r.get('rc')} hook={r.get('hook')}")
+            err = _read_tail(r.get("stderr", ""))
+            if err:
+                parts.append(err)
+    return "\n".join(parts)
+
+
+def _finish_window(c, supervisor, name: str, e: dict, intent: dict, res: dict) -> None:
+    tid = str(intent.get("ticket") or "")
+    env = intent.get("env") or {}
+    worker = str(env.get("worker") or f"w-{tid}")
+    epoch = int(intent.get("lease_epoch") or 0)
+    commit = str(env.get("commit") or "")
+    if not commit:
+        cp = subprocess.run(["git", "-C", str(c.f.repo), "rev-parse", "HEAD"],
+                            capture_output=True, text=True)
+        commit = cp.stdout.strip() if cp.returncode == 0 else ""
+    sup = str(e.get("sup") or "")
+    try:
+        if res.get("restored") and res.get("ok"):
+            c.window_complete(f"wc-{tid}-{epoch}", tid, worker=worker,
+                              lease_epoch=epoch, commit=commit,
+                              evidence=_window_evidence(res), actor=ACTOR)
+        elif res.get("restored"):
+            c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker,
+                          lease_epoch=epoch,
+                          reason="window workload or pre-exec failed; service restored",
+                          restored=True, actor=ACTOR)
+        else:
+            c.resource_quarantine(f"rq-{name}-{epoch}", name,
+                                  reason=f"window restore/health failed for {name}",
+                                  actor=ACTOR)
+            c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker,
+                          lease_epoch=epoch,
+                          reason="window restore/health failed; resource quarantined",
+                          restored=False, actor=ACTOR)
+    except Rejection:
+        pass
+    if sup:
+        supervisor.clear(sup)
+
+
+def _abort_window(c, supervisor, name: str, e: dict, intent: dict, why: str) -> None:
+    tid = str(intent.get("ticket") or "")
+    env = intent.get("env") or {}
+    worker = str(env.get("worker") or f"w-{tid}")
+    epoch = int(intent.get("lease_epoch") or 0)
+    sup = str(e.get("sup") or "")
+    if sup:
+        supervisor.terminate(sup)
+    # Quarantine alone would leave a stopped service stopped. Attempt the
+    # configured restoration in a fresh detached supervisor; the generic
+    # resource reconciliation below frees only on a verified result and
+    # re-quarantines on failure.
+    cap = c.capacity
+    hooks = ((cap.resource_hooks(name).get("restore") or [])
+             + (cap.resource_hooks(name).get("health") or []))
+    recovered = False
+    if hooks:
+        session = f"{sup or 'win'}-restore"
+        deadline = _fmt(_parse(now_utc()) + timedelta(
+            seconds=cap.resource_recovery_deadline(name)))
+        try:
+            c.resource_recover(f"rec-{name}-{session}", name, session=session,
+                               deadline=deadline, actor=ACTOR)
+            supervisor.launch(session, hooks,
+                              timeout=cap.resource_recovery_deadline(name))
+            recovered = True
+        except Rejection:
+            recovered = False
+    if not recovered:
+        try:
+            c.resource_quarantine(f"rq-{name}-{epoch}", name,
+                                  reason=f"{why} for {name}", actor=ACTOR)
+        except Rejection:
+            pass
+    try:
+        c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker, lease_epoch=epoch,
+                      reason=why, restored=False, actor=ACTOR)
+    except Rejection:
+        pass
 
 
 def _tid_from_name(name: str) -> str | None:
@@ -153,6 +261,7 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
     #    resource (uncertain), never assuming the external action completed.
     if supervisor is not None:
         state = c.state()
+        intents = Intents(c.f.intents_dir).by_session()
         for name, e in list(state.resource_ledger.items()):
             phase = e.get("phase")
             sup = e.get("sup")
@@ -160,14 +269,27 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                 # no supervisor attached yet: the runner will start one; nothing
                 # external to reconcile, and the resource stays fenced meanwhile
                 continue
-            res = supervisor.result(sup) if sup else None
+            intent = intents.get(sup)
             expired = bool(e.get("deadline")) and _parse(e["deadline"]) <= now_dt
+            if intent and intent.get("kind") == "window":
+                res = supervisor.result(sup)
+                if res is not None:
+                    _finish_window(c, supervisor, name, e, intent, res)
+                    continue
+                alive = supervisor.live(sup)
+                if expired or not alive:
+                    _abort_window(c, supervisor, name, e, intent,
+                                  "recovery deadline exceeded" if expired
+                                  else "supervisor died without a result")
+                continue
+            res = supervisor.result(sup) if sup else None
             if res is not None:
                 if res.get("ok"):
                     if phase == "acquiring":
                         c.resource_ready(f"rready-{name}-{sup}", name, actor=ACTOR)
                     else:
-                        c.resource_free(f"rfree-{name}-{sup}", name, actor=ACTOR)
+                        c.resource_free(f"rfree-{name}-{sup}", name, actor=ACTOR,
+                                        resume=bool(e.get("verify")))
                     if sup:
                         supervisor.clear(sup)
                 else:

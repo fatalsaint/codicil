@@ -152,28 +152,32 @@ def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
     )
 
 
-def _build_review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
+def _build_review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
+                         evidence: str = "") -> str:
+    ev = f"\n# Evidence\n{evidence[:8000]}\n" if evidence else ""
     return (
         f"{_skill('reviewer')}\n\n"
         f"# Review ticket {tid}: {t.get('title', tid)}\n"
         f"Question: {t.get('question', '')}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Commit under review: {commit}\n\n"
-        f"# Diff\n{diff[:20000]}\n\n"
+        f"# Diff\n{diff[:20000]}\n{ev}\n"
         f"# Laws\n{laws}\n\n"
         "Judge against the contract and the diff. End with exactly one line: "
         "'DECISION: accept' or 'DECISION: reject', then concrete findings."
     )
 
 
-def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
+def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
+                          evidence: str = "") -> str:
+    ev = f"\n# Evidence\n{evidence[:8000]}\n" if evidence else ""
     return (
         f"{_skill('approver')}\n\n"
         f"# Approve ticket {tid}: {t.get('title', tid)}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Reviewed commit: {commit}\n"
         f"Review verdict: {json.dumps(t.get('review') or {})}\n\n"
-        f"# Diff\n{diff[:20000]}\n\n"
+        f"# Diff\n{diff[:20000]}\n{ev}\n"
         f"# Laws\n{laws}\n\n"
         "Confirm the gate to done is met. End with exactly one line: "
         "'DECISION: accept' or 'DECISION: reject', then findings."
@@ -392,16 +396,18 @@ def implement_prompt(tid: str, t: dict, laws: str) -> str:
             "current working directory (create the directory if needed) and stop.")
 
 
-def review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
-    return (_build_review_prompt(tid, t, commit, diff, laws) +
+def review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
+                  evidence: str = "") -> str:
+    return (_build_review_prompt(tid, t, commit, diff, laws, evidence) +
             "\n\nWrite your decision to the file `.codic/decision` in the "
             "current working directory. The file must start with exactly "
             "'DECISION: accept' or 'DECISION: reject', followed by findings, "
             "then stop.")
 
 
-def approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
-    return (_build_approve_prompt(tid, t, commit, diff, laws) +
+def approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
+                   evidence: str = "") -> str:
+    return (_build_approve_prompt(tid, t, commit, diff, laws, evidence) +
             "\n\nWrite your decision to the file `.codic/decision` in the "
             "current working directory. The file must start with exactly "
             "'DECISION: accept' or 'DECISION: reject', followed by findings, "
