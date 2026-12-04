@@ -35,6 +35,11 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                                "evidence": True, "drains": False},
     "ticket.window_fail": {"worker": True, "lease_epoch": True, "reason": True,
                            "restored": True, "drains": False},
+    "ticket.acceptance_evidence": {"worker": True, "lease_epoch": True,
+                                   "commit": True, "evidence": True, "ok": True},
+    "ticket.acceptance": {"worker": True, "lease_epoch": True, "decision": True,
+                          "reason": True, "evidence": True, "commit": True,
+                          "stale": True, "scope_digest": True},
     "ticket.submit":    {"worker": True, "lease_epoch": True, "commit": True,
                          "evidence": True, "contract_digest": True},
     "verdict.record":   {"reviewer": True, "decision": True, "findings": False,
@@ -82,7 +87,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
 }
 
 ACTOR_ROLES = ("maintainer", "controller", "implementer", "reviewer",
-               "approver", "architect", "planner", "supervisor")
+               "approver", "architect", "planner", "supervisor", "integrator")
 
 ADMISSIONS = ("running", "paused", "draining", "stopped")
 
@@ -138,8 +143,9 @@ class Event:
             raise EventError(f"{etype} payload has unknown fields {unknown}")
         if etype == "fleet.control" and payload.get("admission") not in ADMISSIONS:
             raise EventError(f"fleet.control admission must be one of {ADMISSIONS}")
-        if etype == "verdict.record" and payload.get("decision") not in ("accept", "reject"):
-            raise EventError("verdict.record decision must be accept or reject")
+        if etype in ("verdict.record", "ticket.acceptance") and payload.get(
+                "decision") not in ("accept", "reject"):
+            raise EventError(f"{etype} decision must be accept or reject")
         return Event(v=obj["v"], seq=obj["seq"], op_id=str(obj["op_id"]), type=etype,
                      at=obj["at"], actor=actor, ticket=obj["ticket"],
                      payload=payload, result=obj["result"] or {})

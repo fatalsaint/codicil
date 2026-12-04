@@ -74,11 +74,52 @@ A metered model needs its cost class granted AND the metered budget enabled;
 `cost = "unknown"` is never treated as free. Concurrency, provider quota and
 the monetary budget are separate limits. `codic policy` shows the loaded policy.
 
-## Objectives and planning
+## Objectives, milestones and planning
 
-Objective progress is derived from done (accepted+integrated) tickets, so it is
-idempotent. Stagnation fires when an objective is unmet with no active or
-eligible work.
+Ticket progress is derived from done (accepted+integrated) work, so it is
+idempotent. A done-ticket count is not milestone acceptance. Declare acceptance
+commands on a milestone to require an independent acceptance gate:
+
+```toml
+[[objective]]
+id = "m1"
+title = "First milestone"
+tickets = ["T1", "T2"]
+kind = "milestone"
+acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
+role = "integrator"
+max_attempts = 3
+
+[[objective]]
+id = "project"
+title = "Ship the product"
+kind = "project"
+deps = ["m1"]
+spec = "SPEC.md"
+acceptance = ["python3 -m app --end-to-end"]
+role = "integrator"
+```
+
+When every linked ticket is done, the controller creates one gate ticket
+(`kind = "acceptance"`) at that boundary. It runs the pinned commands in the
+integrated repository, records the evidence, then launches a temporary
+`integrator` agent. That agent inspects the integrated product, executable entry
+points and operator workflows, and decides. A project gate is created only
+after its dependency milestones are accepted, and its agent assesses the
+original SPEC plus end-to-end evidence.
+
+Acceptance is independent of the ticket count: `met` requires a gate accepted
+at the current scope. `scope_digest` covers linked contracts, acceptance
+commands/spec, and accepted dependency gates, so new or amended work invalidates
+an old acceptance.
+
+A rejection cancels the gate and the integrator proposes corrective tickets
+through the normal proposal/authority path. The controller does not recreate a
+failed gate for the same scope; planning fires once with the failure evidence
+and `codic blockers` reports `acceptance_failed`. A new gate opens only after
+corrective work changes the scope. `max_attempts` bounds repeated failures.
+Acceptance gate tickets are not amendable and cannot be created by proposals;
+the controller owns them.
 
 ```
 codic objectives
@@ -92,7 +133,9 @@ existence, acyclicity and write-scope conflicts. A maintainer may propose
 anything; a planner is auto-accepted only within standing amendment authority,
 else the out-of-scope items are refused for a maintainer. Planning is triggered
 only on genuine exhaustion (no claimable and no active work) and only once per
-distinct state.
+distinct state. The planner prompt requires integration tickets, executable
+entry points, operator workflows, milestone acceptance commands and one project
+gate; `codic boot` writes those objectives when it bootstraps a new project.
 
 ## Resources and validation windows
 

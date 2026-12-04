@@ -226,13 +226,28 @@ runs only if its class is granted and the budget allows it.
 
 ```toml
 [[objective]]
-id = "ship"
-title = "Ship the feature"
+id = "m1"
+title = "First milestone"
 tickets = ["T1", "T2"]
+acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
+role = "integrator"
+
+[[objective]]
+id = "project"
+title = "Ship the product"
+kind = "project"
+deps = ["m1"]
+spec = "SPEC.md"
+acceptance = ["python3 -m app --end-to-end"]
+role = "integrator"
 ```
 
-Objective progress is derived from tickets that are done (accepted and
-integrated); it cannot be faked by a status edit.
+Ticket progress is derived from done (accepted and integrated) work; it cannot
+be faked by a status edit. An objective with `acceptance` is not met by its
+ticket count: the controller creates one acceptance gate at the boundary, runs
+the commands in the integrated repository, and a temporary integrator assesses
+the product. A project gate waits for its milestones. Failed gates produce
+corrective proposals and do not re-assess the same scope.
 
 ### laws/*.md
 

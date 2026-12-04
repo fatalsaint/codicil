@@ -219,6 +219,7 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             (kind == "worker" and (t is None or t.status != "implementing"))
             or (kind == "review" and (t is None or t.status != "review_ready"))
             or (kind == "approve" and (t is None or t.status != "approval_ready"))
+            or (kind == "acceptance" and (t is None or t.status != "implementing"))
             or (kind == "plan" and t is None)
         )
         if settled:

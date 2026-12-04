@@ -57,6 +57,7 @@ class Ticket:
     merge_commit: str | None = None
     lease_deadline: str = ""
     quarantined: bool = False
+    gate_ok: bool = False                  # deterministic acceptance evidence passed
     checkpoints: list = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
@@ -81,7 +82,10 @@ class Ticket:
             "impl_family": self.impl_family, "review": dict(self.review),
             "impl_model": self.impl_model, "impl_worker": self.impl_worker,
             "merge_commit": self.merge_commit,
-            "quarantined": self.quarantined, "checkpoints": list(self.checkpoints),
+            "quarantined": self.quarantined, "gate_ok": self.gate_ok,
+            "kind": str(self.contract.get("kind", "")),
+            "gate_for": str(self.contract.get("gate_for", "")),
+            "checkpoints": list(self.checkpoints),
             "created_at": self.created_at, "updated_at": self.updated_at,
         }
 
@@ -259,6 +263,33 @@ def apply(state: State, ev: Event) -> State:
             t.model = t.provider = None
             t.resources = []
             _release(state, t)
+        t.updated_at = at
+    elif ev.type == "ticket.acceptance_evidence":
+        t = state.tickets[str(ev.ticket)]
+        t.evidence = p["evidence"]
+        t.commit = str(p.get("commit") or "")
+        t.gate_ok = bool(p.get("ok"))
+        t.updated_at = at
+    elif ev.type == "ticket.acceptance":
+        t = state.tickets[str(ev.ticket)]
+        if p["decision"] == "accept":
+            t.status = "done"
+            t.commit = str(p.get("commit") or t.commit or "")
+            t.merge_commit = t.commit
+            t.evidence = p["evidence"]
+            t.review = {"decision": "accept", "commit": t.commit,
+                        "evidence": p["evidence"], "gate_for": t.contract.get("gate_for", ""),
+                        "scope_digest": p.get("scope_digest", "")}
+        else:
+            t.status = "cancelled"
+            t.findings = list(t.findings) + [{"acceptance_rejected": p["reason"],
+                                              "stale": bool(p.get("stale"))}]
+            t.evidence = p["evidence"]
+        t.leased_to = None
+        t.lease_deadline = ""
+        t.model = t.provider = None
+        t.resources = []
+        _release(state, t)
         t.updated_at = at
     elif ev.type == "ticket.approve":
         t = state.tickets[str(ev.ticket)]

@@ -45,16 +45,39 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared) -> list[
                         "detail": e.get("reason", "") or "restoration could not be verified",
                         "action": f"codic resource resume {name} after checking the device"})
 
-    for p in objectives.report(state, objectives_declared):
-        if p["stagnant"]:
+    report = objectives.report(state, objectives_declared)
+    for p in report:
+        if p["gated"] and not p["met"]:
+            if p["attempts"] >= p["max_attempts"]:
+                out.append({"kind": "acceptance_exhausted",
+                            "subject": f"objective {p['id']}",
+                            "detail": f"{p['attempts']} acceptance attempts at "
+                                      f"max_attempts={p['max_attempts']}",
+                            "action": f"review gate evidence and amend the acceptance "
+                                      f"criteria or add corrective work for objective {p['id']}"})
+            elif (p["gate"] and p["gate"]["status"] == "cancelled"
+                  and not p["gate"].get("stale")):
+                out.append({"kind": "acceptance_failed",
+                            "subject": f"objective {p['id']}",
+                            "detail": p["blocked_reason"] or "acceptance gate rejected",
+                            "action": f"add corrective tickets for objective {p['id']}, "
+                                      f"then let the controller open a new gate"})
+        if (p["stagnant"] and not (p["gated"] and p["gate"]
+                                   and p["gate"]["status"] == "cancelled")):
             out.append({"kind": "objective_stagnation", "subject": f"objective {p['id']}",
                         "detail": f"{p['remaining']} of {p['total']} tickets remain with no "
                                   f"active or eligible work (blocked/held/missing)",
                         "action": f"unblock, amend or replan the tickets of objective {p['id']}"})
+    if (not any(o.kind == "project" and o.acceptance for o in objectives_declared)
+            and any(t.status == "done" for t in state.tickets.values())):
+        out.append({"kind": "project_acceptance_missing", "subject": "project",
+                    "detail": "tickets are done but no project objective declares "
+                              "independent acceptance against the SPEC",
+                    "action": "add a [[objective]] kind=\"project\" with acceptance "
+                              "commands and deps on the milestones"})
 
     # genuine exhaustion with no prior trigger for this exact state: a planner
     # is warranted. A prior identical trigger means we already asked (loop guard).
-    report = objectives.report(state, objectives_declared)
     if planning.exhausted(state, report):
         sig = planning.trigger_signature(state, report)
         if sig != state.plan_sig:

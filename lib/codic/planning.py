@@ -46,8 +46,13 @@ def trigger_signature(state, objectives_report) -> str:
     unmet = sorted((p["id"], p["remaining"]) for p in objectives_report
                    if not p["met"] and p["total"] > 0)
     repairs = sum(t.repairs for t in state.tickets.values())
+    gates = sorted((t.id, t.status, str(t.contract.get("scope_digest", "")),
+                    len(t.findings))
+                   for t in state.tickets.values()
+                   if str(t.contract.get("kind", "")) == "acceptance")
     blob = json.dumps({"unmet": unmet, "tickets": len(state.tickets),
-                       "repairs": repairs}, sort_keys=True, separators=(",", ":"))
+                       "repairs": repairs, "gates": gates},
+                      sort_keys=True, separators=(",", ":"))
     return sha256_bytes(blob.encode())
 
 

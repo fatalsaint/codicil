@@ -160,6 +160,8 @@ CAPACITY_TEMPLATE = """\
 # [roles.approver]
 # models = ["app"]
 # independent_of = ["implementer", "reviewer"]
+# [roles.integrator]              # temporary milestone/project acceptance reviewer
+# models = ["app"]
 #
 # [integration]
 # branch = "main"
@@ -196,12 +198,30 @@ POLICY_TEMPLATE = """\
 """
 
 OBJECTIVES_TEMPLATE = """\
-# objectives.toml -- objectives advanced by accepted+integrated tickets.
+# objectives.toml -- milestones and project acceptance.
+#
+# A ticket being done is NOT milestone acceptance. An objective with
+# `acceptance` is met only when its independent acceptance gate is accepted at
+# the current scope. Acceptance commands run in the integrated repository.
 #
 # [[objective]]
-# id = "ship"
-# title = "Ship the feature"
+# id = "m1"
+# title = "First milestone"
 # tickets = ["T1", "T2"]
+# kind = "milestone"
+# acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
+# role = "integrator"             # configured temporary assessment role
+# max_attempts = 3
+#
+# One project objective gates SPEC fulfilment. It waits for its milestones.
+# [[objective]]
+# id = "project"
+# title = "Ship the product"
+# kind = "project"
+# deps = ["m1"]
+# spec = "SPEC.md"
+# acceptance = ["python3 -m app --end-to-end"]
+# role = "integrator"
 """
 
 SPEC_TEMPLATE = """\

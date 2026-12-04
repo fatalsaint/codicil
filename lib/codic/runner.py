@@ -32,7 +32,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import eligibility
+from . import eligibility, objectives as obj_mod
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -51,6 +51,8 @@ REV = {"role": "reviewer", "id": "runner"}
 APP = {"role": "approver", "id": "runner"}
 MERGE = {"role": "controller", "id": "runner"}
 RES = {"role": "supervisor", "id": "runner"}
+INTEG = {"role": "integrator", "id": "runner"}
+CONT = {"role": "controller", "id": "runner"}
 
 
 def _slug(tid: str) -> str:
@@ -92,6 +94,7 @@ class Runner:
             pass
         report = reconcile(self.c, self.backend, now=now, supervisor=self.sup)
         report["finalized"] = self._finalize_agents()
+        report["acceptance"] = self._acceptance()
         report["scheduled"] = self._schedule()
         report["resources"] = self._resources()
         report["reviewed"] = self._dispatch_reviews()
@@ -116,6 +119,92 @@ class Runner:
                 return
             time.sleep(interval)
 
+    # -- milestone/project acceptance gates --------------------------------
+    def _spec_for(self, obj) -> str:
+        raw = obj.spec or str(self.c.f.spec_path)
+        p = Path(raw)
+        if p.is_absolute():
+            return str(p)
+        for base in (self.c.f.repo, self.c.f.root):
+            if (base / p).exists():
+                return str(base / p)
+        return str(self.c.f.repo / p)
+
+    def _acceptance(self) -> list[str]:
+        """Create at most one gate per objective boundary. The controller owns
+        creation; a temporary integrator only judges the gate once scheduled."""
+        state = self.c.state()
+        declared = obj_mod.load(self.c.f.objectives_path)
+        if not declared:
+            return []
+        report = {p["id"]: p for p in obj_mod.report(state, declared)}
+        created: list[str] = []
+        for obj in declared:
+            prog = report.get(obj.id)
+            if not prog or not prog.get("ready"):
+                continue
+            cand = obj_mod.gate_candidate(state, obj, prog)
+            if cand is None:
+                continue
+            try:
+                self.c.add_ticket(
+                    f"gate-{cand['id']}", cand["id"],
+                    title=f"Accept objective {obj.id}",
+                    role=cand["role"],
+                    question=(f"Does the integrated product satisfy objective "
+                              f"{obj.id} ({obj.title or obj.id})?"),
+                    acceptance=("Independent acceptance at one commit: the "
+                                "configured commands pass and the integration "
+                                "review finds no unaddressed cohesion gap."),
+                    files=[], deps=cand["deps"], priority=0, actor=CONT,
+                    objective=obj.id, kind="acceptance",
+                    gate_for=obj.id, scope_digest=cand["scope_digest"],
+                    spec=self._spec_for(obj), commands=cand["commands"],
+                    attempt=cand["attempt"], acceptance_timeout=0)
+                created.append(cand["id"])
+            except Rejection:
+                continue    # e.g. no integrator role; blockers surface it
+        return created
+
+    def _acceptance_evidence(self, t, cwd: str, epoch: int | None = None) -> tuple[str, str, bool]:
+        """Run the objective's pinned commands in the integrated repository.
+        The agent judges this output; it does not get to fabricate the commands."""
+        commands = [str(c) for c in (t.contract.get("commands") or [])]
+        timeout = int(t.contract.get("acceptance_timeout") or 300)
+        head_cp = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD"],
+                                 capture_output=True, text=True)
+        head = head_cp.stdout.strip() if head_cp.returncode == 0 else ""
+        lines = [f"# Acceptance evidence for {t.id}",
+                 f"objective: {t.contract.get('gate_for', '')}",
+                 f"commit: {head or '(no git HEAD)'}", ""]
+        ok = bool(commands)
+        env = dict(os.environ)
+        env.update({"CODIC_ROOT": str(self.c.f.root),
+                    "CODIC_EXECUTION": self.execution})
+        for cmd in commands:
+            lines.append(f"$ {cmd}")
+            try:
+                cp = subprocess.run(["bash", "-lc", cmd], cwd=cwd, env=env,
+                                    capture_output=True, text=True, timeout=timeout)
+                rc = cp.returncode
+                out = (cp.stdout or "")[-20000:]
+                err = (cp.stderr or "")[-8000:]
+            except subprocess.TimeoutExpired:
+                rc, out, err = 124, "", f"timed out after {timeout}s"
+            except OSError as e:  # noqa: BLE001
+                rc, out, err = 127, "", f"cannot run command: {e}"
+            ok = ok and rc == 0
+            lines += [f"exit: {rc}"]
+            if out:
+                lines += ["stdout:", out]
+            if err:
+                lines += ["stderr:", err]
+            lines.append("")
+        path = self.c.f.state / "acceptance" / f"{_slug(t.id)}-e{epoch or t.lease_epoch}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines))
+        return str(path), head, ok
+
     # -- schedule: claim + launch implementers ----------------------------
     def _schedule(self) -> list[str]:
         if self.execution == "real" and self.agents is not None:
@@ -134,14 +223,51 @@ class Runner:
             attempt = t.attempts + 1
             slug = _slug(t.id)
             is_window = str(t.contract.get("kind", "")) == "validation"
+            is_acceptance = str(t.contract.get("kind", "")) == "acceptance"
             session = (f"win-{slug}-a{attempt}" if is_window
-                       else f"w-{slug}-a{attempt}")
+                       else (f"gate-{slug}-a{attempt}" if is_acceptance
+                             else f"w-{slug}-a{attempt}"))
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
             except Rejection:
                 continue   # capacity/eligibility/law: try the next ticket
             if out.deduped:
+                continue
+            if is_acceptance:
+                epoch = int(out.result.get("lease_epoch") or t.lease_epoch)
+                ev_path, head, ok = self._acceptance_evidence(t, str(self.c.f.repo), epoch)
+                try:
+                    text = Path(ev_path).read_text(errors="replace")
+                    self.c.acceptance_evidence(
+                        f"aev-{t.id}-{attempt}", t.id, worker=f"w-{slug}",
+                        lease_epoch=epoch, commit=head, evidence=text, ok=ok,
+                        actor=CONT)
+                except (OSError, Rejection):
+                    try:
+                        self.c.attempt_fail(f"af-{t.id}-{attempt}", t.id,
+                                            worker=f"w-{slug}", lease_epoch=epoch,
+                                            reason="acceptance evidence record failed",
+                                            actor=IMPL)
+                    except Rejection:
+                        pass
+                    continue
+                env = self._env(
+                    t.id, ticket_extra={
+                        "CODIC_EPOCH": str(epoch), "CODIC_WORKER": f"w-{slug}",
+                        "CODIC_ACCEPTANCE": "1",
+                        "CODIC_ACCEPTANCE_EVIDENCE": ev_path,
+                        "CODIC_ACCEPTANCE_OK": "1" if ok else "0",
+                        "CODIC_GATE_FOR": str(t.contract.get("gate_for", "")),
+                        "CODIC_SPEC": str(t.contract.get("spec", "")),
+                        "CODIC_COMMIT": head},
+                    model=out.result.get("model"))
+                cmd = [sys.executable, self.bin, "worker"]
+                self.intents.record(f"launch-{t.id}-{attempt}", kind="acceptance",
+                                    ticket=t.id, session=session, cmd=cmd, cwd=str(self.c.f.repo),
+                                    env=env, lease_epoch=epoch)
+                if self._launch(session, cmd, env):
+                    launched.append(t.id)
                 continue
             if is_window:
                 self.intents.record(
@@ -220,8 +346,10 @@ class Runner:
             attempt = t.attempts + 1
             slug = _slug(t.id)
             is_window = str(t.contract.get("kind", "")) == "validation"
+            is_acceptance = str(t.contract.get("kind", "")) == "acceptance"
             session = (f"win-{slug}-a{attempt}" if is_window
-                       else f"impl-{slug}-a{attempt}")[:32]
+                       else (f"gate-{slug}-a{attempt}" if is_acceptance
+                             else f"impl-{slug}-a{attempt}"))[:32]
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
@@ -230,6 +358,59 @@ class Runner:
             if out.deduped:
                 continue
             epoch = out.result["lease_epoch"]
+            if is_acceptance:
+                agent = session
+                model = out.result.get("model")
+                try:
+                    if not model:
+                        raise RuntimeError("no model selected for an acceptance gate")
+                    worktree.remove(self.c.f.repo, t.id, epoch)
+                    clone = worktree.ensure(self.c.f.repo, t.id, epoch, self.target)
+                    self._write_agent_model(clone, model)
+                    ev_path, head, ok = self._acceptance_evidence(t, str(clone), epoch)
+                    try:
+                        raw_ev = Path(ev_path).read_text(errors="replace")
+                        self.c.acceptance_evidence(
+                            f"aev-{t.id}-{attempt}", t.id, worker=f"w-{slug}",
+                            lease_epoch=epoch, commit=head, evidence=raw_ev,
+                            ok=ok, actor=CONT)
+                    except (OSError, Rejection) as e:
+                        raise RuntimeError(f"acceptance evidence: {e}")
+                    spec_path = str(t.contract.get("spec", ""))
+                    try:
+                        spec_text = Path(spec_path).read_text(errors="replace")
+                    except OSError:
+                        spec_text = ""
+                    try:
+                        evidence_text = Path(ev_path).read_text(errors="replace")
+                    except OSError:
+                        evidence_text = ""
+                    kind = cap.agent_kind(model)
+                    self.agents.start(agent, kind, str(clone),
+                                      args=agent_worker.native_agent_args(cap, model))
+                    self.agents.prompt(agent, agent_worker.acceptance_prompt(
+                        t.id, t.projection(), spec_text, evidence_text, ok,
+                        self._laws_text()))
+                    if cap.coding_agent(kind).get("submit_enter"):
+                        self.agents.press_enter(agent)
+                except Exception as e:  # noqa: BLE001
+                    try:
+                        self.c.attempt_fail(f"af-{t.id}-{attempt}", t.id,
+                                            worker=f"w-{slug}", lease_epoch=epoch,
+                                            reason=f"acceptance launch: {e}", actor=IMPL)
+                    except Rejection:
+                        pass
+                    continue
+                self.intents.record(
+                    f"launch-{t.id}-{attempt}", kind="acceptance", ticket=t.id,
+                    session=agent, cmd=[], cwd=str(clone),
+                    env={"model": model, "commit": head, "worker": f"w-{slug}",
+                         "evidence": ev_path, "spec": spec_path,
+                         "ok": "1" if ok else "0",
+                         "gate_for": str(t.contract.get("gate_for", ""))},
+                    lease_epoch=epoch)
+                launched.append(t.id)
+                continue
             if is_window:
                 # A validation window has no agent: the detached supervisor runs
                 # the contract's workload under the resource lifecycle.
@@ -285,7 +466,7 @@ class Runner:
             if t.status != "review_ready" or not t.commit:
                 continue
             c8 = t.commit[:8]
-            agent = f"rev-{_slug(t.id)}-{c8[:6]}"[:32]
+            agent = f"rev-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
             if self.agents.live(agent):
                 continue
             differ = ({cap.family(t.model)}
@@ -344,7 +525,7 @@ class Runner:
             if t.status != "approval_ready" or not t.commit:
                 continue
             c8 = t.commit[:8]
-            agent = f"appr-{_slug(t.id)}-{c8[:6]}"[:32]
+            agent = f"appr-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
             if self.agents.live(agent):
                 continue
             differ = set()
@@ -407,7 +588,7 @@ class Runner:
         acts: list[str] = []
         for name, intent in list(self.intents.by_session().items()):
             kind = intent.get("kind")
-            if kind not in ("worker", "review", "approve"):
+            if kind not in ("worker", "review", "approve", "acceptance"):
                 continue
             a = self.agents.get(name)
             if not a or a.get("agent_status") not in ("idle", "done"):
@@ -450,7 +631,7 @@ class Runner:
                     self.c.worker_end(f"wend-{name}", name, actor=REV)
                 except Rejection:
                     pass
-            else:
+            elif kind == "approve":
                 dec = (marker / "decision") if marker else None
                 if dec and dec.exists():
                     try:
@@ -466,6 +647,17 @@ class Runner:
                                               model, text)
                 try:
                     self.c.worker_end(f"wend-{name}", name, actor=APP)
+                except Rejection:
+                    pass
+            elif kind == "acceptance":
+                acc = (marker / "acceptance.json") if marker else None
+                if not (acc and acc.exists()) and status != "done":
+                    continue
+                agent_worker.finalize_acceptance(
+                    self.c.f.root, self.bin, tid, epoch,
+                    env.get("worker", f"w-{_slug(tid)}"), env, clone)
+                try:
+                    self.c.worker_end(f"wend-{name}", name, actor=INTEG)
                 except Rejection:
                     pass
             self.agents.stop(name)
@@ -579,7 +771,7 @@ class Runner:
             if t.status != "review_ready" or not t.commit:
                 continue
             c8 = t.commit[:8]
-            session = f"r-{_slug(t.id)}-{c8}"
+            session = f"r-{_slug(t.id)}-{_slug(c8)}"
             if self.backend.live(session):
                 continue
             differ = ({cap.family(t.model)}
@@ -619,7 +811,7 @@ class Runner:
             if t.status != "approval_ready" or not t.commit:
                 continue
             c8 = t.commit[:8]
-            session = f"a-{_slug(t.id)}-{c8}"
+            session = f"a-{_slug(t.id)}-{_slug(c8)}"
             if self.backend.live(session):
                 continue
             differ = set()
@@ -736,9 +928,16 @@ class Runner:
         if not needs or self.backend.live("planner"):
             return []
         cmd = [sys.executable, self.bin, "planner"]
+        context = ""
+        for p in obj_mod.report(state, obj_mod.load(self.c.f.objectives_path)):
+            if p.get("gate") and p["gate"].get("status") == "cancelled":
+                context += (f"Objective {p['id']} acceptance failed at scope "
+                            f"{p['gate'].get('scope_digest', '')[:12]}: "
+                            f"{p['gate'].get('findings')}\n"
+                            f"Acceptance commands: {p.get('acceptance')}\n\n")
         env = {"CODIC_ROOT": str(self.c.f.root), "CODIC_EXECUTION": "real",
                "CODIC_BIN": self.bin, "CODIC_CONTROL": self.control,
-               "CODIC_PLAN_SIG": sig}
+               "CODIC_PLAN_SIG": sig, "CODIC_PLAN_CONTEXT": context}
         try:
             self.c.worker_start(f"wstart-planner-{sig[:8]}", "planner", role="planner",
                                 ticket="", kind="plan", model=None, actor=REV)

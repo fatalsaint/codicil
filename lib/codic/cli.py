@@ -250,6 +250,37 @@ def cmd_verdict(f: Codic, a) -> int:
                            actor={"role": "reviewer", "id": a.reviewer}))
 
 
+def cmd_accept(f: Codic, a) -> int:
+    """Close a milestone/project acceptance gate. Corrective proposals are
+    applied through the normal proposal/authority path after a rejection."""
+    c = Controller(f)
+    actor = {"role": a.role, "id": a.actor_id or a.worker}
+    try:
+        evidence = (Path(a.evidence_file).read_text(errors="replace")
+                    if getattr(a, "evidence_file", "") else "")
+    except OSError:
+        evidence = ""
+    out = c.acceptance_decide(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
+                              decision=a.decision, reason=a.reason,
+                              evidence=evidence, commit=a.commit, actor=actor)
+    corrective = None
+    if a.decision == "reject" and getattr(a, "corrective_file", ""):
+        try:
+            data = json.loads(Path(a.corrective_file).read_text())
+            prop = c.propose(_op(a) + "-corrective",
+                             adds=data.get("add", []), amends=data.get("amend", []),
+                             actor=actor)
+            corrective = prop.result
+        except (OSError, ValueError, Rejection) as e:
+            corrective = {"error": str(e)}
+    if corrective is not None:
+        print(json.dumps({"acceptance": out.result, "corrective": corrective},
+                         sort_keys=True))
+    else:
+        print(json.dumps(out.result, sort_keys=True))
+    return 0
+
+
 def cmd_approve(f: Codic, a) -> int:
     c = Controller(f)
     return _emit(c.approve(_op(a), a.id, approver=a.approver, decision=a.decision,
@@ -427,6 +458,14 @@ def cmd_plan(f: Codic, a) -> int:
         if not getattr(a, "apply", False):
             print(json.dumps({"proposals": data}, sort_keys=True))
             return 0
+        from . import objectives as obj_mod
+        if data.get("objectives") and not obj_mod.load(f.objectives_path):
+            try:
+                f.objectives_path.write_text(obj_mod.render(
+                    obj_mod.from_plan(data.get("objectives") or [])))
+            except obj_mod.ObjectiveError as e:
+                print(f"plan: invalid objectives: {e}", file=sys.stderr)
+                return 2
         return _emit(c.propose(_op(a), adds=data.get("add", []),
                                amends=data.get("amend", []), actor=MAINT))
     if a.action == "apply":
@@ -549,6 +588,14 @@ def cmd_boot(f: Codic, a) -> int:
         print(f"boot: {e}", file=sys.stderr)
         return 2
     adds, amends = data.get("add") or [], data.get("amend") or []
+    from . import objectives as obj_mod
+    if data.get("objectives") and not obj_mod.load(f.objectives_path):
+        try:
+            f.objectives_path.write_text(obj_mod.render(
+                obj_mod.from_plan(data.get("objectives") or [])))
+        except obj_mod.ObjectiveError as e:
+            print(f"boot: invalid planned objectives: {e}", file=sys.stderr)
+            return 2
     try:
         out = c.propose(_op(a), adds=adds, amends=amends, actor=MAINT)
         print(json.dumps({"booted": out.result}, sort_keys=True))
@@ -581,7 +628,8 @@ def cmd_planner(f: Codic, a) -> int:
         return 2
     try:
         _agent_env(f)
-        data = plan_from_spec(specs, f.repo)
+        data = plan_from_spec(specs, f.repo,
+                              context=os.environ.get("CODIC_PLAN_CONTEXT", ""))
     except SystemExit as e:
         print(f"planner: {e}", file=sys.stderr)
         return 2
@@ -994,6 +1042,16 @@ def build_parser() -> argparse.ArgumentParser:
     apv.add_argument("--approver", required=True); apv.add_argument("--commit", required=True)
     apv.add_argument("--finding", action="append"); apv.add_argument("--model", default="")
     apv.set_defaults(fn=cmd_approve)
+
+    acp = sub.add_parser("accept"); mut(acp)
+    acp.add_argument("id"); acp.add_argument("--worker", required=True)
+    acp.add_argument("--epoch", type=int, required=True)
+    acp.add_argument("--decision", required=True, choices=["accept", "reject"])
+    acp.add_argument("--commit", required=True); acp.add_argument("--reason", default="")
+    acp.add_argument("--evidence-file", default="")
+    acp.add_argument("--corrective-file", default="")
+    acp.add_argument("--role", default="integrator"); acp.add_argument("--actor-id", default="")
+    acp.set_defaults(fn=cmd_accept)
 
     mg = sub.add_parser("merge"); mut(mg)
     mg.add_argument("id"); mg.add_argument("--merge-commit", default="")

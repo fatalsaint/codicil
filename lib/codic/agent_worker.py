@@ -184,25 +184,115 @@ def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
     )
 
 
-def _build_planner_prompt(spec: str, roles: list[str]) -> str:
+def acceptance_prompt(tid: str, t: dict, spec: str, evidence: str,
+                      commands_ok: bool, laws: str) -> str:
+    return (
+        f"{_skill('architect')}\n\n"
+        f"# Acceptance gate {tid}\n"
+        f"Objective: {t.get('objective', '')}\n"
+        f"Question: {t.get('question', '')}\n"
+        f"Repository: {_repo()}\n\n"
+        f"# Project specification\n{spec[:60000] or '(no specification found)'}\n\n"
+        f"# Deterministic acceptance evidence\n"
+        f"commands_ok: {bool(commands_ok)}\n{evidence[:40000]}\n\n"
+        f"# Laws\n{laws}\n\n"
+        "Act as a temporary, independent integration reviewer. Ticket counts are "
+        "NOT acceptance. Inspect the integrated repository and verify the product "
+        "is cohesive and usable: executable entry points, operator workflows, "
+        "tests, and whether the SPEC's required behaviours actually exist. Run "
+        "read-only checks if useful; do not modify code or merge.\n\n"
+        "If the deterministic commands failed, or the integrated product does not "
+        "fulfil the specification, reject and propose small corrective tickets "
+        "through the normal proposal mechanism. Corrective tickets must be "
+        "independently implementable, have machine-checkable acceptance, use a "
+        "configured role, and carry this objective id.\n\n"
+        "Write exactly one JSON object to `.codic/acceptance.json` in the current "
+        "working directory, then stop:\n"
+        '{"decision":"accept"|"reject","reason":"specific evidence",'
+        '"corrective":{"add":[{"id":"...","title":"...","role":"implementer",'
+        '"question":"...","acceptance":"...","files":["..."],"deps":[],'
+        '"priority":0,"objective":"<objective>"}],"amend":[]}}\n'
+        "An accept requires no corrective work."
+    )
+
+
+def finalize_acceptance(root, binp, tid: str, epoch: int, worker: str,
+                        env: dict, clone: str) -> int:
+    """Read the temporary integrator's structured decision, apply corrective
+    proposals through the CLI, then close the gate. A malformed decision is a
+    rejection, never an implicit pass."""
+    base = Path(clone) if clone else Path(".")
+    path = base / ".codic" / "acceptance.json"
+    data: dict = {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        data = {"decision": "reject", "reason": f"no structured decision: {e}"}
+    decision = str(data.get("decision", "reject")).lower()
+    if decision not in ("accept", "reject"):
+        decision = "reject"
+    reason = str(data.get("reason", "")) or "no reason supplied"
+    ev_path = str(env.get("evidence", ""))
+    try:
+        evidence = Path(ev_path).read_text(errors="replace")
+    except OSError:
+        evidence = ""
+    combined = (evidence + "\n\n# Integration review\n" + reason + "\n")
+    out_path = Path(env.get("evidence", "") or (base / ".codic" / "acceptance.md"))
+    try:
+        out_path.write_text(combined)
+    except OSError:
+        pass
+    corrective = data.get("corrective") or {}
+    if not isinstance(corrective, dict):
+        corrective = {}
+    adds, amends = corrective.get("add") or [], corrective.get("amend") or []
+    args = ["accept", tid, "--worker", worker, "--epoch", str(epoch),
+            "--decision", decision, "--commit", str(env.get("commit", "")),
+            "--reason", reason, "--evidence-file", str(out_path),
+            "--role", "integrator"]
+    if decision == "reject" and (adds or amends):
+        cpath = Path(str(env.get("evidence", "")) + ".corrective.json")
+        try:
+            cpath.write_text(json.dumps({"add": adds, "amend": amends}))
+            args += ["--corrective-file", str(cpath)]
+        except OSError:
+            pass
+    return _cli_at(root, binp, *args, op=f"accept-{tid}-{epoch}").returncode
+
+
+def _build_planner_prompt(spec: str, roles: list[str], context: str = "") -> str:
     role_list = ", ".join(roles) or "implementer"
+    ctx = f"\n\n# Failure context to correct\n{context[:20000]}\n" if context else ""
     return (
         f"{_skill('architect')}\n\n"
         "# Project specification\n"
         f"{spec[:60000]}\n\n"
         "# Task\n"
-        "Decompose this specification into implementation tickets. Output ONLY a "
-        "fenced ```json block of the form:\n"
-        '{"add": [{"id":"T1","title":"...","role":"implementer",'
+        "Decompose this specification into milestones and implementation tickets. "
+        "Output ONLY a fenced ```json block of the form:\n"
+        '{"objectives": [{"id":"m1","title":"...","kind":"milestone",'
+        '"tickets":["T1"],"acceptance":["<observable command>"]},'
+        '{"id":"project","title":"...","kind":"project","deps":["m1"],'
+        '"spec":"SPEC.md","acceptance":["<end-to-end command>"]}],'
+        ' "add": [{"id":"T1","title":"...","role":"implementer",'
         '"question":"...","acceptance":"...","files":["src/x.py"],'
-        '"deps":[],"priority":0,"objective":"ship"}], "amend": []}\n'
+        '"deps":[],"priority":0,"objective":"m1"}], "amend": []}\n\n'
         f"Every ticket MUST use one of these configured roles: {role_list}. "
         "Use 'implementer' for code work; do not invent roles such as tester. "
-        "Create ONLY implementation tickets. Do NOT create review or approval "
-        "tickets: review and approval happen automatically for every ticket. "
+        "Create ONLY implementation tickets. Do NOT create review, approval or "
+        "acceptance-gate tickets: those are created by the controller.\n\n"
+        "Planning must account for component integration, executable entry "
+        "points and actual operator workflows from the start. Do not produce a "
+        "board of isolated components. Each milestone must declare observable "
+        "acceptance commands that exercise the integrated product. Declare one "
+        "kind=\"project\" objective whose deps are the milestones and whose "
+        "acceptance runs end-to-end against the SPEC. Acceptance commands run in "
+        "the integrated repository; they must be read-only and machine-checkable.\n\n"
         "Each ticket must be independently implementable, list a narrow write "
         "scope in files, and have machine-checkable acceptance. Use string ids; "
-        "deps reference other ticket ids in this plan."
+        "deps reference other ticket ids in this plan. Ticket objective ids must "
+        f"match declared objectives.{ctx}"
     )
 
 
@@ -348,7 +438,7 @@ def extract_json(text: str) -> dict:
         return {}
 
 
-def plan_from_spec(spec_paths: list[Path], cwd: Path) -> dict:
+def plan_from_spec(spec_paths: list[Path], cwd: Path, context: str = "") -> dict:
     """Run the temporary planning agent over SPEC.md (+ optional PLAN.md) and
     return structured proposals for the controller to validate and apply."""
     cap = _cap()
@@ -357,7 +447,7 @@ def plan_from_spec(spec_paths: list[Path], cwd: Path) -> dict:
     if not spec.strip():
         raise SystemExit(f"agent_worker: no spec content in {[str(p) for p in spec_paths]}")
     roles = sorted(cap.roles.keys())
-    rc, out, err = _run_agent(cap, model, _build_planner_prompt(spec, roles), cwd)
+    rc, out, err = _run_agent(cap, model, _build_planner_prompt(spec, roles, context), cwd)
     if rc != 0:
         raise SystemExit(f"planner agent failed (rc={rc}): {(err or out).strip()[-800:]}")
     data = extract_json(out)

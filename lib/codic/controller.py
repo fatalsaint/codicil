@@ -20,6 +20,7 @@ lease was expired or requeued presents an old epoch and is refused.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from . import capacity as capacity_mod
 from . import contracts, eligibility, laws, model, planning, policy as policy_mod, projections
@@ -103,17 +104,30 @@ class Controller:
     def add_ticket(self, op_id, tid, *, title, role, question, acceptance,
                    files, deps, priority, actor, objective="",
                    resources=None, kind="", workload="",
-                   workload_timeout=0) -> Outcome:
+                   workload_timeout=0, gate_for="", scope_digest="",
+                   spec="", commands=None, attempt=0,
+                   acceptance_timeout=0) -> Outcome:
         contract = {"question": question, "acceptance": acceptance,
                     "files": list(files), "role": role,
                     "resources": list(resources or []), "kind": str(kind or ""),
                     "workload": str(workload or ""),
-                    "workload_timeout": int(workload_timeout or 0)}
+                    "workload_timeout": int(workload_timeout or 0),
+                    "gate_for": str(gate_for or ""),
+                    "scope_digest": str(scope_digest or ""),
+                    "spec": str(spec or ""),
+                    "commands": list(commands or []),
+                    "attempt": int(attempt or 0),
+                    "acceptance_timeout": int(acceptance_timeout or 0)}
         if kind == "validation":
             if not contract["workload"]:
                 raise Rejection("a validation ticket needs a workload command")
             if not contract["resources"]:
                 raise Rejection("a validation ticket needs a resource")
+        if kind == "acceptance":
+            if not contract["gate_for"] or not contract["scope_digest"]:
+                raise Rejection("an acceptance gate needs gate_for and scope_digest")
+            if not contract["commands"]:
+                raise Rejection("an acceptance gate needs at least one command")
 
         def build(state: model.State):
             if str(tid) in state.tickets:
@@ -429,6 +443,84 @@ class Controller:
                              "drains_resumed": drains if restored else []}
         return self._transact(op_id, "ticket.window_fail", str(tid), actor, build)
 
+    def acceptance_evidence(self, op_id, tid, *, worker, lease_epoch, commit,
+                            evidence, ok, actor) -> Outcome:
+        """Record the controller-run acceptance commands before any agent
+        judgment. The gate cannot be accepted unless this result is `ok`."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if str(t.contract.get("kind", "")) != "acceptance":
+                raise Rejection(f"ticket {tid} is not an acceptance gate")
+            digest = evstore.store(self.f.evidence_dir, str(evidence or ""))
+            payload = {"worker": worker, "lease_epoch": int(lease_epoch),
+                       "commit": str(commit or ""), "evidence": digest,
+                       "ok": bool(ok)}
+            return payload, {"ticket": str(tid), "commands_ok": bool(ok),
+                             "commit": str(commit or ""), "evidence_digest": digest}
+        return self._transact(op_id, "ticket.acceptance_evidence", str(tid), actor, build)
+
+    def acceptance_decide(self, op_id, tid, *, worker, lease_epoch, decision,
+                          reason, evidence, commit, actor) -> Outcome:
+        """Close an acceptance gate on independent judgment plus evidence.
+
+        The gate is NOT a normal merge: the product under assessment is already
+        the integrated branch at `commit`. An accept marks the objective gate
+        done only if the objective scope is unchanged; a stale acceptance is
+        cancelled instead of quietly approving a different product. A reject
+        cancels the gate so the same scope is not re-assessed in a loop.
+        """
+        if decision not in ("accept", "reject"):
+            raise Rejection("acceptance decision must be accept or reject")
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if str(t.contract.get("kind", "")) != "acceptance":
+                raise Rejection(f"ticket {tid} is not an acceptance gate")
+            gate_for = str(t.contract.get("gate_for") or "")
+            declared = obj_mod.load(self.f.objectives_path)
+            objs = obj_mod.discover(state, declared)
+            by_id = {o.id: o for o in objs}
+            obj = by_id.get(gate_for)
+            if obj is None:
+                raise Rejection(f"acceptance gate {tid} names unknown objective {gate_for!r}")
+            cur = obj_mod.scope_digest(state, obj, by_id)
+            stale = cur != t.contract.get("scope_digest")
+            final = decision
+            why = str(reason or "")
+            if stale:
+                final = "reject"
+                why = ("objective scope changed during assessment; prior evidence "
+                       "is stale and the gate is cancelled")
+            elif final == "accept" and not t.gate_ok:
+                final = "reject"
+                why = "deterministic acceptance commands did not pass"
+            elif final == "accept" and obj.kind == "project":
+                sp = Path(str(t.contract.get("spec") or self.f.spec_path))
+                if not sp.is_absolute():
+                    sp = self.f.repo / sp
+                if not sp.is_file():
+                    final = "reject"
+                    why = ("project specification is missing; cannot assess SPEC "
+                           "fulfilment")
+            elif final == "accept" and not t.commit:
+                final = "reject"
+                why = "acceptance evidence is not bound to an integrated commit"
+            elif (final == "accept" and t.commit
+                  and str(commit or "") != t.commit):
+                final = "reject"
+                why = "acceptance decision is bound to a different commit"
+            if final == "accept" and not str(evidence or "").strip():
+                raise Rejection("acceptance accept needs evidence")
+            if final == "accept" and not str(commit or "").strip():
+                raise Rejection("acceptance accept needs the assessed commit")
+            digest = evstore.store(self.f.evidence_dir, str(evidence or why))
+            payload = {"worker": worker, "lease_epoch": int(lease_epoch),
+                       "decision": final, "reason": why, "evidence": digest,
+                       "commit": str(commit or ""), "stale": stale,
+                       "scope_digest": cur}
+            return payload, {"ticket": str(tid), "decision": final,
+                             "stale": stale, "evidence_digest": digest}
+        return self._transact(op_id, "ticket.acceptance", str(tid), actor, build)
+
     def resource_recover(self, op_id, resource, *, session, deadline, actor) -> Outcome:
         """Attempt restoration for an acquiring/draining/quarantined resource
         whose supervisor was lost. The reconciler frees it only on a verified
@@ -694,6 +786,9 @@ class Controller:
             t = self._need(state, tid)
             if t.status in ("done", "cancelled"):
                 raise Rejection(f"ticket {tid} is {t.status}; cannot amend")
+            if str(t.contract.get("kind", "")) == "acceptance":
+                raise Rejection("acceptance gates are immutable; amend the objective "
+                                "acceptance criteria and let a new gate be created")
             new_files = (list(files) if files is not None
                          else list(t.contract.get("files", [])))
             if actor.get("role") != "maintainer":
@@ -760,8 +855,10 @@ class Controller:
                 tid = str(a["id"])
                 if tid in state.tickets:
                     raise Rejection(f"proposal adds existing ticket {tid}")
+                if str(a.get("kind", "")) == "acceptance":
+                    raise Rejection("acceptance gates are created by the controller")
                 if (self.capacity.enabled and a.get("role") not in self.capacity.roles
-                        and str(a.get("kind", "")) != "validation"):
+                        and str(a.get("kind", "")) not in ("validation", "acceptance")):
                     raise Rejection(
                         f"proposal ticket {tid} has unknown role {a.get('role')!r} "
                         f"(configured: {sorted(self.capacity.roles)})")
@@ -779,6 +876,8 @@ class Controller:
                 t = self._need(state, str(m["id"]))
                 if t.status in ("done", "cancelled"):
                     raise Rejection(f"proposal amends {t.id} which is {t.status}")
+                if str(t.contract.get("kind", "")) == "acceptance":
+                    raise Rejection("acceptance gates are immutable")
                 new_files = (list(m["files"]) if m.get("files") is not None
                              else list(t.contract.get("files", [])))
                 dep_ids = ([str(d) for d in m["deps"]] if m.get("deps") is not None

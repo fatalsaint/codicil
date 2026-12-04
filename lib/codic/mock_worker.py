@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def _env(name, default=None):
@@ -59,7 +60,51 @@ def _pick(ctrl, tid, key, default):
     return ctrl.get("*", default)
 
 
+def run_acceptance() -> int:
+    root = _env("CODIC_ROOT")
+    tid = _env("CODIC_TICKET")
+    epoch = _env("CODIC_EPOCH")
+    worker = _env("CODIC_WORKER")
+    raw = _load(os.environ.get("CODIC_CONTROL", "")).get("acceptance", {})
+    if isinstance(raw, dict):
+        spec = raw.get(str(tid))
+    else:
+        spec = raw
+    if spec is None and isinstance(raw, dict):
+        spec = raw.get("*")
+    decision, reason, corrective = "accept", "", None
+    if isinstance(spec, dict):
+        decision = str(spec.get("decision", spec.get(str(epoch), "accept"))).lower()
+        reason = str(spec.get("reason", ""))
+        corrective = spec.get("corrective")
+    elif isinstance(spec, str):
+        decision = spec.lower()
+    if os.environ.get("CODIC_ACCEPTANCE_OK", "1") != "1":
+        decision = "reject"
+        reason = reason or "deterministic acceptance commands failed"
+    ev_path = os.environ.get("CODIC_ACCEPTANCE_EVIDENCE", "")
+    try:
+        evidence = Path(ev_path).read_text(errors="replace")
+    except OSError:
+        evidence = ""
+    if decision == "reject" and not evidence:
+        evidence = reason or "mock rejection"
+    args = ["accept", tid, "--worker", worker, "--epoch", epoch,
+            "--decision", decision if decision in ("accept", "reject") else "reject",
+            "--commit", os.environ.get("CODIC_COMMIT", "mock"),
+            "--reason", reason, "--role", "integrator"]
+    if ev_path:
+        args += ["--evidence-file", ev_path]
+    if decision == "reject" and corrective:
+        cpath = Path(ev_path + ".corrective.json") if ev_path else Path(root) / "corrective.json"
+        cpath.write_text(json.dumps(corrective))
+        args += ["--corrective-file", str(cpath)]
+    return _cli(root, *args, op=f"accept-{tid}-{epoch}").returncode
+
+
 def run_worker() -> int:
+    if os.environ.get("CODIC_ACCEPTANCE") == "1":
+        return run_acceptance()
     root = _env("CODIC_ROOT")
     tid = _env("CODIC_TICKET")
     epoch = _env("CODIC_EPOCH")

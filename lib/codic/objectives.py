@@ -1,24 +1,35 @@
-"""codic.objectives — objective progress derived from accepted work (SPEC 8).
+"""codic.objectives — milestone/project acceptance from evidence (SPEC 8).
 
-Objective advancement is DERIVED from tickets that are done (accepted and
-integrated), never from a reviewer remembering a flag and never from a stored
-counter that can drift. A ticket counts toward its objective exactly once
-because a ticket is either done or it is not, so advancement is idempotent
-under replay and under repeated reconciliation.
+Objective advancement is DERIVED, never a stored counter. A linked ticket that
+is `done` is necessary but not sufficient: an objective that declares
+`acceptance` is met only when an independent acceptance gate at the current
+scope is accepted. A project objective additionally depends on its milestones.
 
-An objective is either declared in objectives.toml or discovered implicitly
-from tickets that carry an `objective` id. Stagnation is reported when an
-objective is unmet and no linked work is active or eligible — i.e. the only
-remaining work is blocked, held, quarantined or missing, which genuinely needs
-a maintainer. Resource waits and active work are NOT stagnation.
+A gate is an ordinary journal ticket (`kind="acceptance"`, `gate_for=<id>`) so
+it is visible, scheduled, evidenced and auditable like other work. It is
+excluded from the objective's ticket counts. The controller creates at most one
+gate per boundary; a failed gate is not recreated for the same scope, which
+prevents reassessment loops. Corrective work changes the scope digest and
+therefore permits a new gate after that work integrates.
+
+`scope_digest` covers the linked ticket contracts, the objective's acceptance
+commands/spec/role, and the accepted gates of its dependencies. Any change that
+could alter the product or the acceptance question invalidates prior approval.
 """
 from __future__ import annotations
 
+import json
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import model
+from .fs import sha256_bytes
+
 ACTIVE = ("implementing", "review_ready", "approval_ready", "merge_ready", "merging")
+OPEN = ("proposed", "implementing", "review_ready", "approval_ready",
+        "merge_ready", "merging")
 
 
 class ObjectiveError(Exception):
@@ -30,6 +41,25 @@ class Objective:
     id: str
     title: str = ""
     tickets: list = field(default_factory=list)
+    kind: str = "milestone"                 # milestone | project
+    acceptance: list = field(default_factory=list)   # bounded shell commands
+    deps: list = field(default_factory=list)         # objective ids (project)
+    spec: str = ""                                   # path, relative to the repo
+    role: str = "integrator"                         # gate assessment role
+    max_attempts: int = 3
+
+
+def _validate(o: Objective) -> None:
+    if o.kind not in ("milestone", "project"):
+        raise ObjectiveError(f"objective {o.id}: kind must be milestone or project")
+    if o.max_attempts < 1:
+        raise ObjectiveError(f"objective {o.id}: max_attempts must be >= 1")
+    if not all(isinstance(c, str) and c.strip() for c in o.acceptance):
+        raise ObjectiveError(f"objective {o.id}: acceptance must be non-empty commands")
+    if o.kind == "project" and not o.acceptance:
+        raise ObjectiveError(f"objective {o.id}: a project needs acceptance commands")
+    if o.kind == "project" and not o.spec:
+        raise ObjectiveError(f"objective {o.id}: a project needs a spec path")
 
 
 def load(path: Path) -> list[Objective]:
@@ -42,9 +72,47 @@ def load(path: Path) -> list[Objective]:
     for o in raw.get("objective", []):
         if "id" not in o:
             raise ObjectiveError("objective needs an id")
-        out.append(Objective(id=str(o["id"]), title=str(o.get("title", "")),
-                             tickets=[str(t) for t in o.get("tickets", [])]))
+        acc = o.get("acceptance", [])
+        if isinstance(acc, str):
+            acc = [acc] if acc.strip() else []
+        obj = Objective(
+            id=str(o["id"]), title=str(o.get("title", "")),
+            tickets=[str(t) for t in o.get("tickets", [])],
+            kind=str(o.get("kind", "milestone")),
+            acceptance=[str(c) for c in acc],
+            deps=[str(d) for d in o.get("deps", [])],
+            spec=str(o.get("spec", "")),
+            role=str(o.get("role", "integrator")),
+            max_attempts=int(o.get("max_attempts", 3)))
+        _validate(obj)
+        out.append(obj)
+    ids = {o.id for o in out}
+    for o in out:
+        missing = [d for d in o.deps if d not in ids]
+        if missing:
+            raise ObjectiveError(f"objective {o.id}: unknown deps {missing}")
+    _check_cycles({o.id: o for o in out})
     return out
+
+
+def _check_cycles(by_id: dict[str, Objective]) -> None:
+    seen: set[str] = set()
+    stack: set[str] = set()
+
+    def visit(oid: str) -> None:
+        if oid in stack:
+            raise ObjectiveError(f"objective dependency cycle at {oid}")
+        if oid in seen:
+            return
+        seen.add(oid)
+        stack.add(oid)
+        for d in by_id[oid].deps:
+            if d in by_id:
+                visit(d)
+        stack.discard(oid)
+
+    for oid in sorted(by_id):
+        visit(oid)
 
 
 def discover(state, declared: list[Objective]) -> list[Objective]:
@@ -58,36 +126,235 @@ def discover(state, declared: list[Objective]) -> list[Objective]:
         if o is None:
             o = Objective(id=t.objective, title=t.objective)
             by_id[t.objective] = o
-        if t.id not in o.tickets:
+        if t.id not in o.tickets and not is_gate(t):
             o.tickets.append(t.id)
     return [by_id[k] for k in sorted(by_id)]
 
 
-def progress(state, obj: Objective) -> dict:
-    from . import model
-    total = len(obj.tickets)
-    done, active, eligible, missing = [], [], [], []
+def is_gate(t) -> bool:
+    return str(t.contract.get("kind", "")) == "acceptance" and bool(
+        t.contract.get("gate_for"))
+
+
+def linked_tickets(state, obj: Objective) -> list:
+    """Implementation/qualification tickets belonging to the objective, either
+    by the ticket's objective field or by the declaration's tickets list. Gate
+    tickets are excluded or a gate would count as its own milestone work."""
+    by_id = {t.id: t for t in state.tickets.values()
+             if not is_gate(t) and t.objective == obj.id}
     for tid in obj.tickets:
         t = state.get(tid)
-        if t is None:
-            missing.append(tid)
-            continue
+        if t is not None and not is_gate(t):
+            by_id[t.id] = t
+    return [by_id[k] for k in sorted(by_id)]
+
+
+def gates(state, obj: Objective) -> list:
+    return sorted((t for t in state.tickets.values()
+                   if is_gate(t) and str(t.contract.get("gate_for")) == obj.id),
+                  key=lambda t: (t.created_seq, t.id))
+
+
+def _accepted_gate(state, obj: Objective, by_id: dict[str, Objective] | None = None):
+    cur = scope_digest(state, obj, by_id or {obj.id: obj})
+    for t in reversed(gates(state, obj)):
+        if t.status == "done" and t.contract.get("scope_digest") == cur:
+            return t
+    return None
+
+
+def scope_digest(state, obj: Objective, by_id: dict[str, Objective] | None = None) -> str:
+    """Content identity of the acceptance question at this instant."""
+    by_id = by_id or {obj.id: obj}
+    deps = []
+    for d in obj.deps:
+        dep = by_id.get(d)
+        gate = _accepted_gate(state, dep, by_id) if dep is not None else None
+        deps.append({"id": d,
+                     "gate": (gate.contract.get("scope_digest", "")
+                              if gate is not None else "")})
+    blob = {
+        "objective": obj.id, "kind": obj.kind, "title": obj.title,
+        "acceptance": list(obj.acceptance), "spec": obj.spec, "role": obj.role,
+        "max_attempts": obj.max_attempts, "deps": deps,
+        "tickets": [{"id": t.id, "contract": t.contract_digest,
+                     "deps": sorted(str(d) for d in t.deps)}
+                    for t in sorted(linked_tickets(state, obj), key=lambda x: x.id)],
+    }
+    return sha256_bytes(json.dumps(blob, sort_keys=True,
+                                   separators=(",", ":")).encode())
+
+
+def _progress(state, obj: Objective, by_id: dict[str, Objective],
+              memo: dict, stack: tuple) -> dict:
+    if obj.id in memo:
+        return memo[obj.id]
+    if obj.id in stack:
+        raise ObjectiveError(f"objective dependency cycle at {obj.id}")
+    linked = linked_tickets(state, obj)
+    total = len(linked)
+    done, active, eligible, missing = [], [], [], []
+    for t in linked:
         if t.status == "done":
-            done.append(tid)
+            done.append(t.id)
         elif t.status in ACTIVE:
-            active.append(tid)
+            active.append(t.id)
         elif model.is_ready(state, t):
-            eligible.append(tid)
+            eligible.append(t.id)
+    # tickets named by the declaration but absent from the journal are missing
+    for tid in obj.tickets:
+        if state.get(tid) is None:
+            missing.append(tid)
+    total = len(linked) + len(missing)
     remaining = total - len(done)
-    met = total > 0 and remaining == 0
-    # stagnant: unmet, nothing in flight, nothing claimable — the remaining
-    # work is blocked/held/quarantined/missing and needs a maintainer
-    stagnant = (not met) and not active and not eligible and remaining > 0
-    return {"id": obj.id, "title": obj.title, "total": total,
-            "done": sorted(done), "remaining": remaining, "met": met,
-            "active": sorted(active), "eligible": sorted(eligible),
-            "missing": sorted(missing), "stagnant": stagnant}
+    all_done = not missing and total > 0 and remaining == 0
+    if total == 0:
+        all_done = True                     # a project may be represented by deps
+
+    dep_progress = {}
+    deps_met = True
+    for d in obj.deps:
+        dep = by_id.get(d)
+        if dep is None:
+            deps_met = False
+            continue
+        dp = _progress(state, dep, by_id, memo, stack + (obj.id,))
+        dep_progress[d] = dp["met"]
+        deps_met = deps_met and dp["met"]
+
+    gs = gates(state, obj)
+    cur = scope_digest(state, obj, by_id)
+    accepted_gate = None
+    for g in reversed(gs):
+        if g.status == "done" and g.contract.get("scope_digest") == cur:
+            accepted_gate = g
+            break
+    open_gate = next((g for g in reversed(gs) if g.status in OPEN), None)
+    last = gs[-1] if gs else None
+    attempts = len(gs)
+    gated = bool(obj.acceptance)
+    last_failed_same = bool(last is not None and last.status == "cancelled"
+                            and last.contract.get("scope_digest") == cur)
+    attempts_exhausted = attempts >= obj.max_attempts
+    ready = (gated and all_done and deps_met and accepted_gate is None
+             and open_gate is None and not last_failed_same
+             and not attempts_exhausted)
+    met = bool(all_done and deps_met and (accepted_gate is not None if gated else True)
+               and (total > 0 or gated))
+    stagnant = (not met and deps_met and not active and not eligible
+                and open_gate is None and not ready)
+    reason = ""
+    if not deps_met:
+        reason = "objective dependencies are not accepted"
+    elif not all_done:
+        reason = "linked tickets are not done"
+    elif attempts_exhausted and not met:
+        reason = f"acceptance attempts reached max_attempts={obj.max_attempts}"
+    elif last_failed_same and not met:
+        reason = "acceptance failed at this scope; corrective work is required"
+    gate_info = None
+    if last is not None:
+        gate_info = {"id": last.id, "status": last.status,
+                     "scope_digest": last.contract.get("scope_digest", ""),
+                     "stale": last.contract.get("scope_digest") != cur,
+                     "attempts": attempts,
+                     "findings": list(last.findings)[-3:]}
+    out = {"id": obj.id, "title": obj.title, "kind": obj.kind,
+           "total": total, "done": sorted(done), "remaining": remaining,
+           "met": met, "accepted": accepted_gate is not None,
+           "gated": gated, "acceptance": list(obj.acceptance),
+           "spec": obj.spec, "deps": list(obj.deps), "deps_met": deps_met,
+           "dep_progress": dep_progress,
+           "active": sorted(active), "eligible": sorted(eligible),
+           "missing": sorted(missing), "all_done": all_done,
+           "attempts": attempts, "max_attempts": obj.max_attempts,
+           "ready": ready, "open_gate": open_gate.id if open_gate else None,
+           "gate": gate_info, "scope_digest": cur, "blocked_reason": reason,
+           "stagnant": stagnant}
+    memo[obj.id] = out
+    return out
+
+
+def progress(state, obj: Objective, by_id: dict[str, Objective] | None = None) -> dict:
+    by_id = by_id or {obj.id: obj}
+    return _progress(state, obj, by_id, {}, ())
 
 
 def report(state, declared: list[Objective]) -> list[dict]:
-    return [progress(state, o) for o in discover(state, declared)]
+    objs = discover(state, declared)
+    by_id = {o.id: o for o in objs}
+    memo: dict = {}
+    return [_progress(state, o, by_id, memo, ()) for o in objs]
+
+
+def gate_candidate(state, obj: Objective, prog: dict) -> dict | None:
+    """The next acceptance gate at a real boundary, or None. Idempotent: the
+    caller supplies a stable op id derived from the attempt number."""
+    if not obj.acceptance or not prog["ready"]:
+        return None
+    attempt = int(prog["attempts"]) + 1
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "-", obj.id).strip("-") or "objective"
+    return {
+        "id": f"gate-{safe}-{attempt}",
+        "attempt": attempt,
+        "scope_digest": prog["scope_digest"],
+        "commands": list(obj.acceptance),
+        "spec": obj.spec,
+        "role": obj.role,
+        "objective": obj.id,
+        "deps": [t.id for t in linked_tickets(state, obj)],
+    }
+
+
+def from_plan(raw: list[dict]) -> list[Objective]:
+    out = []
+    for o in raw or []:
+        if not isinstance(o, dict) or not o.get("id"):
+            raise ObjectiveError("planned objective needs an id")
+        acc = o.get("acceptance", [])
+        if isinstance(acc, str):
+            acc = [acc]
+        obj = Objective(id=str(o["id"]), title=str(o.get("title", "")),
+                        tickets=[str(t) for t in o.get("tickets", [])],
+                        kind=str(o.get("kind", "milestone")),
+                        acceptance=[str(c) for c in acc],
+                        deps=[str(d) for d in o.get("deps", [])],
+                        spec=str(o.get("spec", "")),
+                        role=str(o.get("role", "integrator")),
+                        max_attempts=int(o.get("max_attempts", 3)))
+        _validate(obj)
+        out.append(obj)
+    by_id = {o.id: o for o in out}
+    for o in out:
+        missing = [d for d in o.deps if d not in by_id]
+        if missing:
+            raise ObjectiveError(f"objective {o.id}: unknown deps {missing}")
+    _check_cycles(by_id)
+    return out
+
+
+def _toml_str(s: str) -> str:
+    return json.dumps(str(s))
+
+
+def render(objs: list[Objective]) -> str:
+    lines = ["# objectives.toml -- milestones and the project acceptance gate.",
+             "# An objective with `acceptance` is met only when its independent",
+             "# acceptance gate is accepted at the current scope.", ""]
+    for o in objs:
+        lines += ["[[objective]]", f"id = {_toml_str(o.id)}",
+                  f"title = {_toml_str(o.title)}"]
+        if o.tickets:
+            lines.append("tickets = [" + ", ".join(_toml_str(t) for t in o.tickets) + "]")
+        lines.append(f"kind = {_toml_str(o.kind)}")
+        if o.acceptance:
+            lines.append("acceptance = [" + ", ".join(_toml_str(c) for c in o.acceptance) + "]")
+        if o.deps:
+            lines.append("deps = [" + ", ".join(_toml_str(d) for d in o.deps) + "]")
+        if o.spec:
+            lines.append(f"spec = {_toml_str(o.spec)}")
+        if o.role:
+            lines.append(f"role = {_toml_str(o.role)}")
+        lines.append(f"max_attempts = {int(o.max_attempts)}")
+        lines.append("")
+    return "\n".join(lines)
