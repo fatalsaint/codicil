@@ -246,11 +246,11 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
         else:
             report["pending"].append(t.id)
 
-    # 3. release slots held by review/approval workers that are no longer
-    #    live. These have no ticket lease, so reconciliation is what prevents
-    #    a finished or crashed reviewer/approver from leaking capacity.
+    # 3. release slots held by review/approval/integrator workers that are no
+    #    longer live. These have no ticket lease, so reconciliation is what
+    #    prevents a finished or crashed assessment from leaking capacity.
     for session, r in list(state.reservations.items()):
-        if r.get("kind") in ("review", "approve") and session not in live:
+        if r.get("kind") in ("review", "approve", "acceptance") and session not in live:
             try:
                 c.worker_end(f"wend-{session}", session, actor=ACTOR)
             except Rejection:
@@ -271,6 +271,10 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                 # external to reconcile, and the resource stays fenced meanwhile
                 continue
             intent = intents.get(sup)
+            if intent and intent.get("kind") == "acceptance-run":
+                # The runner owns acceptance window execution and completion;
+                # it records evidence and starts the integrator itself.
+                continue
             expired = bool(e.get("deadline")) and _parse(e["deadline"]) <= now_dt
             if intent and intent.get("kind") == "window":
                 res = supervisor.result(sup)

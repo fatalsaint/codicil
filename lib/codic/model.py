@@ -59,7 +59,9 @@ class Ticket:
     lease_deadline: str = ""
     quarantined: bool = False
     gate_ok: bool = False                  # deterministic acceptance evidence passed
+    acceptance_epoch: int = 0              # lease epoch the evidence applies to
     merge_evidence: str | None = None      # failed integration evidence digest
+    merge_verification: dict = field(default_factory=dict)
     checkpoints: list = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
@@ -86,7 +88,9 @@ class Ticket:
             "impl_model": self.impl_model, "impl_worker": self.impl_worker,
             "merge_commit": self.merge_commit,
             "quarantined": self.quarantined, "gate_ok": self.gate_ok,
+            "acceptance_epoch": self.acceptance_epoch,
             "merge_evidence": self.merge_evidence,
+            "merge_verification": dict(self.merge_verification),
             "kind": str(self.contract.get("kind", "")),
             "gate_for": str(self.contract.get("gate_for", "")),
             "checkpoints": list(self.checkpoints),
@@ -284,6 +288,12 @@ def apply(state: State, ev: Event) -> State:
         t.evidence = p["evidence"]
         t.commit = str(p.get("commit") or "")
         t.gate_ok = bool(p.get("ok"))
+        t.acceptance_epoch = int(p.get("lease_epoch") or 0)
+        if "restored" in p:
+            if p["restored"]:
+                for name in p.get("drains", []) or []:
+                    resources.undrain(state.resource_ledger, name, by=str(t.id))
+            _release(state, t, restored=bool(p["restored"]))
         t.updated_at = at
     elif ev.type == "ticket.acceptance":
         t = state.tickets[str(ev.ticket)]
@@ -325,6 +335,14 @@ def apply(state: State, ev: Event) -> State:
     elif ev.type == "ticket.merge_start":
         t = state.tickets[str(ev.ticket)]
         t.status = "merging"
+        t.merge_verification = {}
+        t.updated_at = at
+    elif ev.type == "ticket.merge_verified":
+        t = state.tickets[str(ev.ticket)]
+        t.merge_verification = {"commit": p["commit"],
+                                "merge_commit": p["merge_commit"],
+                                "base": p["base"],
+                                "evidence": p["evidence"]}
         t.updated_at = at
     elif ev.type == "ticket.merge_complete":
         t = state.tickets[str(ev.ticket)]
@@ -337,6 +355,7 @@ def apply(state: State, ev: Event) -> State:
         t.status = "proposed"
         t.repairs += 1
         t.merge_evidence = p.get("evidence") or None
+        t.merge_verification = {}
         t.findings = list(t.findings) + [{"merge_failure": p["reason"],
                                           "evidence": t.merge_evidence,
                                           "rejected_commit": t.commit}]

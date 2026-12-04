@@ -43,8 +43,11 @@ class Objective:
     tickets: list = field(default_factory=list)
     kind: str = "milestone"                 # milestone | project
     acceptance: list = field(default_factory=list)   # bounded shell commands
+    resources: list = field(default_factory=list)    # acceptance resource needs
     deps: list = field(default_factory=list)         # objective ids (project)
     spec: str = ""                                   # path, relative to the repo
+    spec_path: str = ""                              # resolved path, for content identity
+    spec_digest: str = ""                            # content identity at load
     role: str = "integrator"                         # gate assessment role
     max_attempts: int = 3
 
@@ -80,11 +83,21 @@ def load(path: Path) -> list[Objective]:
             tickets=[str(t) for t in o.get("tickets", [])],
             kind=str(o.get("kind", "milestone")),
             acceptance=[str(c) for c in acc],
+            resources=[str(r) for r in o.get("resources", [])],
             deps=[str(d) for d in o.get("deps", [])],
             spec=str(o.get("spec", "")),
             role=str(o.get("role", "integrator")),
             max_attempts=int(o.get("max_attempts", 3)))
         _validate(obj)
+        if obj.spec:
+            sp = Path(obj.spec)
+            if not sp.is_absolute():
+                sp = path.parent.parent / sp
+            try:
+                obj.spec_path = str(sp)
+                obj.spec_digest = sha256_bytes(sp.read_bytes()) if sp.is_file() else ""
+            except OSError:
+                obj.spec_digest = ""
         out.append(obj)
     ids = {o.id for o in out}
     for o in out:
@@ -173,9 +186,17 @@ def scope_digest(state, obj: Objective, by_id: dict[str, Objective] | None = Non
         deps.append({"id": d,
                      "gate": (gate.contract.get("scope_digest", "")
                               if gate is not None else "")})
+    spec_digest = obj.spec_digest
+    if obj.spec:
+        try:
+            sp = Path(obj.spec_path or obj.spec)
+            spec_digest = sha256_bytes(sp.read_bytes()) if sp.is_file() else ""
+        except OSError:
+            spec_digest = ""
     blob = {
         "objective": obj.id, "kind": obj.kind, "title": obj.title,
-        "acceptance": list(obj.acceptance), "spec": obj.spec, "role": obj.role,
+        "acceptance": list(obj.acceptance), "resources": list(obj.resources),
+        "spec": obj.spec, "spec_digest": spec_digest, "role": obj.role,
         "max_attempts": obj.max_attempts, "deps": deps,
         "tickets": [{"id": t.id, "contract": t.contract_digest,
                      "deps": sorted(str(d) for d in t.deps)}
@@ -301,6 +322,7 @@ def gate_candidate(state, obj: Objective, prog: dict) -> dict | None:
         "attempt": attempt,
         "scope_digest": prog["scope_digest"],
         "commands": list(obj.acceptance),
+        "resources": list(obj.resources),
         "spec": obj.spec,
         "role": obj.role,
         "objective": obj.id,
@@ -320,6 +342,7 @@ def from_plan(raw: list[dict]) -> list[Objective]:
                         tickets=[str(t) for t in o.get("tickets", [])],
                         kind=str(o.get("kind", "milestone")),
                         acceptance=[str(c) for c in acc],
+                        resources=[str(r) for r in o.get("resources", [])],
                         deps=[str(d) for d in o.get("deps", [])],
                         spec=str(o.get("spec", "")),
                         role=str(o.get("role", "integrator")),
@@ -351,6 +374,8 @@ def render(objs: list[Objective]) -> str:
         lines.append(f"kind = {_toml_str(o.kind)}")
         if o.acceptance:
             lines.append("acceptance = [" + ", ".join(_toml_str(c) for c in o.acceptance) + "]")
+        if o.resources:
+            lines.append("resources = [" + ", ".join(_toml_str(r) for r in o.resources) + "]")
         if o.deps:
             lines.append("deps = [" + ", ".join(_toml_str(d) for d in o.deps) + "]")
         if o.spec:

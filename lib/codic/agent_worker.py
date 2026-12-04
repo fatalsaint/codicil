@@ -187,7 +187,7 @@ def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
 def acceptance_prompt(tid: str, t: dict, spec: str, evidence: str,
                       commands_ok: bool, laws: str) -> str:
     return (
-        f"{_skill('architect')}\n\n"
+        f"{_skill('integrator')}\n\n"
         f"# Acceptance gate {tid}\n"
         f"Objective: {t.get('objective', '')}\n"
         f"Question: {t.get('question', '')}\n"
@@ -199,8 +199,11 @@ def acceptance_prompt(tid: str, t: dict, spec: str, evidence: str,
         "Act as a temporary, independent integration reviewer. Ticket counts are "
         "NOT acceptance. Inspect the integrated repository and verify the product "
         "is cohesive and usable: executable entry points, operator workflows, "
-        "tests, and whether the SPEC's required behaviours actually exist. Run "
-        "read-only checks if useful; do not modify code or merge.\n\n"
+        "tests, and whether the SPEC's required behaviours actually exist. "
+        "Assess the declared objective only; do not invent extra release-level "
+        "requirements for an intermediate milestone. Prefer the smallest "
+        "sufficient verification workload and do not repeat the deterministic "
+        "commands already in the evidence. Do not modify code or merge.\n\n"
         "If the deterministic commands failed, or the integrated product does not "
         "fulfil the specification, reject and propose small corrective tickets "
         "through the normal proposal mechanism. Corrective tickets must be "
@@ -303,7 +306,9 @@ def _build_planner_prompt(spec: str, roles: list[str], context: str = "",
         "acceptance commands that exercise the integrated product. Declare one "
         "kind=\"project\" objective whose deps are the milestones and whose "
         "acceptance runs end-to-end against the SPEC. Acceptance commands run in "
-        "the integrated repository; they must be read-only and machine-checkable.\n\n"
+        "the integrated repository; they must be read-only and machine-checkable. "
+        "Declare objective resources only when the acceptance commands require a "
+        "managed external resource.\n\n"
         "Each ticket must be independently implementable, list a narrow write "
         "scope in files, and have machine-checkable acceptance. Use string ids; "
         "deps reference other ticket ids in this plan. Ticket objective ids must "

@@ -184,7 +184,9 @@ class Controller:
                     f"raise the law)")
             # dynamic worker pool: reserve a slot + resources atomically with the
             # lease, against the fresh replayed state, and pin the selection.
-            is_window = str(t.contract.get("kind", "")) == "validation"
+            kind = str(t.contract.get("kind", ""))
+            is_acceptance = kind == "acceptance"
+            is_window = kind in ("validation", "acceptance")
             provider = None
             explicit = list(resources or [])
             ticket_res = [str(r) for r in (t.contract.get("resources", []) or [])]
@@ -199,7 +201,7 @@ class Controller:
                         res.append(r)
             sel_model = model_id
             usage = usage_from(state) if self.capacity.enabled else None
-            if self.capacity.enabled and not is_window:
+            if self.capacity.enabled and (not is_window or is_acceptance):
                 if sel_model is None:
                     sel_model = self.capacity.select_model(
                         t.role, usage, ledger=state.resource_ledger)
@@ -219,7 +221,7 @@ class Controller:
                 ok, why = res_mod.admit(self.capacity, state.resource_ledger, res)
                 if not ok:
                     raise Rejection(f"resource: {why}")
-            if self.capacity.enabled and not is_window:
+            if self.capacity.enabled and (not is_window or is_acceptance):
                 ok, why = self.capacity.admit(t.role, sel_model, res, usage)
                 if not ok:
                     raise Rejection(f"capacity: {why}")
@@ -457,9 +459,12 @@ class Controller:
         return self._transact(op_id, "ticket.window_fail", str(tid), actor, build)
 
     def acceptance_evidence(self, op_id, tid, *, worker, lease_epoch, commit,
-                            evidence, ok, actor) -> Outcome:
+                            evidence, ok, actor, restored=None,
+                            drains=None) -> Outcome:
         """Record the controller-run acceptance commands before any agent
-        judgment. The gate cannot be accepted unless this result is `ok`."""
+        judgment. The gate cannot be accepted unless this result is `ok`.
+        `restored` releases the acceptance window's reservation/resources after
+        detached execution; ordinary manual evidence calls leave them alone."""
         def build(state: model.State):
             t = self._fence(state, tid, worker, lease_epoch)
             if str(t.contract.get("kind", "")) != "acceptance":
@@ -468,6 +473,10 @@ class Controller:
             payload = {"worker": worker, "lease_epoch": int(lease_epoch),
                        "commit": str(commit or ""), "evidence": digest,
                        "ok": bool(ok)}
+            if restored is not None:
+                payload["restored"] = bool(restored)
+            if drains is not None:
+                payload["drains"] = [str(d) for d in drains]
             return payload, {"ticket": str(tid), "commands_ok": bool(ok),
                              "commit": str(commit or ""), "evidence_digest": digest}
         return self._transact(op_id, "ticket.acceptance_evidence", str(tid), actor, build)
@@ -506,7 +515,11 @@ class Controller:
             elif final == "accept" and not t.gate_ok:
                 final = "reject"
                 why = "deterministic acceptance commands did not pass"
-            elif final == "accept" and obj.kind == "project":
+            elif final == "accept" and t.acceptance_epoch != t.lease_epoch:
+                final = "reject"
+                why = ("acceptance evidence belongs to a different lease; "
+                       "re-run the commands for this attempt")
+            if final == "accept" and obj.kind == "project":
                 sp = Path(str(t.contract.get("spec") or self.f.spec_path))
                 if not sp.is_absolute():
                     sp = self.f.repo / sp
@@ -514,11 +527,11 @@ class Controller:
                     final = "reject"
                     why = ("project specification is missing; cannot assess SPEC "
                            "fulfilment")
-            elif final == "accept" and not t.commit:
+            if final == "accept" and not t.commit:
                 final = "reject"
                 why = "acceptance evidence is not bound to an integrated commit"
-            elif (final == "accept" and t.commit
-                  and str(commit or "") != t.commit):
+            if (final == "accept" and t.commit
+                    and str(commit or "") != t.commit):
                 final = "reject"
                 why = "acceptance decision is bound to a different commit"
             if final == "accept" and not str(evidence or "").strip():
@@ -730,6 +743,29 @@ class Controller:
                 raise Rejection("evidence changed since approval; re-review before merge")
             return {}, {"ticket": str(tid), "status": "merging"}
         return self._transact(op_id, "ticket.merge_start", str(tid), actor, build)
+
+    def merge_verified(self, op_id, tid, *, commit, merge_commit, base, evidence,
+                       actor) -> Outcome:
+        """Record durable gate verification for the exact integration
+        transaction. Completion/recovery may only use this evidence, never Git
+        ancestry alone."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status != "merging":
+                raise Rejection(f"ticket {tid} is {t.status}, not merging")
+            if str(commit or "") != str(t.commit or ""):
+                raise Rejection(f"integration evidence is for {commit!r}, "
+                                f"not current commit {t.commit!r}")
+            if not str(merge_commit or ""):
+                raise Rejection("integration verification needs a merge commit")
+            digest = evstore.store(self.f.evidence_dir, str(evidence or ""))
+            payload = {"commit": str(commit), "merge_commit": str(merge_commit),
+                       "base": str(base or ""), "evidence": digest}
+            return payload, {"ticket": str(tid),
+                             "merge_commit": str(merge_commit),
+                             "evidence_digest": digest}
+        return self._transact(op_id, "ticket.merge_verified", str(tid),
+                              actor, build)
 
     def merge_complete(self, op_id, tid, *, merge_commit, actor) -> Outcome:
         """Only after the integration is VERIFIED against actual external state

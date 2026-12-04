@@ -119,6 +119,7 @@ title = "First milestone"
 tickets = ["T1", "T2"]
 kind = "milestone"
 acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
+resources = []                  # optional contested resources, e.g. ["gpu"]
 role = "integrator"
 max_attempts = 3
 
@@ -133,17 +134,25 @@ role = "integrator"
 ```
 
 When every linked ticket is done, the controller creates one gate ticket
-(`kind = "acceptance"`) at that boundary. It runs the pinned commands in the
-integrated repository, records the evidence, then launches a temporary
-`integrator` agent. That agent inspects the integrated product, executable entry
-points and operator workflows, and decides. A project gate is created only
-after its dependency milestones are accepted, and its agent assesses the
-original SPEC plus end-to-end evidence.
+(`kind = "acceptance"`) at that boundary. It snapshots the integrated revision
+in an isolated clone, runs the pinned commands in a detached supervisor, and
+records the evidence. Only then does it launch a temporary `integrator` agent in
+that same clone. The agent inspects the integrated product, executable entry
+points and operator workflows, and decides. Long commands and gates do not block
+unrelated scheduling. A project gate is created only after its dependency
+milestones are accepted, and its agent assesses the original SPEC plus
+end-to-end evidence.
+
+Objectives may declare `resources`. Acceptance then uses the same reservation,
+drain, acquire, execute, restore, health-verification and release lifecycle as a
+validation window. A contested resource keeps the gate pending until admission
+is safe; unrelated work continues.
 
 Acceptance is independent of the ticket count: `met` requires a gate accepted
 at the current scope. `scope_digest` covers linked contracts, acceptance
-commands/spec, and accepted dependency gates, so new or amended work invalidates
-an old acceptance.
+commands, the SPEC contents (not merely its path), and accepted dependency
+gates, so new or amended work or a changed SPEC invalidates an old acceptance.
+Acceptance evidence and the integrator decision are bound to the exact commit.
 
 A rejection cancels the gate and the integrator proposes corrective tickets
 through the normal proposal/authority path. The controller does not recreate a

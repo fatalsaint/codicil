@@ -234,6 +234,7 @@ id = "m1"
 title = "First milestone"
 tickets = ["T1", "T2"]
 acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
+resources = []                  # optional; uses the validation-resource lifecycle
 role = "integrator"
 
 [[objective]]
@@ -249,8 +250,10 @@ role = "integrator"
 Ticket progress is derived from done (accepted and integrated) work; it cannot
 be faked by a status edit. An objective with `acceptance` is not met by its
 ticket count: the controller creates one acceptance gate at the boundary, runs
-the commands in the integrated repository, and a temporary integrator assesses
-the product. A project gate waits for its milestones. Failed gates produce
+the commands in a detached, optionally resource-bound window at the exact
+integrated revision, and a temporary integrator assesses the product. A project
+gate waits for its milestones. The scope digest includes the SPEC contents, so
+changing the specification invalidates prior acceptance. Failed gates produce
 corrective proposals and do not re-assess the same scope.
 
 ### Human decisions and notifications

@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Regression audit: merge recovery evidence, acceptance identity, async gates.
+
+Run: python3 tests/test_correctness_repairs.py
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "lib"))
+
+from codic import objectives as obj_mod  # noqa: E402
+from codic.backend import MockBackend  # noqa: E402
+from codic.controller import Controller  # noqa: E402
+from codic.merge import GitMergeBackend  # noqa: E402
+from codic.paths import Codic  # noqa: E402
+from codic.runner import Runner  # noqa: E402
+
+FAILURES: list[str] = []
+MAINT = {"role": "maintainer", "id": "test"}
+IMPL = {"role": "implementer", "id": "w1"}
+REV = {"role": "reviewer", "id": "r1"}
+APP = {"role": "approver", "id": "a1"}
+INTEG = {"role": "integrator", "id": "i1"}
+BIN = str(REPO / "bin" / "codic")
+
+CAP = """
+[pool]
+global = 8
+[providers.p]
+available = true
+quota = "available"
+[models.free]
+family = "f"
+provider = "p"
+cost = "free"
+[models.rev]
+family = "rf"
+provider = "p"
+cost = "free"
+[models.app]
+family = "af"
+provider = "p"
+cost = "free"
+[roles.implementer]
+models = ["free"]
+[roles.reviewer]
+models = ["rev"]
+[roles.approver]
+models = ["app"]
+[roles.integrator]
+models = ["app"]
+[integration]
+branch = "main"
+gates = []
+timeout_secs = 30
+"""
+
+
+def check(name, fn):
+    tmp = Path(tempfile.mkdtemp(prefix="codic-repair-"))
+    try:
+        fn(tmp)
+        print(f"  ok  {name}")
+    except AssertionError as e:
+        FAILURES.append(f"{name}: {e}")
+        print(f"  FAIL {name}: {e}")
+    except Exception as e:  # noqa: BLE001
+        FAILURES.append(f"{name}: unexpected {type(e).__name__}: {e}")
+        print(f"  ERR  {name}: {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def git(repo: Path, *args):
+    return subprocess.run(["git", "-C", str(repo), *args],
+                          capture_output=True, text=True)
+
+
+def base(tmp: Path, *, gates=None) -> tuple[Codic, Path]:
+    f = Codic(tmp / ".codic")
+    f.ensure()
+    f.repo.mkdir(parents=True, exist_ok=True)
+    (f.repo / "base.txt").write_text("base\n")
+    (f.repo / ".gitignore").write_text(".codic/\n")
+    (f.repo / "SPEC.md").write_text("SPEC v1\n")
+    git(f.repo, "init", "-q")
+    git(f.repo, "branch", "-M", "main")
+    git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "add", "-A")
+    git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "base")
+    f.capacity_path.write_text(CAP.replace("gates = []", f"gates = {json.dumps(gates or [])}"))
+    return f, f.repo
+
+
+def commit_file(repo: Path, name: str, path: str, content: str) -> str:
+    base_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "checkout", "-q", "-B", name, base_sha)
+    (repo / path).write_text(content)
+    git(repo, "add", path)
+    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", name)
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "checkout", "-q", "main")
+    return sha
+
+
+def add_approved(c: Controller, tid: str, sha: str, files: list[str]) -> None:
+    c.add_ticket(f"add-{tid}", tid, title=f"t{tid}", role="implementer",
+                 question="Q?", acceptance="true", files=files, deps=[],
+                 priority=0, actor=MAINT)
+    cl = c.claim(f"c-{tid}", tid, worker="w1", actor=IMPL, session=f"w-{tid}")
+    ep = cl.result["lease_epoch"]
+    c.submit(f"s-{tid}", tid, worker="w1", lease_epoch=ep, commit=sha,
+             evidence=f"ev-{tid}", actor=IMPL)
+    c.verdict(f"v-{tid}", tid, reviewer="r1", decision="accept", findings=[],
+              review_of=sha, actor=REV)
+    c.approve(f"a-{tid}", tid, approver="a1", decision="accept", findings=[],
+              review_of=sha, actor=APP)
+
+
+def runner(f: Codic, gates=None) -> Runner:
+    return Runner(Controller(f), MockBackend(f.sessions_dir),
+                  cwd=str(f.root), max_workers=3,
+                  merge_backend=GitMergeBackend(f.repo), bin_path=BIN)
+
+
+def run_until(r: Runner, pred, ticks: int = 300):
+    for _ in range(ticks):
+        r.tick()
+        st = r.c.state()
+        if pred(st):
+            return st
+        time.sleep(0.02)
+    return r.c.state()
+
+
+def t_merge_recovery_needs_verification(tmp):
+    f, repo = base(tmp, gates=["false"])
+    a = commit_file(repo, "fa", "a.txt", "A\n")
+    # publish the candidate, then revert it on the target branch
+    cp = git(repo, "merge", "--no-ff", "-m", "land A", a)
+    assert cp.returncode == 0, cp.stderr
+    landed = git(repo, "rev-parse", "HEAD").stdout.strip()
+    cp = git(repo, "revert", "--no-edit", "-m", "1", landed)
+    assert cp.returncode == 0, cp.stderr
+    before = git(repo, "rev-parse", "HEAD").stdout.strip()
+    c = Controller(f)
+    add_approved(c, "A", a, ["a.txt"])
+    c.merge_start("ms-A", "A", actor=MAINT)
+    r = runner(f, gates=["false"])
+    r.tick()
+    t = c.state().get("A")
+    assert t.status != "done", "ancestry alone must not complete a reverted integration"
+    assert t.merge_evidence, "failed gate must leave durable evidence"
+    assert git(repo, "rev-parse", "HEAD").stdout.strip() == before
+
+
+def t_scope_digest_tracks_spec_contents(tmp):
+    f, repo = base(tmp)
+    f.objectives_path.write_text(
+        "[[objective]]\nid='project'\ntitle='P'\nkind='project'\n"
+        "spec='SPEC.md'\nacceptance=['true']\nrole='integrator'\n")
+    c = Controller(f)
+    o1 = obj_mod.load(f.objectives_path)[0]
+    d1 = obj_mod.scope_digest(c.state(), o1)
+    (repo / "SPEC.md").write_text("SPEC v2, different acceptance scope\n")
+    o2 = obj_mod.load(f.objectives_path)[0]
+    d2 = obj_mod.scope_digest(c.state(), o2)
+    assert d1 != d2, "scope digest must bind the SPEC contents"
+
+
+def t_project_acceptance_wrong_commit_rejected(tmp):
+    f, repo = base(tmp)
+    f.objectives_path.write_text(
+        "[[objective]]\nid='project'\ntitle='P'\nkind='project'\n"
+        "spec='SPEC.md'\nacceptance=['true']\nrole='integrator'\n")
+    c = Controller(f)
+    obj = obj_mod.load(f.objectives_path)[0]
+    good = git(repo, "rev-parse", "HEAD").stdout.strip()
+    c.add_ticket("gate", "gate-project-1", title="Accept project",
+                 role="integrator", question="P?", acceptance="evidence",
+                 files=[], deps=[], priority=0, actor=MAINT, objective="project",
+                 kind="acceptance", gate_for="project",
+                 scope_digest=obj_mod.scope_digest(c.state(), obj),
+                 spec=str(repo / "SPEC.md"), commands=["true"], attempt=1)
+    cl = c.claim("c-gate", "gate-project-1", worker="i1", actor=INTEG,
+                 session="gate")
+    c.acceptance_evidence("ae", "gate-project-1", worker="i1",
+                          lease_epoch=cl.result["lease_epoch"], commit=good,
+                          evidence="commands passed", ok=True, actor=INTEG)
+    out = c.acceptance_decide(
+        "acc", "gate-project-1", worker="i1", lease_epoch=cl.result["lease_epoch"],
+        decision="accept", reason="ok", evidence="commands passed",
+        commit="wrong-revision", actor=INTEG)
+    assert out.result["decision"] == "reject", out.result
+    assert c.state().get("gate-project-1").status != "done"
+
+
+def t_spec_change_cancels_stale_gate(tmp):
+    f, repo = base(tmp)
+    f.objectives_path.write_text(
+        "[[objective]]\nid='project'\ntitle='P'\nkind='project'\n"
+        "spec='SPEC.md'\nacceptance=['true']\nrole='integrator'\n")
+    c = Controller(f)
+    obj = obj_mod.load(f.objectives_path)[0]
+    good = git(repo, "rev-parse", "HEAD").stdout.strip()
+    c.add_ticket("gate", "gate-project-1", title="Accept project",
+                 role="integrator", question="P?", acceptance="evidence",
+                 files=[], deps=[], priority=0, actor=MAINT, objective="project",
+                 kind="acceptance", gate_for="project",
+                 scope_digest=obj_mod.scope_digest(c.state(), obj),
+                 spec=str(repo / "SPEC.md"), commands=["true"], attempt=1)
+    cl = c.claim("c-gate", "gate-project-1", worker="i1", actor=INTEG,
+                 session="gate")
+    c.acceptance_evidence("ae", "gate-project-1", worker="i1",
+                          lease_epoch=cl.result["lease_epoch"], commit=good,
+                          evidence="passed", ok=True, actor=INTEG)
+    (repo / "SPEC.md").write_text("SPEC changed while assessing\n")
+    out = c.acceptance_decide(
+        "acc", "gate-project-1", worker="i1", lease_epoch=cl.result["lease_epoch"],
+        decision="accept", reason="ok", evidence="passed", commit=good,
+        actor=INTEG)
+    assert out.result["stale"] is True and out.result["decision"] == "reject", out.result
+    assert c.state().get("gate-project-1").status == "cancelled"
+
+
+def t_acceptance_resource_lifecycle(tmp):
+    f, repo = base(tmp)
+    pre = tmp / "pre.marker"
+    restore = tmp / "restore.marker"
+    with f.capacity_path.open("a") as fh:
+        fh.write(
+            "\n[resources.svc]\nexclusive = true\n"
+            "[resources.svc.hooks]\n"
+            f"pre_exec = [\"touch {pre}\"]\n"
+            f"restore = [\"touch {restore}\"]\n"
+            "health = [\"true\"]\n")
+    f.objectives_path.write_text(
+        "[[objective]]\nid='m1'\ntitle='M'\ntickets=['T1']\nkind='milestone'\n"
+        f"acceptance=['test -f {pre}']\nresources=['svc']\nrole='integrator'\n")
+    c = Controller(f)
+    c.add_ticket("add-T1", "T1", title="T1", role="implementer",
+                 question="Q?", acceptance="true", files=["t.txt"], deps=[],
+                 priority=0, actor=MAINT, objective="m1")
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    cl = c.claim("c-T1", "T1", worker="w1", actor=IMPL, session="w-T1")
+    ep = cl.result["lease_epoch"]
+    c.submit("s-T1", "T1", worker="w1", lease_epoch=ep, commit=sha,
+             evidence="ev", actor=IMPL)
+    c.verdict("v-T1", "T1", reviewer="r1", decision="accept", findings=[],
+              review_of=sha, actor=REV)
+    c.approve("a-T1", "T1", approver="a1", decision="accept", findings=[],
+              review_of=sha, actor=APP)
+    c.merge_start("ms-T1", "T1", actor=MAINT)
+    c.merge_complete("mc-T1", "T1", merge_commit=sha, actor=MAINT)
+    r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root), max_workers=3,
+               bin_path=BIN)
+    st = run_until(r, lambda x: (x.get("gate-m1-1") is not None
+                                 and x.get("gate-m1-1").status == "done"))
+    gate = st.get("gate-m1-1")
+    assert gate is not None and gate.status == "done", gate and gate.status
+    assert pre.exists() and restore.exists(), (pre.exists(), restore.exists())
+    ev = (f.evidence_dir / gate.evidence).read_text()
+    assert "$ test -f" in ev and "exit: 0" in ev, ev
+
+
+def t_long_integration_does_not_block_scheduling(tmp):
+    f, repo = base(tmp, gates=["sleep 2"])
+    a = commit_file(repo, "fa", "a.txt", "A\n")
+    c = Controller(f)
+    add_approved(c, "A", a, ["a.txt"])
+    c.add_ticket("add-B", "B", title="B", role="implementer", question="Q?",
+                 acceptance="true", files=["b.txt"], deps=[], priority=0,
+                 actor=MAINT)
+    r = runner(f, gates=["sleep 2"])
+    started = time.monotonic()
+    r.tick()
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.2, f"tick blocked on integration gate for {elapsed:.2f}s"
+    assert c.state().get("B").status in ("implementing", "review_ready", "done")
+    st = run_until(r, lambda x: x.get("A") is not None and x.get("A").status == "done")
+    assert st.get("A").status == "done", st.get("A").status
+
+
+def t_long_acceptance_does_not_block_scheduling(tmp):
+    f, repo = base(tmp)
+    f.objectives_path.write_text(
+        "[[objective]]\nid='m1'\ntitle='M'\ntickets=['T1']\nkind='milestone'\n"
+        "acceptance=['sleep 2']\nrole='integrator'\n")
+    c = Controller(f)
+    c.add_ticket("add-T1", "T1", title="T1", role="implementer",
+                 question="Q?", acceptance="true", files=["t.txt"], deps=[],
+                 priority=0, actor=MAINT, objective="m1")
+    # manually mark T1 done and create the gate, without running agents
+    cl = c.claim("c-T1", "T1", worker="w1", actor=IMPL, session="w-T1")
+    ep = cl.result["lease_epoch"]
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    c.submit("s-T1", "T1", worker="w1", lease_epoch=ep, commit=sha,
+             evidence="ev", actor=IMPL)
+    c.verdict("v-T1", "T1", reviewer="r1", decision="accept", findings=[],
+              review_of=sha, actor=REV)
+    c.approve("a-T1", "T1", approver="a1", decision="accept", findings=[],
+              review_of=sha, actor=APP)
+    c.merge_start("ms-T1", "T1", actor=MAINT)
+    c.merge_complete("mc-T1", "T1", merge_commit=sha, actor=MAINT)
+    obj = obj_mod.load(f.objectives_path)[0]
+    c.add_ticket("gate", "gate-m1-1", title="Accept m1", role="integrator",
+                 question="Q?", acceptance="evidence", files=[], deps=["T1"],
+                 priority=100, actor=MAINT, objective="m1", kind="acceptance",
+                 gate_for="m1", scope_digest=obj_mod.scope_digest(c.state(), obj),
+                 spec=str(repo / "SPEC.md"), commands=["sleep 2"], attempt=1)
+    c.add_ticket("add-B", "B", title="B", role="implementer", question="Q?",
+                 acceptance="true", files=["b.txt"], deps=[], priority=0,
+                 actor=MAINT)
+    r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root), max_workers=3,
+               bin_path=BIN)
+    started = time.monotonic()
+    r.tick()
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"tick blocked on acceptance command for {elapsed:.2f}s"
+    assert c.state().get("B").status in ("implementing", "review_ready", "done"), \
+        c.state().get("B").status
+
+
+if __name__ == "__main__":
+    for name, fn in [
+        ("merge recovery requires verification evidence", t_merge_recovery_needs_verification),
+        ("scope digest binds SPEC contents", t_scope_digest_tracks_spec_contents),
+        ("project acceptance rejects wrong commit", t_project_acceptance_wrong_commit_rejected),
+        ("SPEC change cancels stale gate", t_spec_change_cancels_stale_gate),
+        ("acceptance resources use the window lifecycle", t_acceptance_resource_lifecycle),
+        ("long integration does not block scheduling", t_long_integration_does_not_block_scheduling),
+        ("long acceptance does not block scheduling", t_long_acceptance_does_not_block_scheduling),
+    ]:
+        check(name, fn)
+    print()
+    if FAILURES:
+        print(f"FAILED ({len(FAILURES)}):")
+        for x in FAILURES:
+            print(f"  {x}")
+        sys.exit(1)
+    print("ALL PASSED")

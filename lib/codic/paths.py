@@ -224,6 +224,7 @@ OBJECTIVES_TEMPLATE = """\
 # tickets = ["T1", "T2"]
 # kind = "milestone"
 # acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
+# resources = []                  # optional contested resources
 # role = "integrator"             # configured temporary assessment role
 # max_attempts = 3
 #

@@ -55,6 +55,27 @@ RES = {"role": "supervisor", "id": "runner"}
 INTEG = {"role": "integrator", "id": "runner"}
 CONT = {"role": "controller", "id": "runner"}
 
+# Detached integration child. The runner must not hold its tick on a long
+# integration gate, so the same GitMergeBackend verification runs in a
+# supervisor-owned process and writes a durable JSON result.
+MERGE_CHILD = r"""
+import dataclasses, json, sys
+from pathlib import Path
+from codic.merge import GitMergeBackend
+repo, ticket, commit, target, gates, timeout, out = sys.argv[1:]
+try:
+    res = GitMergeBackend(Path(repo)).integrate_verified(
+        ticket, commit, target, gates=json.loads(gates), timeout=int(timeout))
+    data = dataclasses.asdict(res)
+except Exception as e:
+    data = {"ok": False, "merge_commit": None,
+            "reason": f"integration job failed: {e}", "base": "",
+            "head_changed": False, "evidence": str(e), "gates": []}
+tmp = out + ".tmp"
+Path(tmp).write_text(json.dumps(data, sort_keys=True))
+Path(tmp).replace(out)
+"""
+
 
 def _pid_alive(pid: int) -> bool:
     try:
@@ -105,6 +126,7 @@ class Runner:
         report["finalized"] = self._finalize_agents()
         report["acceptance"] = self._acceptance()
         report["scheduled"] = self._schedule()
+        report["acceptance_run"] = self._acceptance_execution()
         report["resources"] = self._resources()
         report["reviewed"] = self._dispatch_reviews()
         report["approved"] = self._dispatch_approvals()
@@ -167,6 +189,7 @@ class Runner:
                                 "configured commands pass and the integration "
                                 "review finds no unaddressed cohesion gap."),
                     files=[], deps=cand["deps"], priority=None, actor=CONT,
+                    resources=cand.get("resources") or [],
                     objective=obj.id, kind="acceptance",
                     gate_for=obj.id, scope_digest=cand["scope_digest"],
                     spec=self._spec_for(obj), commands=cand["commands"],
@@ -176,44 +199,271 @@ class Runner:
                 continue    # e.g. no integrator role; blockers surface it
         return created
 
-    def _acceptance_evidence(self, t, cwd: str, epoch: int | None = None) -> tuple[str, str, bool]:
-        """Run the objective's pinned commands in the integrated repository.
-        The agent judges this output; it does not get to fabricate the commands."""
-        commands = [str(c) for c in (t.contract.get("commands") or [])]
-        timeout = int(t.contract.get("acceptance_timeout") or 300)
-        head_cp = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD"],
-                                 capture_output=True, text=True)
-        head = head_cp.stdout.strip() if head_cp.returncode == 0 else ""
-        lines = [f"# Acceptance evidence for {t.id}",
-                 f"objective: {t.contract.get('gate_for', '')}",
-                 f"commit: {head or '(no git HEAD)'}", ""]
-        ok = bool(commands)
-        env = dict(os.environ)
-        env.update({"CODIC_ROOT": str(self.c.f.root),
-                    "CODIC_EXECUTION": self.execution})
-        for cmd in commands:
-            lines.append(f"$ {cmd}")
+    # -- acceptance execution: detached, resource-aware -----------------
+    def _acceptance_script(self) -> str:
+        return r"""import json, os, subprocess, sys
+plan = json.load(open(sys.argv[1]))
+lines = [f"# Acceptance evidence for {plan['ticket']}",
+         f"objective: {plan['objective']}",
+         f"commit: {plan['commit'] or '(no git HEAD)'}", ""]
+ok = bool(plan["commands"])
+for cmd in plan["commands"]:
+    lines.append(f"$ {cmd}")
+    try:
+        cp = subprocess.run(["bash", "-lc", cmd], cwd=plan["cwd"],
+                            capture_output=True, text=True,
+                            timeout=float(plan["timeout"]))
+        rc, out, err = cp.returncode, cp.stdout or "", cp.stderr or ""
+    except subprocess.TimeoutExpired:
+        rc, out, err = 124, "", f"timed out after {plan['timeout']}s"
+    except OSError as e:
+        rc, out, err = 127, "", f"cannot run command: {e}"
+    ok = ok and rc == 0
+    lines.append(f"exit: {rc}")
+    if out:
+        lines += ["stdout:", out[-20000:]]
+    if err:
+        lines += ["stderr:", err[-8000:]]
+    lines.append("")
+open(plan["evidence"], "w").write("\n".join(lines))
+print("\n".join(lines))
+sys.exit(0 if ok else 1)
+"""
+
+    def _prepare_acceptance(self, t, epoch: int, attempt: int, session: str,
+                            drains=()) -> bool:
+        """Prepare a detached acceptance command job in an isolated clone."""
+        from . import worktree
+        try:
+            worktree.remove(self.c.f.repo, t.id, epoch)
+            base = self.target
+            ref = subprocess.run(
+                ["git", "-C", str(self.c.f.repo), "rev-parse", "--verify",
+                 f"refs/heads/{base}"], capture_output=True, text=True)
+            if ref.returncode != 0:
+                base = "HEAD"
+            clone = worktree.ensure(self.c.f.repo, t.id, epoch, base)
+            cp = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"],
+                                capture_output=True, text=True)
+            head = cp.stdout.strip() if cp.returncode == 0 else ""
+            adir = self.c.f.state / "acceptance"
+            adir.mkdir(parents=True, exist_ok=True)
+            slug = _slug(t.id)
+            plan_path = adir / f"{slug}-e{epoch}.plan.json"
+            script_path = adir / f"{slug}-e{epoch}.py"
+            evidence_path = adir / f"{slug}-e{epoch}.md"
+            timeout = int(t.contract.get("acceptance_timeout") or 300)
+            plan = {"ticket": t.id,
+                    "objective": str(t.contract.get("gate_for", "")),
+                    "commit": head,
+                    "cwd": str(clone),
+                    "commands": [str(c) for c in (t.contract.get("commands") or [])],
+                    "timeout": timeout,
+                    "evidence": str(evidence_path)}
+            plan_path.write_text(json.dumps(plan, sort_keys=True))
+            script_path.write_text(self._acceptance_script())
+            env = {"clone": str(clone), "commit": head,
+                   "evidence": str(evidence_path), "plan": str(plan_path),
+                   "script": str(script_path), "worker": f"w-{slug}",
+                   "epoch": str(epoch), "attempt": str(attempt),
+                   "timeout": str(timeout),
+                   "gate_for": str(t.contract.get("gate_for", "")),
+                   "spec": str(t.contract.get("spec", "")),
+                   "drains": list(drains),
+                   "deadline": _plus(timeout + 60)}
+            self.intents.record(f"acceptance-run-{t.id}-{epoch}",
+                                kind="acceptance-run", ticket=t.id,
+                                session=session, cmd=[], cwd=str(clone),
+                                env=env, lease_epoch=epoch)
+            return True
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return False
+
+    def _acceptance_result_evidence(self, intent: dict, res: dict) -> str:
+        path = str((intent.get("env") or {}).get("evidence") or "")
+        try:
+            return Path(path).read_text(errors="replace")
+        except OSError:
+            pass
+        tid = str(intent.get("ticket") or "")
+        env = intent.get("env") or {}
+        lines = [f"# Acceptance evidence for {tid}",
+                 f"objective: {env.get('gate_for', '')}",
+                 f"commit: {env.get('commit', '')}", ""]
+        wl = res.get("workload") or {}
+        if wl:
+            lines.append(f"$ acceptance commands (exit {wl.get('rc')})")
+            for key in ("stdout", "stderr"):
+                try:
+                    text = Path(str(wl.get(key) or "")).read_text(errors="replace")
+                except OSError:
+                    text = ""
+                if text:
+                    lines += [f"{key}:", text[-20000:]]
+        return "\n".join(lines)
+
+    def _launch_acceptance_window(self, t, intent: dict, session: str) -> bool:
+        from . import resources as res_mod
+        state = self.c.state()
+        env = intent.get("env") or {}
+        resources = [str(r) for r in (t.resources or [])]
+        drains = [str(d) for d in (env.get("drains") or [])]
+        ok, _why = res_mod.drains_clear(state.resource_ledger, drains)
+        if not ok:
+            return False
+        for r in resources:
+            e = state.resource_ledger.get(r, {})
+            phase = e.get("phase", "free")
+            if phase == "free":
+                try:
+                    self.c.resource_acquire(
+                        f"racq-{r}-{session}", r, session=session,
+                        deadline=_plus(self.c.capacity.resource_recovery_deadline(r)),
+                        actor=RES)
+                except Rejection:
+                    return False
+            elif not (phase == "acquiring" and e.get("sup") == session):
+                return False
+        pre, restore, health = [], [], []
+        for r in resources:
+            h = self.c.capacity.resource_hooks(r)
+            pre += list(h.get("pre_exec") or [])
+            restore += list(h.get("restore") or [])
+            health += list(h.get("health") or [])
+        workload = (f"{shlex.quote(sys.executable)} {shlex.quote(env['script'])} "
+                    f"{shlex.quote(env['plan'])}")
+        timeout = int(env.get("timeout") or 300)
+        self.sup.launch_window(session, pre=pre, workload=workload,
+                               restore=restore, health=health,
+                               timeout=timeout)
+        return True
+
+    def _launch_acceptance_agent(self, t, intent: dict, by_session: dict) -> bool:
+        env = intent.get("env") or {}
+        epoch = int(intent.get("lease_epoch") or t.lease_epoch)
+        if t.acceptance_epoch != epoch or not t.evidence:
+            return False
+        if any(i.get("kind") == "acceptance" and str(i.get("ticket")) == t.id
+               for i in by_session.values()):
+            return False
+        attempt = int(env.get("attempt") or (t.attempts + 1))
+        agent = f"gateagent-{_slug(t.id)}-a{attempt}"[:32]
+        model = t.model
+        if self.c.capacity.enabled and model is None:
+            model = self.c.capacity.select_model(
+                t.role, usage_from(self.c.state()), set(),
+                ledger=self.c.state().resource_ledger)
+        if self.c.capacity.enabled and model is None:
+            return False
+        try:
+            self.c.worker_start(f"wstart-{agent}", agent, role=t.role,
+                                ticket=t.id, kind="acceptance", model=model,
+                                resources=[], actor=INTEG)
+        except Rejection:
+            return False
+        evidence = ""
+        try:
+            evidence = Path(str(env.get("evidence") or "")).read_text(errors="replace")
+        except OSError:
+            pass
+        spec_path = str(t.contract.get("spec", ""))
+        try:
+            spec_text = Path(spec_path).read_text(errors="replace")
+        except OSError:
+            spec_text = ""
+        if self.execution == "real" and self.agents is not None:
+            from . import agent_worker
+            if not model:
+                self.c.worker_end(f"wend-{agent}", agent, actor=INTEG)
+                return False
+            kind = self.c.capacity.agent_kind(model)
             try:
-                cp = subprocess.run(["bash", "-lc", cmd], cwd=cwd, env=env,
-                                    capture_output=True, text=True, timeout=timeout)
-                rc = cp.returncode
-                out = (cp.stdout or "")[-20000:]
-                err = (cp.stderr or "")[-8000:]
-            except subprocess.TimeoutExpired:
-                rc, out, err = 124, "", f"timed out after {timeout}s"
-            except OSError as e:  # noqa: BLE001
-                rc, out, err = 127, "", f"cannot run command: {e}"
-            ok = ok and rc == 0
-            lines += [f"exit: {rc}"]
-            if out:
-                lines += ["stdout:", out]
-            if err:
-                lines += ["stderr:", err]
-            lines.append("")
-        path = self.c.f.state / "acceptance" / f"{_slug(t.id)}-e{epoch or t.lease_epoch}.md"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("\n".join(lines))
-        return str(path), head, ok
+                clone = str(env.get("clone") or "")
+                self._write_agent_model(clone, model)
+                self.agents.start(agent, kind, clone,
+                                  args=agent_worker.native_agent_args(self.c.capacity, model))
+                self.agents.prompt(agent, agent_worker.acceptance_prompt(
+                    t.id, t.projection(), spec_text, evidence, t.gate_ok,
+                    self._laws_text()))
+                if self.c.capacity.coding_agent(kind).get("submit_enter"):
+                    self.agents.press_enter(agent)
+            except Exception:  # noqa: BLE001
+                try:
+                    self.c.worker_end(f"wend-{agent}", agent, actor=INTEG)
+                except Rejection:
+                    pass
+                return False
+            self.intents.record(f"launch-{t.id}-{attempt}", kind="acceptance",
+                                ticket=t.id, session=agent, cmd=[],
+                                cwd=str(env.get("clone") or ""),
+                                env={"model": model, "commit": env.get("commit", ""),
+                                     "worker": env.get("worker", f"w-{_slug(t.id)}"),
+                                     "evidence": env.get("evidence", ""),
+                                     "spec": spec_path, "ok": "1" if t.gate_ok else "0",
+                                     "gate_for": env.get("gate_for", "")},
+                                lease_epoch=epoch)
+            return True
+        env2 = self._env(
+            t.id, ticket_extra={
+                "CODIC_EPOCH": str(epoch), "CODIC_WORKER": env.get("worker", ""),
+                "CODIC_ACCEPTANCE": "1",
+                "CODIC_ACCEPTANCE_EVIDENCE": env.get("evidence", ""),
+                "CODIC_ACCEPTANCE_OK": "1" if t.gate_ok else "0",
+                "CODIC_GATE_FOR": env.get("gate_for", ""),
+                "CODIC_SPEC": spec_path, "CODIC_COMMIT": env.get("commit", "")},
+            model=model)
+        cmd = [sys.executable, self.bin, "worker"]
+        self.intents.record(f"launch-{t.id}-{attempt}", kind="acceptance",
+                            ticket=t.id, session=agent, cmd=cmd,
+                            cwd=str(env.get("clone") or ""), env=env2,
+                            lease_epoch=epoch)
+        return self._launch(agent, cmd, env2)
+
+    def _acceptance_execution(self) -> list[str]:
+        """Launch and finish detached acceptance command jobs."""
+        from . import resources as res_mod
+        state = self.c.state()
+        acts: list[str] = []
+        by_session = self.intents.by_session()
+        for session, intent in sorted(by_session.items()):
+            if intent.get("kind") != "acceptance-run":
+                continue
+            tid = str(intent.get("ticket") or "")
+            t = state.get(tid)
+            if t is None or t.status != "implementing":
+                continue
+            epoch = int(intent.get("lease_epoch") or t.lease_epoch)
+            if t.acceptance_epoch == epoch and t.evidence:
+                self.sup.clear(session)
+                self._launch_acceptance_agent(t, intent, by_session)
+                continue
+            res = self.sup.result(session)
+            if res is None:
+                if self.sup.live(session):
+                    continue
+                if self._launch_acceptance_window(t, intent, session):
+                    acts.append(f"run:{t.id}")
+                continue
+            evidence = self._acceptance_result_evidence(intent, res)
+            ok = bool(res.get("ok") and res.get("restored"))
+            try:
+                self.c.acceptance_evidence(
+                    f"aev-{t.id}-{epoch}", t.id,
+                    worker=str((intent.get("env") or {}).get("worker") or f"w-{_slug(t.id)}"),
+                    lease_epoch=epoch,
+                    commit=str((intent.get("env") or {}).get("commit") or ""),
+                    evidence=evidence, ok=ok, actor=INTEG,
+                    restored=bool(res.get("restored")),
+                    drains=(intent.get("env") or {}).get("drains") or [])
+            except Rejection:
+                continue
+            self.sup.clear(session)
+            acts.append(f"evidence:{t.id}")
+            state = self.c.state()
+            t = state.get(tid)
+            if t is not None:
+                self._launch_acceptance_agent(t, intent, by_session)
+        return acts
 
     # -- schedule: claim + launch implementers ----------------------------
     def _schedule(self) -> list[str]:
@@ -246,38 +496,17 @@ class Runner:
                 continue
             if is_acceptance:
                 epoch = int(out.result.get("lease_epoch") or t.lease_epoch)
-                ev_path, head, ok = self._acceptance_evidence(t, str(self.c.f.repo), epoch)
-                try:
-                    text = Path(ev_path).read_text(errors="replace")
-                    self.c.acceptance_evidence(
-                        f"aev-{t.id}-{attempt}", t.id, worker=f"w-{slug}",
-                        lease_epoch=epoch, commit=head, evidence=text, ok=ok,
-                        actor=CONT)
-                except (OSError, Rejection):
+                if self._prepare_acceptance(t, epoch, attempt, session,
+                                            out.result.get("drains") or []):
+                    launched.append(t.id)
+                else:
                     try:
                         self.c.attempt_fail(f"af-{t.id}-{attempt}", t.id,
                                             worker=f"w-{slug}", lease_epoch=epoch,
-                                            reason="acceptance evidence record failed",
+                                            reason="acceptance preparation failed",
                                             actor=IMPL)
                     except Rejection:
                         pass
-                    continue
-                env = self._env(
-                    t.id, ticket_extra={
-                        "CODIC_EPOCH": str(epoch), "CODIC_WORKER": f"w-{slug}",
-                        "CODIC_ACCEPTANCE": "1",
-                        "CODIC_ACCEPTANCE_EVIDENCE": ev_path,
-                        "CODIC_ACCEPTANCE_OK": "1" if ok else "0",
-                        "CODIC_GATE_FOR": str(t.contract.get("gate_for", "")),
-                        "CODIC_SPEC": str(t.contract.get("spec", "")),
-                        "CODIC_COMMIT": head},
-                    model=out.result.get("model"))
-                cmd = [sys.executable, self.bin, "worker"]
-                self.intents.record(f"launch-{t.id}-{attempt}", kind="acceptance",
-                                    ticket=t.id, session=session, cmd=cmd, cwd=str(self.c.f.repo),
-                                    env=env, lease_epoch=epoch)
-                if self._launch(session, cmd, env):
-                    launched.append(t.id)
                 continue
             if is_window:
                 self.intents.record(
@@ -369,57 +598,17 @@ class Runner:
                 continue
             epoch = out.result["lease_epoch"]
             if is_acceptance:
-                agent = session
-                model = out.result.get("model")
-                try:
-                    if not model:
-                        raise RuntimeError("no model selected for an acceptance gate")
-                    worktree.remove(self.c.f.repo, t.id, epoch)
-                    clone = worktree.ensure(self.c.f.repo, t.id, epoch, self.target)
-                    self._write_agent_model(clone, model)
-                    ev_path, head, ok = self._acceptance_evidence(t, str(clone), epoch)
-                    try:
-                        raw_ev = Path(ev_path).read_text(errors="replace")
-                        self.c.acceptance_evidence(
-                            f"aev-{t.id}-{attempt}", t.id, worker=f"w-{slug}",
-                            lease_epoch=epoch, commit=head, evidence=raw_ev,
-                            ok=ok, actor=CONT)
-                    except (OSError, Rejection) as e:
-                        raise RuntimeError(f"acceptance evidence: {e}")
-                    spec_path = str(t.contract.get("spec", ""))
-                    try:
-                        spec_text = Path(spec_path).read_text(errors="replace")
-                    except OSError:
-                        spec_text = ""
-                    try:
-                        evidence_text = Path(ev_path).read_text(errors="replace")
-                    except OSError:
-                        evidence_text = ""
-                    kind = cap.agent_kind(model)
-                    self.agents.start(agent, kind, str(clone),
-                                      args=agent_worker.native_agent_args(cap, model))
-                    self.agents.prompt(agent, agent_worker.acceptance_prompt(
-                        t.id, t.projection(), spec_text, evidence_text, ok,
-                        self._laws_text()))
-                    if cap.coding_agent(kind).get("submit_enter"):
-                        self.agents.press_enter(agent)
-                except Exception as e:  # noqa: BLE001
+                if self._prepare_acceptance(t, epoch, attempt, session,
+                                            out.result.get("drains") or []):
+                    launched.append(t.id)
+                else:
                     try:
                         self.c.attempt_fail(f"af-{t.id}-{attempt}", t.id,
                                             worker=f"w-{slug}", lease_epoch=epoch,
-                                            reason=f"acceptance launch: {e}", actor=IMPL)
+                                            reason="acceptance preparation failed",
+                                            actor=IMPL)
                     except Rejection:
                         pass
-                    continue
-                self.intents.record(
-                    f"launch-{t.id}-{attempt}", kind="acceptance", ticket=t.id,
-                    session=agent, cmd=[], cwd=str(clone),
-                    env={"model": model, "commit": head, "worker": f"w-{slug}",
-                         "evidence": ev_path, "spec": spec_path,
-                         "ok": "1" if ok else "0",
-                         "gate_for": str(t.contract.get("gate_for", ""))},
-                    lease_epoch=epoch)
-                launched.append(t.id)
                 continue
             if is_window:
                 # A validation window has no agent: the detached supervisor runs
@@ -692,6 +881,9 @@ class Runner:
         for name, e in list(state.resource_ledger.items()):
             if e["phase"] != "free" or not e["holders"]:
                 continue
+            if any(by_sess.get(s, {}).get("kind") == "acceptance-run"
+                   for s in e["holders"]):
+                continue
             window = next((s for s in e["holders"]
                            if by_sess.get(s, {}).get("kind") == "window"), None)
             if window:
@@ -741,8 +933,8 @@ class Runner:
             if self.backend.live(t.session):
                 continue
             intent = by_sess.get(t.session)
-            if not intent or intent.get("kind") == "window":
-                continue        # windows are driven by the supervisor, not a worker
+            if not intent or intent.get("kind") in ("window", "acceptance-run"):
+                continue        # driven by the supervisor, not a worker
             res = t.resources or []
             ready = all(state.resource_ledger.get(r, {}).get("phase") in
                         ("ready", "free") for r in res)
@@ -856,6 +1048,92 @@ class Runner:
         return launched
 
     # -- merge: serialize integration, verify before done -----------------
+    def _merge_result_path(self, t, c8: str) -> Path:
+        d = self.c.f.state / "merges"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{_slug(t.id)}-{c8}.json"
+
+    def _merge_job_command(self, t, c8: str, result: Path) -> str:
+        lib = Path(__file__).resolve().parents[1]
+        gates = json.dumps(list(self.c.capacity.integration_gates))
+        timeout = int(self.c.capacity.integration_timeout or 300)
+        return (
+            f"PYTHONPATH={shlex.quote(str(lib))}:\"$PYTHONPATH\" "
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(MERGE_CHILD)} "
+            f"{shlex.quote(str(self.c.f.repo))} {shlex.quote(t.id)} "
+            f"{shlex.quote(t.commit)} {shlex.quote(self.target)} "
+            f"{shlex.quote(gates)} {timeout} {shlex.quote(str(result))}")
+
+    def _merge_job_result(self, result: Path) -> dict | None:
+        try:
+            return json.loads(result.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def _await_merge_result(self, result: Path, seconds: float = 0.4) -> dict | None:
+        """Bounded fast-path wait. Long gates return None and continue in the
+        detached supervisor while unrelated scheduling proceeds."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            data = self._merge_job_result(result)
+            if data is not None:
+                return data
+            time.sleep(0.01)
+        return self._merge_job_result(result)
+
+    def _run_merge_job(self, t, c8: str) -> dict | None:
+        """Return a completed integration result, or None if still running."""
+        session = f"merge-{t.id}-{c8}"
+        result = self._merge_result_path(t, c8)
+        self.intents.record(f"merge-{t.id}-{c8}", kind="merge", ticket=t.id,
+                            session=session, cmd=["merge", t.commit],
+                            cwd=self.cwd, env={"result": str(result)})
+        for _ in range(3):
+            data = self._merge_job_result(result)
+            if data is not None:
+                if data.get("head_changed"):
+                    result.unlink(missing_ok=True)
+                    self.sup.clear(session)
+                    continue
+                return data
+            if self.sup.live(session):
+                return None
+            if self.sup.result(session) is not None and not result.exists():
+                return {"ok": False, "merge_commit": None,
+                        "reason": "integration supervisor exited without a result",
+                        "base": "", "head_changed": False,
+                        "evidence": "integration supervisor exited without a result",
+                        "gates": []}
+            timeout = (int(self.c.capacity.integration_timeout or 300)
+                       * max(1, len(self.c.capacity.integration_gates)) + 120)
+            self.sup.launch(session, [self._merge_job_command(t, c8, result)],
+                            timeout=timeout)
+            data = self._await_merge_result(result)
+            if data is None:
+                return None
+            if data.get("head_changed"):
+                result.unlink(missing_ok=True)
+                self.sup.clear(session)
+                continue
+            return data
+        return None      # keep retrying against the moving target
+
+    def _verified_merge(self, t) -> dict | None:
+        """A prior integration transaction that has durable evidence and still
+        matches the exact target HEAD. Ancestry alone is never sufficient."""
+        ver = t.merge_verification or {}
+        if not ver or ver.get("commit") != t.commit:
+            return None
+        merge_commit = str(ver.get("merge_commit") or "")
+        if not merge_commit or not ver.get("evidence"):
+            return None
+        if not self.merge.contains(t.commit, self.target):
+            return None
+        if isinstance(self.merge, GitMergeBackend):
+            if self.merge.head(self.target) != merge_commit:
+                return None
+        return ver
+
     def _merge(self) -> list[str]:
         state = self.c.state()
         merged = []
@@ -885,53 +1163,61 @@ class Runner:
                 except Rejection:
                     pass
                 continue
-            if self.merge.contains(t.commit, self.target):
-                # a prior attempt already landed it (crash after integrate):
-                # reconcile to done from actual state, never re-merge blindly
-                head = (self.merge.head(self.target)
-                        if isinstance(self.merge, GitMergeBackend)
-                        else f"merge-{t.commit}")
-                self._complete(t.id, c8, head)
+            verified = self._verified_merge(t)
+            if verified:
+                # crash after durable verification but before completion
+                self._complete(t.id, c8, verified["merge_commit"])
                 self._cleanup_worktree(t)
                 merged.append(t.id)
                 continue
             if isinstance(self.merge, GitMergeBackend):
-                res = None
-                for _ in range(3):
-                    res = self.merge.integrate_verified(
-                        t.id, t.commit, self.target,
-                        gates=self.c.capacity.integration_gates,
-                        timeout=self.c.capacity.integration_timeout)
-                    if not res.head_changed:
-                        break
-                if res is None:
+                data = self._run_merge_job(t, c8)
+                if data is None:
                     continue
-                if res.head_changed:
-                    # re-evaluate against the new HEAD on the next tick
+                if data.get("head_changed"):
                     continue
-                if res.ok and self.merge.contains(t.commit, self.target):
-                    self._complete(t.id, c8, res.merge_commit)
+                if data.get("ok") and self.merge.contains(t.commit, self.target):
+                    mc = data.get("merge_commit")
+                    try:
+                        self.c.merge_verified(
+                            f"mv-{t.id}-{c8}", t.id, commit=t.commit,
+                            merge_commit=mc, base=data.get("base", ""),
+                            evidence=data.get("evidence", ""), actor=MERGE)
+                    except Rejection:
+                        continue
+                    self._complete(t.id, c8, mc)
                     self._cleanup_worktree(t)
                     merged.append(t.id)
-                elif res.ok:
+                elif data.get("ok"):
                     try:
                         self.c.merge_fail(
                             f"mf-{t.id}-{c8}", t.id,
                             reason="integration reported success but commit is not "
                                    "on the target branch",
-                            evidence=res.evidence, actor=MERGE)
+                            evidence=data.get("evidence", ""), actor=MERGE)
                     except Rejection:
                         pass
                 else:
                     try:
                         self.c.merge_fail(f"mf-{t.id}-{c8}", t.id,
-                                          reason=res.reason,
-                                          evidence=res.evidence, actor=MERGE)
+                                          reason=data.get("reason", "integration failed"),
+                                          evidence=data.get("evidence", ""), actor=MERGE)
                     except Rejection:
                         pass
                 continue
             res = self.merge.integrate(t.id, t.commit, self.target)
             if res.ok and self.merge.contains(t.commit, self.target):
+                try:
+                    self.c.merge_verified(
+                        f"mv-{t.id}-{c8}", t.id, commit=t.commit,
+                        merge_commit=res.merge_commit,
+                        base=getattr(res, "base", ""),
+                        evidence=(res.evidence or
+                                  f"mock integration {t.id} {t.commit} "
+                                  f"{res.merge_commit}"),
+                        actor=MERGE)
+                except Rejection:
+                    continue
                 self._complete(t.id, c8, res.merge_commit)
                 self._cleanup_worktree(t)
                 merged.append(t.id)

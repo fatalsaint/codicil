@@ -104,6 +104,33 @@ class GitMergeBackend(MergeBackend):
         return subprocess.run(["git", "-C", str(cwd), *args],
                               capture_output=True, text=True, timeout=timeout)
 
+    def _run_gates(self, clone: Path, gates: list[str], timeout: int,
+                   evidence: list[str]):
+        """Run gates in a checkout and append their full output to evidence.
+        Returns (ok, gate_results, reason)."""
+        gate_results = []
+        for gate in gates:
+            evidence.append(f"$ {gate}")
+            try:
+                cp = subprocess.run(["bash", "-lc", gate], cwd=clone,
+                                    capture_output=True, text=True,
+                                    timeout=timeout)
+                rc, out, err = cp.returncode, cp.stdout, cp.stderr
+            except subprocess.TimeoutExpired:
+                rc, out, err = 124, "", f"timed out after {timeout}s"
+            gate_results.append({"gate": gate, "rc": rc,
+                                 "stdout": out[-20000:],
+                                 "stderr": err[-8000:]})
+            evidence += [f"exit: {rc}"]
+            if out:
+                evidence += ["stdout:", out[-20000:]]
+            if err:
+                evidence += ["stderr:", err[-8000:]]
+            if rc != 0:
+                return False, gate_results, (
+                    f"integration gate failed: {gate} (exit {rc})")
+        return True, gate_results, ""
+
     def integrate_verified(self, ticket: str, commit: str, target: str, *,
                            gates=None, timeout: int = 300) -> MergeResult:
         """Tentative merge, isolated gate execution, CAS publish.
@@ -134,6 +161,31 @@ class GitMergeBackend(MergeBackend):
                         f"candidate: {commit}", ""]
             try:
                 clone = self._clone_at(tag, base)
+                # A candidate may already be an ancestor after a prior publish
+                # or an external integration. That proves only ancestry: run
+                # the gates against the current target before treating the
+                # integration as verified. A reverted candidate still reaches
+                # this path, so a failing gate now fails the ticket.
+                if self.contains(commit, target):
+                    ok, gate_results, reason = self._run_gates(
+                        clone, gates, timeout, evidence)
+                    if not ok:
+                        evidence.append(reason)
+                        return MergeResult(False, None, reason, base=base,
+                                           evidence="\n".join(evidence),
+                                           gates=gate_results)
+                    if self.head(target) != base:
+                        reason = "target HEAD changed during gate verification"
+                        evidence.append(reason)
+                        return MergeResult(False, None, reason, base=base,
+                                           head_changed=True,
+                                           evidence="\n".join(evidence),
+                                           gates=gate_results)
+                    evidence.append("candidate already integrated; gates verified "
+                                    "against current target")
+                    return MergeResult(True, base, "", base=base,
+                                       evidence="\n".join(evidence),
+                                       gates=gate_results)
                 mg = self._git_at(clone, "merge", "--no-ff", "--no-commit", commit)
                 if mg.returncode != 0:
                     self._git_at(clone, "merge", "--abort")
@@ -141,31 +193,14 @@ class GitMergeBackend(MergeBackend):
                     evidence.append(reason)
                     return MergeResult(False, None, reason, base=base,
                                        evidence="\n".join(evidence))
-                gate_results = []
-                for gate in gates:
-                    evidence.append(f"$ {gate}")
-                    try:
-                        cp = subprocess.run(["bash", "-lc", gate], cwd=clone,
-                                            capture_output=True, text=True,
-                                            timeout=timeout)
-                        rc, out, err = cp.returncode, cp.stdout, cp.stderr
-                    except subprocess.TimeoutExpired:
-                        rc, out, err = 124, "", f"timed out after {timeout}s"
-                    gate_results.append({"gate": gate, "rc": rc,
-                                         "stdout": out[-20000:],
-                                         "stderr": err[-8000:]})
-                    evidence += [f"exit: {rc}"]
-                    if out:
-                        evidence += ["stdout:", out[-20000:]]
-                    if err:
-                        evidence += ["stderr:", err[-8000:]]
-                    if rc != 0:
-                        self._git_at(clone, "merge", "--abort")
-                        reason = f"integration gate failed: {gate} (exit {rc})"
-                        evidence.append(reason)
-                        return MergeResult(False, None, reason, base=base,
-                                           evidence="\n".join(evidence),
-                                           gates=gate_results)
+                ok, gate_results, reason = self._run_gates(
+                    clone, gates, timeout, evidence)
+                if not ok:
+                    self._git_at(clone, "merge", "--abort")
+                    evidence.append(reason)
+                    return MergeResult(False, None, reason, base=base,
+                                       evidence="\n".join(evidence),
+                                       gates=gate_results)
                 # HEAD may have moved while gates ran; the tentative tree is
                 # then stale even though it passed.
                 if self.head(target) != base:
