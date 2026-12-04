@@ -192,6 +192,9 @@ def t_done_tickets_are_not_acceptance(tmp):
     assert p["accepted"] is False and p["gated"] is True, p
     assert p["all_done"] is True and p["ready"] is True, p
     assert p["gate"] is None, p
+    planning = importlib.import_module("codic.planning")
+    assert planning.exhausted(c.state(), [p]) is False, \
+        "a ready acceptance gate is controller work, not exhaustion"
     obj = next(o for o in obj_mod.load(f.objectives_path) if o.id == "m1")
     state = c.state()
     scope = obj_mod.scope_digest(state, obj)

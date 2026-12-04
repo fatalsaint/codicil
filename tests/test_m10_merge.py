@@ -188,6 +188,7 @@ def t_success_releases_dependents(tmp):
     r = runner(f, ["test -f a.txt"])
     r.tick()
     assert c.state().get("A").status == "done"
+    assert (repo / "a.txt").read_text() == "A\n", "clean worktree must follow main"
     c.claim("cb2", "B", worker="w2", actor=IMPL)
     assert c.state().get("B").status == "implementing"
 

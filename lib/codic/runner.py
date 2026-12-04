@@ -56,6 +56,14 @@ INTEG = {"role": "integrator", "id": "runner"}
 CONT = {"role": "controller", "id": "runner"}
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _slug(tid: str) -> str:
     """A Herdr-safe name fragment for a ticket id (names are [a-z][a-z0-9_-]*).
     Numeric ids are unchanged, so existing behaviour is preserved."""
@@ -593,10 +601,10 @@ class Runner:
             if kind not in ("worker", "review", "approve", "acceptance"):
                 continue
             a = self.agents.get(name)
-            if not a or a.get("agent_status") not in ("idle", "done"):
+            status = a.get("agent_status") if a else "gone"
+            if status not in ("idle", "done", "gone"):
                 continue
-            status = a.get("agent_status")
-            text = self.agents.read(name)
+            text = self.agents.read(name) if a else ""
             env = intent.get("env") or {}
             model = env.get("model", "")
             epoch = int(intent.get("lease_epoch") or 0)
@@ -1056,6 +1064,33 @@ class Runner:
             return []
         self.intents.record(f"plan-{sig[:12]}", kind="plan", ticket="", session="planner",
                             cmd=cmd, cwd=self.cwd, env=env)
+        if self.agents is not None:
+            # The planner is a short-lived CLI that runs its own agent; it is
+            # not a Herdr pane. Track its pid durably so a restart does not
+            # launch a second planner for the same exhaustion signature.
+            pidp = self.c.f.state / "planner.pid"
+            try:
+                pid = int(pidp.read_text().strip())
+                if _pid_alive(pid):
+                    return []
+            except (OSError, ValueError):
+                pass
+            try:
+                log = open(self.c.f.state / "planner.log", "ab")
+                try:
+                    proc = subprocess.Popen(
+                        cmd, cwd=self.cwd, env={**os.environ, **env},
+                        stdout=log, stderr=log, start_new_session=True)
+                finally:
+                    log.close()
+                pidp.write_text(f"{proc.pid}\n")
+                return ["planner"]
+            except OSError:
+                try:
+                    self.c.worker_end(f"wend-planner-{sig[:8]}", "planner", actor=REV)
+                except Rejection:
+                    pass
+                return []
         if self._launch("planner", cmd, env):
             return ["planner"]
         return []

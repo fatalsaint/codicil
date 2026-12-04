@@ -120,6 +120,13 @@ class GitMergeBackend(MergeBackend):
             base = self.head(target)
             if not base:
                 return MergeResult(False, None, f"target branch {target!r} has no HEAD")
+            # Only synchronize the operator checkout if it was clean against
+            # the base we verified. Never discard uncommitted work.
+            current = self._git("symbolic-ref", "--quiet", "--short", "HEAD")
+            sync_worktree = False
+            if current.returncode == 0 and current.stdout.strip() == target:
+                status = self._git("status", "--porcelain")
+                sync_worktree = status.returncode == 0 and not status.stdout.strip()
             tag = f"{ticket}-{base[:12]}-{commit[:12]}"
             clone = None
             evidence = [f"# Integration evidence for {ticket}",
@@ -209,13 +216,11 @@ class GitMergeBackend(MergeBackend):
                                        head_changed=True,
                                        evidence="\n".join(evidence),
                                        gates=gate_results)
-                # Keep a checked-out integration worktree in sync when it is
-                # clean. Never discard operator changes.
-                current = self._git("symbolic-ref", "--quiet", "--short", "HEAD")
-                if current.returncode == 0 and current.stdout.strip() == target:
-                    status = self._git("status", "--porcelain")
-                    if status.returncode == 0 and not status.stdout.strip():
-                        self._git("reset", "--hard", "--quiet", merge_sha)
+                # The checkout was clean against the verified base, so move its
+                # index and worktree to the published merge. Never do this for
+                # a dirty checkout.
+                if sync_worktree:
+                    self._git("reset", "--hard", "--quiet", merge_sha)
                 evidence.append(f"published merge: {merge_sha}")
                 return MergeResult(True, merge_sha, "", base=base,
                                    evidence="\n".join(evidence),

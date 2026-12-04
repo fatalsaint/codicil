@@ -31,6 +31,10 @@ def exhausted(state, objectives_report) -> bool:
     to run and nothing running. Resource waits and active work are excluded."""
     if not any((not p["met"]) and p["total"] > 0 for p in objectives_report):
         return False
+    # A milestone boundary with a not-yet-created acceptance gate is work the
+    # controller will do; it is not exhaustion.
+    if any(p.get("ready") for p in objectives_report):
+        return False
     if eligibility.claimable(state):
         return False
     if any(t.status in ACTIVE for t in state.tickets.values()):
