@@ -180,6 +180,42 @@ def t_session_prefix(tmp):
         assert c[:2] == ["--session", "codic-demo"], c
 
 
+def t_native_agent_args(tmp):
+    from codic.agent_worker import native_agent_args
+
+    class OmpCap:
+        def agent_kind(self, m):
+            return "omp"
+        def coding_agent(self, k):
+            return {"cli_model": True, "model_flag": "--model",
+                    "extra_args": ["--auto-approve"]}
+        def agent_model(self, m):
+            return "opencode-go/deepseek-v4.1-flash"
+
+    assert native_agent_args(OmpCap(), "impl") == [
+        "--model", "opencode-go/deepseek-v4.1-flash", "--auto-approve"]
+
+    class OpencodeCap:
+        def agent_kind(self, m):
+            return "opencode"
+        def coding_agent(self, k):
+            return {"model_flag": "--model", "extra_args": ["--auto"]}
+        def agent_model(self, m):
+            return "opencode-go/deepseek-v4.1-flash#low"
+
+    assert native_agent_args(OpencodeCap(), "impl") == [], \
+        "opencode must not receive a TUI --model argument"
+
+
+def t_press_enter(tmp):
+    log = fake_herdr(tmp)
+    from codic.harness import HerdrAgents
+    h = HerdrAgents(workspace="codic")
+    h.press_enter("impl-1")
+    cs = calls(log)
+    assert ["agent", "send-keys", "impl-1", "Enter"] in cs, cs
+
+
 def t_backend_scoping_fails_safe(tmp):
     from codic.harness import AgentBackend
 
@@ -214,6 +250,8 @@ if __name__ == "__main__":
         ("terminate closes only our pane", t_terminate_closes_only_our_pane),
         ("session prefix on every call", t_session_prefix),
         ("backend scoping fails safe", t_backend_scoping_fails_safe),
+        ("native agent args by kind", t_native_agent_args),
+        ("explicit enter after prompt", t_press_enter),
     ]:
         check(name, fn)
     print()
