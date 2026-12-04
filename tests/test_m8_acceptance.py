@@ -299,13 +299,25 @@ def t_failed_evidence_does_not_loop(tmp):
     assert p["met"] is False and p["ready"] is False and p["attempts"] == 1, p
     blockers = importlib.import_module("codic.blockers")
     laws = importlib.import_module("codic.laws")
-    kinds = {(b["kind"], b["subject"]) for b in blockers.compute(
-        st, capacity=c.capacity, policy=c.policy, laws_list=laws.load(f.laws_dir),
-        objectives_declared=obj_mod.load(f.objectives_path))}
-    assert ("acceptance_failed", "objective m1") in kinds, kinds
+    declared = obj_mod.load(f.objectives_path)
     needs, sig = c.needs_planning(st)
     assert needs is True, "a failed gate with no new work must trigger planning"
+    human = blockers.compute(st, capacity=c.capacity, policy=c.policy,
+                             laws_list=laws.load(f.laws_dir),
+                             objectives_declared=declared)
+    assert ("acceptance_failed", "objective m1") not in {
+        (b["kind"], b["subject"]) for b in human}, human
+    operational = blockers.operational(
+        st, capacity=c.capacity, policy=c.policy,
+        laws_list=laws.load(f.laws_dir), objectives_declared=declared)
+    assert any(o["kind"] == "planning_pending" for o in operational), operational
     c.plan_trigger("pt", sig=sig, actor=PLANNER)
+    st = c.state()
+    human = blockers.compute(st, capacity=c.capacity, policy=c.policy,
+                             laws_list=laws.load(f.laws_dir),
+                             objectives_declared=declared)
+    assert ("acceptance_failed", "objective m1") in {
+        (b["kind"], b["subject"]) for b in human}, human
     assert c.needs_planning(c.state())[0] is False, "same failure must not re-trigger"
 
 

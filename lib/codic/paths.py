@@ -182,6 +182,10 @@ CAPACITY_TEMPLATE = """\
 #
 # [policy]
 # strict_family_separation = false # false only when one model family is all you have
+#
+# [notifications]
+# command = "notify-send codic"   # JSON event on stdin; detached, bounded
+# timeout_secs = 30
 """
 
 POLICY_TEMPLATE = """\

@@ -203,6 +203,8 @@ Everything is rebuilt from the journal on restart; nothing lives in memory.
 - `[coding_agent] default` and `[coding_agents.<kind>]` `launch`,
   `model_flag`, `extra_args`, `herdr_kind`.
 - `[policy] strict_family_separation` (bool).
+- `[notifications] command`, `timeout_secs` optional maintainer hook
+  (JSON event on stdin; detached and bounded).
 
 ### policy.toml
 
@@ -248,6 +250,27 @@ ticket count: the controller creates one acceptance gate at the boundary, runs
 the commands in the integrated repository, and a temporary integrator assesses
 the product. A project gate waits for its milestones. Failed gates produce
 corrective proposals and do not re-assess the same scope.
+
+### Human decisions and notifications
+
+`codic decisions` journals new human decisions and lists live ones. Each has a
+stable `dec-<kind>-<digest>` id, severity, creation time, affected
+tickets/resources, evidence and resolution actions. `codic decide <id>` acts
+only on safe mechanical cases; other decisions are acknowledged and print the
+action. Planner-resolvable exhaustion is `operational`, not a human decision.
+
+Optional, bounded notification hooks live in `capacity.toml`. The command
+receives one JSON event on stdin for new decisions, critical resource incidents
+and project completion:
+
+```toml
+[notifications]
+command = "notify-send codic"
+timeout_secs = 30
+```
+
+Delivery is detached, deduplicated across restarts by a journaled intent, and
+failure is ignored by engineering work.
 
 ### laws/*.md
 
@@ -296,7 +319,8 @@ codic law apply            # record the current law revision
 | `codic claim` / `codic submit` | manual worker protocol |
 | `codic verdict` / `codic approve` / `codic merge` | verification and integration |
 | `codic requeue|hold|resume|cancel` | maintainer lifecycle |
-| `codic objectives` / `codic blockers` / `codic decisions` / `codic decide N` | progress and exceptional asks |
+| `codic objectives` / `codic decisions` / `codic decide <id>` | progress and stable human decisions |
+| `codic blockers` | actionable human decisions (non-zero exit if any) |
 | `codic resources` / `codic resource drain|resume` | external resources |
 | `codic law list|apply|history|validate|explain` | laws |
 | `codic policy [show|validate]` | authority and budget |

@@ -188,10 +188,16 @@ def t_blockers_needs_planning(tmp):
     import importlib
     blk = importlib.import_module("codic.blockers")
     obj_mod = importlib.import_module("codic.objectives")
-    out = blk.compute(c.state(), capacity=c.capacity, policy=c.policy,
-                      laws_list=laws.load(f.laws_dir),
-                      objectives_declared=obj_mod.load(f.objectives_path))
-    assert any(b["kind"] == "needs_planning" for b in out), out
+    st = c.state()
+    declared = obj_mod.load(f.objectives_path)
+    human = blk.compute(st, capacity=c.capacity, policy=c.policy,
+                        laws_list=laws.load(f.laws_dir),
+                        objectives_declared=declared)
+    assert not human, f"planner-resolvable exhaustion is not a human decision: {human}"
+    ops = blk.operational(st, capacity=c.capacity, policy=c.policy,
+                          laws_list=laws.load(f.laws_dir),
+                          objectives_declared=declared)
+    assert any(o["kind"] == "planning_pending" for o in ops), ops
 
 
 if __name__ == "__main__":
@@ -203,7 +209,7 @@ if __name__ == "__main__":
         ("proposal amend invalidates verdict", t_propose_amend_invalidates),
         ("planning trigger loop guard", t_needs_planning_loop_guard),
         ("not exhausted while work exists", t_not_exhausted_when_work),
-        ("blockers report needs_planning", t_blockers_needs_planning),
+        ("planner exhaustion is operational, not human", t_blockers_needs_planning),
     ]:
         check(name, fn)
     print()

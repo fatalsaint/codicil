@@ -1,97 +1,237 @@
-"""codic.blockers — the specific things that genuinely need a maintainer.
+"""codic.blockers — operational status vs actionable human decisions.
 
-Derived from durable state, never from a guess, and deduplicated by
-(kind, subject) so the same problem is not reported twice. Ordinary waits
-(concurrency full, dependency not done, resource held by an active worker) are
-NOT blockers — the fleet resolves those itself. A blocker is raised only when
-progress requires a decision or authority the fleet cannot grant itself:
-a quarantine, an exhausted repair budget, work with no authorized model, a
-quarantined resource, or a stagnant objective.
+The controller resolves ordinary waits itself. A human decision is raised only
+when progress needs authority, a judgment, or external repair that the
+controller, planner, integrator or an authorized fallback cannot supply.
+
+`compute()` returns actionable human decisions only. `operational()` returns
+conditions the fleet is already expected to resolve, such as a pending planner
+trigger. Both are derived from durable state; decisions are additionally
+journaled by `sync()` with a stable id, creation time, severity, affected
+objects, evidence and resolution actions.
+
+Do not add a condition here merely because it is visible in state. If a planner
+will run for the same exhaustion signature, or corrective integrator work is
+already active, it is operational, not a human ask.
 """
 from __future__ import annotations
 
+import json
+
 from . import laws, model, objectives, planning
+from .fs import sha256_bytes
+
+HUMAN = "human"
+
+
+def _digest(kind: str, subject: str, seed) -> str:
+    blob = json.dumps({"kind": kind, "subject": subject, "seed": seed},
+                      sort_keys=True, separators=(",", ":"))
+    h = sha256_bytes(blob.encode())
+    return f"dec-{kind}-{h[:10]}"
+
+
+def _condition(kind: str, subject: str, severity: str, reason: str,
+               *, tickets=None, resources=None, evidence=None, actions=None,
+               seed=None) -> dict:
+    did = _digest(kind, subject, seed if seed is not None else subject)
+    acts = list(actions or [])
+    return {
+        "id": did, "kind": kind, "severity": severity,
+        "subject": subject, "reason": reason, "detail": reason,
+        "tickets": [str(t) for t in (tickets or [])],
+        "resources": [str(r) for r in (resources or [])],
+        "evidence": dict(evidence or {}),
+        "actions": acts,
+        "action": (acts[0].get("command") or acts[0].get("label", "")) if acts else "",
+        "created_at": "", "generation": 0,
+    }
+
+
+def _attach_created(state, d: dict) -> dict:
+    rec = state.decisions.get(d["id"])
+    if rec is not None and rec.get("status") == "open":
+        d["created_at"] = rec.get("opened_at", "")
+        d["generation"] = int(rec.get("generation", 0))
+        d["acked_at"] = rec.get("acked_at", "")
+        d["ack_action"] = rec.get("ack_action", "")
+    return d
+
+
+def _planner_pending(state, report) -> tuple[bool, str]:
+    """True when exhaustion is new for this signature, so the runner/planner
+    will act without a human. A prior trigger means a planner was already
+    invoked and did not resolve the state."""
+    if not planning.exhausted(state, report):
+        return False, ""
+    sig = planning.trigger_signature(state, report)
+    return (sig != state.plan_sig), sig
+
+
+def operational(state, *, capacity, policy, laws_list, objectives_declared) -> list[dict]:
+    out: list[dict] = []
+    report = objectives.report(state, objectives_declared)
+    pending, sig = _planner_pending(state, report)
+    if pending:
+        out.append(_condition(
+            "planning_pending", "fleet", "info",
+            "objectives are unmet with no claimable and no active work; "
+            "the planner trigger is not yet acknowledged",
+            evidence={"signature": sig},
+            actions=[{"label": "planner runs automatically; acknowledge with "
+                               "'codic plan trigger' only after manual planning",
+                      "command": "codic plan trigger"}],
+            seed=sig))
+    return [_attach_created(state, d) for d in out]
 
 
 def compute(state, *, capacity, policy, laws_list, objectives_declared) -> list[dict]:
+    """Actionable human decisions only, deduplicated by stable id."""
     out: list[dict] = []
+    report = objectives.report(state, objectives_declared)
+    pending, _sig = _planner_pending(state, report)
 
     cap = laws.max_attempts(laws_list)
     for t in sorted(state.tickets.values(), key=lambda x: int(x.id) if x.id.isdigit() else 0):
         if t.quarantined:
-            out.append({"kind": "quarantine", "subject": f"ticket {t.id}",
-                        "detail": "external ownership is uncertain; the ticket is fenced",
-                        "action": f"codic resume {t.id} after resolving the worker"})
+            out.append(_condition(
+                "quarantine", f"ticket {t.id}", "critical",
+                "external ownership is uncertain; the ticket is fenced",
+                tickets=[t.id],
+                evidence={"reason": "quarantine", "lease_epoch": t.lease_epoch,
+                          "status": t.status},
+                actions=[{"label": "resolve the worker, then clear quarantine",
+                          "command": f"codic resume {t.id}"}],
+                seed={"lease_epoch": t.lease_epoch}))
         if cap is not None and t.repairs >= cap and t.status == "proposed":
-            out.append({"kind": "repair_limit", "subject": f"ticket {t.id}",
-                        "detail": f"{t.repairs} unsuccessful repairs at the max_attempts "
-                                  f"limit of {cap}; further attempts fail closed",
-                        "action": f"amend the contract, requeue with new evidence, or "
-                                  f"raise the max_attempts law for ticket {t.id}"})
+            out.append(_condition(
+                "repair_limit", f"ticket {t.id}", "high",
+                f"{t.repairs} unsuccessful repairs at max_attempts={cap}; "
+                f"further attempts fail closed",
+                tickets=[t.id],
+                evidence={"repairs": t.repairs, "max_attempts": cap,
+                          "last_findings": t.findings[-3:]},
+                actions=[{"label": "amend or requeue with new evidence",
+                          "command": f"codic amend {t.id} ..."},
+                         {"label": "raise the repair law", "command": "codic law apply ..."}],
+                seed={"repairs": t.repairs, "cap": cap}))
         if capacity.enabled and model.is_ready(state, t):
             usable = [m for m in capacity.role_models(t.role) if capacity.model_usable(m)]
             if usable and all(not policy.authorize_spend(capacity.model_cost(m))[0]
                               for m in usable):
-                out.append({"kind": "authority", "subject": f"ticket {t.id}",
-                            "detail": f"role {t.role!r} has only metered/unknown models and "
-                                      f"no standing spend authority",
-                            "action": "grant spend authority in policy.toml or assign a "
-                                      "free model to the role"})
+                out.append(_condition(
+                    "authority", f"ticket {t.id}", "high",
+                    f"role {t.role!r} has only metered/unknown models and no "
+                    f"standing spend authority",
+                    tickets=[t.id],
+                    evidence={"role": t.role, "models": usable,
+                              "costs": {m: capacity.model_cost(m) for m in usable}},
+                    actions=[{"label": "grant spend authority or assign a free model",
+                              "command": "codic policy"}],
+                    seed={"role": t.role, "models": sorted(usable)}))
 
     for name in sorted(state.resource_ledger):
         e = state.resource_ledger[name]
         if e.get("phase") == "quarantined":
-            out.append({"kind": "resource_quarantine", "subject": f"resource {name}",
-                        "detail": e.get("reason", "") or "restoration could not be verified",
-                        "action": f"codic resource resume {name} after checking the device"})
+            out.append(_condition(
+                "resource_quarantine", f"resource {name}", "critical",
+                e.get("reason", "") or "restoration could not be verified",
+                resources=[name],
+                evidence={"phase": e.get("phase"), "reason": e.get("reason", ""),
+                          "deadline": e.get("deadline", "")},
+                actions=[{"label": "check the device, then verified resume",
+                          "command": f"codic resource resume {name}"}],
+                seed={"reason": e.get("reason", ""),
+                      "deadline": e.get("deadline", "")}))
 
-    report = objectives.report(state, objectives_declared)
     for p in report:
         if p["gated"] and not p["met"]:
             if p["attempts"] >= p["max_attempts"]:
-                out.append({"kind": "acceptance_exhausted",
-                            "subject": f"objective {p['id']}",
-                            "detail": f"{p['attempts']} acceptance attempts at "
-                                      f"max_attempts={p['max_attempts']}",
-                            "action": f"review gate evidence and amend the acceptance "
-                                      f"criteria or add corrective work for objective {p['id']}"})
-            elif (p["gate"] and p["gate"]["status"] == "cancelled"
-                  and not p["gate"].get("stale")):
-                out.append({"kind": "acceptance_failed",
-                            "subject": f"objective {p['id']}",
-                            "detail": p["blocked_reason"] or "acceptance gate rejected",
-                            "action": f"add corrective tickets for objective {p['id']}, "
-                                      f"then let the controller open a new gate"})
-        if (p["stagnant"] and not (p["gated"] and p["gate"]
-                                   and p["gate"]["status"] == "cancelled")):
-            out.append({"kind": "objective_stagnation", "subject": f"objective {p['id']}",
-                        "detail": f"{p['remaining']} of {p['total']} tickets remain with no "
-                                  f"active or eligible work (blocked/held/missing)",
-                        "action": f"unblock, amend or replan the tickets of objective {p['id']}"})
+                out.append(_condition(
+                    "acceptance_exhausted", f"objective {p['id']}", "high",
+                    f"{p['attempts']} acceptance attempts at "
+                    f"max_attempts={p['max_attempts']}",
+                    tickets=[p["gate"]["id"]] if p.get("gate") else [],
+                    evidence={"gate": p.get("gate"), "acceptance": p.get("acceptance")},
+                    actions=[{"label": "review evidence; amend criteria or add work",
+                              "command": f"codic objectives"}],
+                    seed={"gate": (p.get("gate") or {}).get("id"),
+                          "scope": (p.get("gate") or {}).get("scope_digest")}))
+            elif (p.get("gate") and p["gate"]["status"] == "cancelled"
+                  and not p["gate"].get("stale") and p["all_done"]
+                  and not p["active"] and not p["eligible"] and not pending):
+                out.append(_condition(
+                    "acceptance_failed", f"objective {p['id']}", "high",
+                    p["blocked_reason"] or "acceptance gate rejected",
+                    tickets=[p["gate"]["id"]],
+                    evidence={"gate": p["gate"], "acceptance": p.get("acceptance")},
+                    actions=[{"label": "add corrective tickets or amend criteria",
+                              "command": f"codic objectives"}],
+                    seed={"gate": p["gate"]["id"],
+                          "scope": p["gate"].get("scope_digest")}))
+        if (p["stagnant"] and p["deps_met"]
+                and not (p["gated"] and p["gate"]
+                         and p["gate"]["status"] == "cancelled")
+                and not pending):
+            out.append(_condition(
+                "objective_stagnation", f"objective {p['id']}", "warning",
+                f"{p['remaining']} of {p['total']} tickets remain with no active "
+                f"or eligible work (blocked/held/missing)",
+                tickets=list(p.get("outstanding") or p.get("missing") or []),
+                evidence={"objective": p["id"], "remaining": p["remaining"],
+                          "missing": p.get("missing"), "gate": p.get("gate")},
+                actions=[{"label": "unblock, amend or replan the objective",
+                          "command": "codic plan apply --file proposals.json"}],
+                seed={"objective": p["id"], "remaining": p["remaining"],
+                      "missing": sorted(p.get("missing") or [])}))
+
     if (not any(o.kind == "project" and o.acceptance for o in objectives_declared)
             and any(t.status == "done" for t in state.tickets.values())):
-        out.append({"kind": "project_acceptance_missing", "subject": "project",
-                    "detail": "tickets are done but no project objective declares "
-                              "independent acceptance against the SPEC",
-                    "action": "add a [[objective]] kind=\"project\" with acceptance "
-                              "commands and deps on the milestones"})
+        out.append(_condition(
+            "project_acceptance_missing", "project", "high",
+            "tickets are done but no project objective declares independent "
+            "acceptance against the SPEC",
+            tickets=sorted(t.id for t in state.tickets.values()
+                           if t.status == "done"),
+            evidence={"done_tickets": sorted(
+                t.id for t in state.tickets.values() if t.status == "done")},
+            actions=[{"label": "declare a project objective with SPEC acceptance",
+                      "command": "edit objectives.toml"}],
+            seed="project"))
 
-    # genuine exhaustion with no prior trigger for this exact state: a planner
-    # is warranted. A prior identical trigger means we already asked (loop guard).
-    if planning.exhausted(state, report):
-        sig = planning.trigger_signature(state, report)
-        if sig != state.plan_sig:
-            out.append({"kind": "needs_planning", "subject": "fleet",
-                        "detail": "objectives are unmet with no claimable and no active work",
-                        "action": "invoke a planner (codic plan apply) or add work; "
-                                  "codic plan trigger to acknowledge this state"})
-
-    # dedup by (kind, subject), keeping the first occurrence
-    seen: set[tuple] = set()
+    seen: set[str] = set()
     deduped: list[dict] = []
-    for b in out:
-        key = (b["kind"], b["subject"])
-        if key not in seen:
-            seen.add(key)
-            deduped.append(b)
+    for d in out:
+        if d["id"] in seen:
+            continue
+        seen.add(d["id"])
+        deduped.append(_attach_created(state, d))
     return deduped
+
+
+def sync(controller, decisions: list[dict], *, actor) -> list[str]:
+    """Journal newly opened decisions and resolve open ones that cleared.
+    Returns the decision ids opened in this pass. Idempotent across restarts."""
+    from .controller import Rejection
+    state = controller.state()
+    live = {d["id"]: d for d in decisions}
+    opened: list[str] = []
+    for did, d in live.items():
+        rec = state.decisions.get(did)
+        if rec is not None and rec.get("status") == "open":
+            continue
+        gen = int(rec.get("generation", 0)) + 1 if rec is not None else 1
+        try:
+            controller.decision_open(f"decision-open-{did}-g{gen}", d, actor=actor)
+            opened.append(did)
+        except Rejection:
+            continue
+    for did, rec in list(state.decisions.items()):
+        if rec.get("status") == "open" and did not in live:
+            try:
+                controller.decision_resolve(
+                    f"decision-resolve-{did}-g{rec.get('generation', 1)}", did,
+                    resolution="condition cleared", actor=actor)
+            except Rejection:
+                pass
+    return opened

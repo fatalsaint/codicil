@@ -116,7 +116,8 @@ an old acceptance.
 A rejection cancels the gate and the integrator proposes corrective tickets
 through the normal proposal/authority path. The controller does not recreate a
 failed gate for the same scope; planning fires once with the failure evidence
-and `codic blockers` reports `acceptance_failed`. A new gate opens only after
+and, after a planner trigger has already been attempted, `codic blockers`
+reports `acceptance_failed`. A new gate opens only after
 corrective work changes the scope. `max_attempts` bounds repeated failures.
 Acceptance gate tickets are not amendable and cannot be created by proposals;
 the controller owns them.
@@ -206,34 +207,69 @@ codic resource drain gpu0 --op-id D1     # suspend admission
 codic resource resume gpu0 --op-id R1    # lift a drain; verify a quarantine
 ```
 
-## Recovery and blockers
+## Human decisions, operational state and notifications
 
-`codic doctor` reconciles leases and reports projection drift plus a recovery
-picture: blockers, objectives, `needs_planning`, and quarantined resources.
+`codic doctor` reconciles leases and reports projection drift plus the recovery
+picture: human decisions, operational state, objectives, `needs_planning`, and
+quarantined resources.
 
 ```
 codic doctor
-codic blockers        # specific, deduplicated asks that need a maintainer
-codic decisions       # alias for blockers (indexed)
-codic decide N        # safe mechanical resolution; else prints the action
+codic blockers        # actionable human decisions only
+codic decisions       # journal new/cleared decisions, then list live ones
+codic decide <id>     # act on one decision; legacy list index still accepted
 ```
 
-Escalation is pull-based. The runner does not page a human; blockers are
-derived from durable state, so they survive restarts and disappear when the
-condition is resolved. `codic blockers` exits non-zero when any exist. Each
-blocker carries `kind`, `subject`, `detail` and an `action`.
+Operational conditions are not human decisions. If the fleet has a planner
+trigger pending for the current exhaustion signature, or corrective integrator
+work is still active, the condition is reported as `operational` in `doctor`
+and does not page a human. `blockers` contains only what the controller,
+planner, integrator or an authorized fallback cannot resolve.
 
-Blockers are only things the fleet cannot resolve itself: a ticket or resource
-quarantine, an exhausted repair or acceptance budget, work with no authorized
-model, a failed acceptance gate, an objective with no active work, a missing
-project acceptance gate, or genuine planning exhaustion. Ordinary waits
-(concurrency, dependencies, held resources) are not blockers.
+Decisions are journaled when first observed and resolved when the condition
+clears, so they survive restarts. Each has:
 
-`codic decide N` only acts on the two safe mechanical cases: it starts verified
-resource restoration, or clears a ticket quarantine so the ticket can be
-reconciled. Every other decision prints the exact operator action. Maintainer
-verbs remain explicit: `codic amend`, `requeue`, `hold`, `resume`, `cancel`,
-`law apply`, `policy`, `plan apply|trigger`, and `resource resume`.
+- stable `id` (`dec-<kind>-<digest>`), not a list position;
+- `severity` (`critical`, `high`, `warning`, `info`);
+- `created_at`, `generation`, `subject`, `reason`;
+- `tickets`, `resources`, `evidence` and available `actions`;
+- `acked_at`/`ack_action` when an operator invokes `codic decide`.
+
+`codic decide <id>` only acts mechanically on a resource quarantine (start
+verified restore) or a ticket quarantine (clear it, requeue if needed). Every
+other decision is acknowledged and prints the exact operator action. Underlying
+maintainer actions (`resume`, `requeue`, `amend`, `policy`, `law apply`,
+`resource resume`, `plan apply`) are normal journal events.
+
+### Optional notification hook
+
+Configure a command in `capacity.toml`:
+
+```toml
+[notifications]
+command = "notify-send codic"
+timeout_secs = 30
+```
+
+The runner sends new human decisions, critical resource incidents and project
+completion as one JSON object on the command's stdin:
+
+```json
+{"event": "decision", "decision": {"id": "dec-quarantine-...", "severity": "critical", "reason": "...", "actions": [...]}}
+{"event": "resource_incident", "decision": {...}}
+{"event": "project_completion", "objective": "project", "gate": "gate-project-1", "commit": "<sha>"}
+```
+
+Delivery is detached and bounded; a missing, failing or timed-out command never
+blocks or fails the fleet. A durable notification intent is written before launch, so the same
+event is not sent twice across restart. This is at-most-once: a crash after the
+intent may lose one notification, never duplicate it. There is no daemon,
+external service or provider-specific integration.
+
+Unrelated work continues while a human decision remains open.
+
+Maintainer verbs remain explicit: `codic amend`, `requeue`, `hold`, `resume`,
+`cancel`, `law apply`, `policy`, `plan apply|trigger`, and `resource resume`.
 
 ## Migration (V1 → V2)
 

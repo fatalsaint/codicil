@@ -956,6 +956,55 @@ class Controller:
         return self._transact(op_id, "plan.trigger", None, actor, build)
 
     # -- policy / fleet ----------------------------------------------------
+    # -- human decisions / notifications ----------------------------------
+    def decision_open(self, op_id, decision, *, actor) -> Outcome:
+        did = str(decision.get("id") or "")
+        if not did:
+            raise Rejection("a decision needs a stable id")
+        def build(state: model.State):
+            rec = state.decisions.get(did)
+            if rec is not None and rec.get("status") == "open":
+                raise Rejection(f"decision {did} is already open")
+            gen = int(rec.get("generation", 0)) + 1 if rec is not None else 1
+            payload = {
+                "id": did, "kind": str(decision.get("kind", "")),
+                "severity": str(decision.get("severity", "warning")),
+                "subject": str(decision.get("subject", "")),
+                "reason": str(decision.get("reason") or decision.get("detail") or ""),
+                "tickets": list(decision.get("tickets", [])),
+                "resources": list(decision.get("resources", [])),
+                "evidence": decision.get("evidence", {}),
+                "actions": list(decision.get("actions", [])),
+                "generation": gen}
+            return payload, {"id": did, "generation": gen}
+        return self._transact(op_id, "decision.open", None, actor, build)
+
+    def decision_ack(self, op_id, decision_id, *, action, actor) -> Outcome:
+        def build(state: model.State):
+            rec = state.decisions.get(str(decision_id))
+            if rec is None or rec.get("status") != "open":
+                raise Rejection(f"decision {decision_id} is not open")
+            return ({"id": str(decision_id), "action": str(action)},
+                    {"id": str(decision_id), "acknowledged": True})
+        return self._transact(op_id, "decision.ack", None, actor, build)
+
+    def decision_resolve(self, op_id, decision_id, *, resolution, actor) -> Outcome:
+        def build(state: model.State):
+            rec = state.decisions.get(str(decision_id))
+            if rec is None or rec.get("status") != "open":
+                raise Rejection(f"decision {decision_id} is not open")
+            return ({"id": str(decision_id), "resolution": str(resolution)},
+                    {"id": str(decision_id), "resolved": True})
+        return self._transact(op_id, "decision.resolve", None, actor, build)
+
+    def notification_intent(self, op_id, key, *, kind, payload, actor) -> Outcome:
+        def build(state: model.State):
+            if str(key) in state.notifications:
+                raise Rejection(f"notification {key} already recorded")
+            return ({"key": str(key), "kind": str(kind), "payload": payload},
+                    {"key": str(key), "recorded": True})
+        return self._transact(op_id, "notification.intent", None, actor, build)
+
     def apply_law(self, op_id, *, law_rev, digest, actor, laws_summary=None) -> Outcome:
         def build(state: model.State):
             if int(law_rev) <= state.law_rev:

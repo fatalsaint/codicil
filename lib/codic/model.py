@@ -98,6 +98,8 @@ class State:
     law_rev: int = 0
     law_set: list = field(default_factory=list)   # last applied law summary (audit)
     plan_sig: str = ""                            # last planning trigger (loop guard)
+    decisions: dict = field(default_factory=dict)  # id -> journaled human decision
+    notifications: dict = field(default_factory=dict)  # key -> recorded intent
     admission: str = "running"
     seq: int = 0
     op_results: dict = field(default_factory=dict)  # op_id -> recorded result
@@ -509,6 +511,33 @@ def apply(state: State, ev: Event) -> State:
         e["drain_by"] = ""
         e["drain_reason"] = ""
         e["drain_auto"] = False
+    elif ev.type == "decision.open":
+        state.decisions[p["id"]] = {
+            "id": p["id"], "kind": p["kind"], "severity": p["severity"],
+            "subject": p["subject"], "reason": p["reason"],
+            "tickets": list(p.get("tickets", [])),
+            "resources": list(p.get("resources", [])),
+            "evidence": p.get("evidence", {}),
+            "actions": list(p.get("actions", [])),
+            "generation": int(p.get("generation", 1)),
+            "status": "open", "created_at": at, "opened_at": at,
+            "resolved_at": "",
+            "resolution": "", "acked_at": "", "ack_action": ""}
+    elif ev.type == "decision.ack":
+        rec = state.decisions.get(p["id"])
+        if rec is not None:
+            rec["acked_at"] = at
+            rec["ack_action"] = p["action"]
+    elif ev.type == "decision.resolve":
+        rec = state.decisions.get(p["id"])
+        if rec is not None:
+            rec["status"] = "resolved"
+            rec["resolved_at"] = at
+            rec["resolution"] = p["resolution"]
+    elif ev.type == "notification.intent":
+        state.notifications[p["key"]] = {
+            "key": p["key"], "kind": p["kind"], "payload": p["payload"],
+            "at": at}
     elif ev.type == "law.apply":
         state.law_rev = int(p["law_rev"])
         state.law_set = list(p.get("laws", []))

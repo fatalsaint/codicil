@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -32,11 +33,11 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import eligibility, objectives as obj_mod
+from . import blockers, eligibility, laws, objectives as obj_mod
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
-from .fs import now_utc
+from .fs import now_utc, sha256_bytes
 from .intents import Intents
 from .merge import MockMergeBackend
 from .reconciler import reconcile
@@ -101,6 +102,7 @@ class Runner:
         report["approved"] = self._dispatch_approvals()
         report["merged"] = self._merge()
         report["planned"] = self._plan()
+        report["decisions"] = self._sync_decisions()
         return report
 
     def run(self, *, interval: float = 1.0, max_ticks: int = 0) -> None:
@@ -917,6 +919,74 @@ class Runner:
                 worktree.remove(self.merge.repo, t.id, t.lease_epoch)
             except Exception:  # noqa: BLE001 - cleanup is best effort
                 pass
+
+    # -- human decisions and notifications --------------------------------
+    def _sync_decisions(self) -> list[str]:
+        """Journal new human decisions, resolve cleared ones, and notify the
+        configured hook. Operational conditions (e.g. a pending planner trigger)
+        are not human decisions and are not emitted."""
+        state = self.c.state()
+        declared = obj_mod.load(self.c.f.objectives_path)
+        human = blockers.compute(
+            state, capacity=self.c.capacity, policy=self.c.policy,
+            laws_list=laws.load(self.c.f.laws_dir),
+            objectives_declared=declared)
+        opened = blockers.sync(self.c, human, actor=CONT)
+        # Notify every open decision not yet delivered, not only those opened in
+        # this tick: the decision may predate a restart or the notification
+        # command. The intent key deduplicates across restarts.
+        for did, rec in self.c.state().decisions.items():
+            if rec.get("status") != "open":
+                continue
+            event = ("resource_incident"
+                     if rec.get("kind") == "resource_quarantine" else "decision")
+            self._notify(f"decision:{did}:g{rec.get('generation', 1)}", event,
+                         {"event": event, "decision": rec})
+        for obj in declared:
+            if obj.kind != "project":
+                continue
+            prog = next((p for p in obj_mod.report(self.c.state(), declared)
+                         if p["id"] == obj.id), None)
+            if not prog or not prog["met"] or not prog.get("gate"):
+                continue
+            gate = self.c.state().get(prog["gate"]["id"])
+            if gate is None or gate.status != "done" or not gate.commit:
+                continue
+            key = f"project-completion:{obj.id}:{gate.id}"
+            self._notify(key, "project_completion", {
+                "event": "project_completion", "objective": obj.id,
+                "gate": gate.id, "commit": gate.commit,
+                "scope_digest": gate.contract.get("scope_digest", ""),
+                "at": now_utc()})
+        return opened
+
+    def _notify(self, key: str, kind: str, payload: dict) -> bool:
+        """At-most-once, detached, bounded notification. A failure or timeout
+        is ignored; engineering work continues."""
+        command = str(self.c.capacity.notification_command or "")
+        if not command:
+            return False
+        state = self.c.state()
+        if key in state.notifications:
+            return False
+        path = self.c.f.state / "notifications" / f"{sha256_bytes(key.encode())[:16]}.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, sort_keys=True) + "\n")
+        except OSError:
+            return False
+        try:
+            self.c.notification_intent(f"notify-{sha256_bytes(key.encode())[:16]}",
+                                       key, kind=kind, payload=payload, actor=CONT)
+        except Rejection:
+            return False
+        try:
+            hook = f"{command} < {shlex.quote(str(path))}"
+            self.sup.launch(f"notify-{sha256_bytes(key.encode())[:16]}", [hook],
+                            timeout=int(self.c.capacity.notification_timeout or 30))
+            return True
+        except Exception:  # noqa: BLE001 - notifications never break engineering
+            return False
 
     def _plan(self) -> list[str]:
         """Adaptive planning: launch the SAME temporary planner agent bootstrap

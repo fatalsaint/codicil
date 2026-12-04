@@ -655,36 +655,60 @@ def cmd_planner(f: Codic, a) -> int:
     return 0
 
 
+def _human_decisions(c: Controller) -> list[dict]:
+    from . import blockers, objectives as obj_mod
+    return blockers.compute(
+        c.state(), capacity=c.capacity, policy=c.policy,
+        laws_list=laws.load(c.f.laws_dir),
+        objectives_declared=obj_mod.load(c.f.objectives_path))
+
+
 def cmd_decisions(f: Codic, a) -> int:
-    return cmd_blockers(f, a)
+    """Journal new human decisions, resolve cleared ones, then list live ones."""
+    from . import blockers
+    c = Controller(f)
+    blockers.sync(c, _human_decisions(c), actor=MAINT)
+    print(json.dumps(_human_decisions(c), sort_keys=True))
+    return 0
 
 
 def cmd_decide(f: Codic, a) -> int:
-    """Resolve an exceptional decision by index (see `codic decisions`). Safe
-    mechanical resolutions act; others print the required operator action."""
-    from . import blockers, objectives as obj_mod
+    """Resolve one decision by stable id (legacy: list index). Safe mechanical
+    resolutions act; other decisions are acknowledged and print the action."""
+    from . import blockers
     c = Controller(f)
-    st = c.state()
-    bl = blockers.compute(st, capacity=c.capacity, policy=c.policy,
-                          laws_list=laws.load(f.laws_dir),
-                          objectives_declared=obj_mod.load(f.objectives_path))
-    if a.index < 0 or a.index >= len(bl):
-        print(f"no decision {a.index} (have {len(bl)})", file=sys.stderr)
+    human = _human_decisions(c)
+    blockers.sync(c, human, actor=MAINT)
+    human = _human_decisions(c)
+    target = str(getattr(a, "target", "") or "")
+    b = next((d for d in human if d["id"] == target), None)
+    if b is None and target.isdigit():
+        idx = int(target)
+        if 0 <= idx < len(human):
+            b = human[idx]
+    if b is None:
+        print(f"no decision {target!r} (have {len(human)})", file=sys.stderr)
         return 1
-    b = bl[a.index]
+    try:
+        c.decision_ack(f"decision-ack-{b['id']}-{_op(a)}", b["id"],
+                       action=b.get("action", ""), actor=MAINT)
+    except Rejection:
+        pass
     if b["kind"] == "resource_quarantine":
-        return _emit(c.resource_resume(_op(a), b["subject"].split(" ", 1)[1], actor=MAINT))
-    if b["kind"] == "quarantine":
-        tid = b["subject"].split(" ", 1)[1]
+        out = c.resource_resume(_op(a), b["resources"][0], actor=MAINT)
+    elif b["kind"] == "quarantine":
+        tid = b["tickets"][0]
         out = c.resume(_op(a), tid, actor=MAINT)
         t = c.state().get(tid)
         if t is not None and t.status == "implementing":
-            # The operator has resolved the uncertain worker; do not leave the
-            # ticket waiting for its old lease to expire.
-            return _emit(c.requeue(_op(a) + "-requeue", tid,
-                                   reason="quarantine resolved", actor=MAINT))
+            out = c.requeue(_op(a) + "-requeue", tid,
+                            reason="quarantine resolved", actor=MAINT)
+    else:
+        print(json.dumps({"decision": b, "action": b["action"]}, sort_keys=True))
+        out = None
+    blockers.sync(c, _human_decisions(c), actor=MAINT)
+    if out is not None:
         return _emit(out)
-    print(json.dumps({"decision": b, "action": b["action"]}, sort_keys=True))
     return 0
 
 
@@ -929,9 +953,13 @@ def cmd_doctor(f: Codic, a) -> int:
         print(f"journal unrecoverable: {e}", file=sys.stderr)
         return 1
     st = c.state()
+    declared = obj_mod.load(f.objectives_path)
     report["blockers"] = blockers.compute(
         st, capacity=c.capacity, policy=c.policy, laws_list=laws.load(f.laws_dir),
-        objectives_declared=obj_mod.load(f.objectives_path))
+        objectives_declared=declared)
+    report["operational"] = blockers.operational(
+        st, capacity=c.capacity, policy=c.policy, laws_list=laws.load(f.laws_dir),
+        objectives_declared=declared)
     report["objectives"] = obj_mod.report(st, obj_mod.load(f.objectives_path))
     report["needs_planning"], _ = c.needs_planning(st)
     report["resources_quarantined"] = sorted(
@@ -1109,7 +1137,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pn = sub.add_parser("planner"); pn.set_defaults(fn=cmd_planner)
     dcs = sub.add_parser("decisions"); dcs.set_defaults(fn=cmd_decisions)
-    dcd = sub.add_parser("decide"); mut(dcd); dcd.add_argument("index", type=int)
+    dcd = sub.add_parser("decide"); mut(dcd); dcd.add_argument("target")
     dcd.set_defaults(fn=cmd_decide)
     rnr = sub.add_parser("runner"); rnr.add_argument("action", choices=["status", "stop"])
     rnr.set_defaults(fn=cmd_runner)

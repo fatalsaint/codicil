@@ -84,6 +84,13 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "fleet.control":    {"admission": True},
     "plan.apply":       {"adds": True, "amends": True},
     "plan.trigger":     {"sig": True},
+    "decision.open":    {"id": True, "kind": True, "severity": True,
+                         "subject": True, "reason": True, "tickets": False,
+                         "resources": False, "evidence": False,
+                         "actions": False, "generation": True},
+    "decision.ack":     {"id": True, "action": True},
+    "decision.resolve": {"id": True, "resolution": True},
+    "notification.intent": {"key": True, "kind": True, "payload": True},
 }
 
 ACTOR_ROLES = ("maintainer", "controller", "implementer", "reviewer",

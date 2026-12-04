@@ -82,6 +82,8 @@ class Capacity:
     coding_agent_default: str = ""
     strict_family_separation: bool = True
     pairings: list = field(default_factory=list)
+    notification_command: str = ""
+    notification_timeout: int = 30
 
     @property
     def enabled(self) -> bool:
@@ -110,6 +112,11 @@ class Capacity:
         cap.strict_family_separation = bool(
             raw.get("policy", {}).get("strict_family_separation", True))
         cap.pairings = [dict(x) for x in raw.get("pairings", [])]
+        notif = raw.get("notifications", {})
+        cap.notification_command = str(notif.get("command", "") or "")
+        cap.notification_timeout = int(notif.get("timeout_secs", 30) or 30)
+        if cap.notification_timeout < 1:
+            raise CapacityError("notifications.timeout_secs must be >= 1")
         cap._validate()
         return cap
 
