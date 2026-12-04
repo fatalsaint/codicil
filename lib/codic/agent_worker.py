@@ -390,7 +390,8 @@ def run_worker() -> int:
     # bring the commit into the main repo so scope verification and the merge
     # backend can see it, then verify the changed paths in the clone.
     worktree.fetch_into(_repo(), wt, tid, int(epoch))
-    viol = worktree.verify_scope(wt, sha, list(t.get("files", [])))
+    viol = worktree.verify_scope(wt, sha,
+                                 list(t.get("write_scope") or t.get("files", [])))
     if viol:
         return _attempt_fail(tid, worker, epoch,
                              f"write-scope violation (outside ticket files): {viol}")
@@ -552,10 +553,18 @@ def _ticket_at(root, binp, tid: str) -> dict:
         return {}
 
 
-def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "") -> str:
+def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
+                     scope_cmd: str = "") -> str:
     tail = ("\n\nWhen you have finished, stop and leave the working tree as it "
             "is: the controller commits and submits this clone itself. Do not "
             "push, merge, or write outside this directory.")
+    if scope_cmd:
+        tail += ("\nIf the correct implementation needs files outside the "
+                 "declared write scope, request a write reservation first. It "
+                 "binds to your current lease, keeps this session and worktree "
+                 "alive, and does NOT amend the contract or cost a repair "
+                 "attempt; conflicts name the owning ticket instead of "
+                 "preempting. Run (replacing <path> and <n>):\n" + scope_cmd)
     if attempt_fail_cmd:
         tail += ("\nIf you cannot complete the ticket, run exactly this command, "
                  "replacing only the reason text, then stop:\n" + attempt_fail_cmd)
@@ -613,7 +622,9 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
     t = _ticket_at(root, binp, tid)
     # Cumulative scope: for a repair the diff against the commit's own parent
     # hides paths the rejected implementation introduced.
-    viol = worktree.verify_scope(clone, sha, list(t.get("files", [])), base=base)
+    viol = worktree.verify_scope(clone, sha,
+                                 list(t.get("write_scope") or t.get("files", [])),
+                                 base=base)
     if viol:
         # Work-product failure: the attempt violated its write scope.
         return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",

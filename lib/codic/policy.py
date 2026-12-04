@@ -55,6 +55,10 @@ class Policy:
     require_cap: bool = False
     currency: str = "USD"          # the only currency caps are expressed in
     caps: dict = field(default_factory=dict)
+    # write paths no dynamic scope reservation may ever grant (globs):
+    # requirements, policy, controller state, protected holdouts. An agent
+    # touching these requires an explicit maintainer amendment.
+    protected: list = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> "Policy":
@@ -114,6 +118,12 @@ class Policy:
                 # unknown/unreadable cost fails closed unless explicit
                 "allow_unknown": bool(cc.get("allow_unknown", False)),
             }
+        protected = []
+        for g in (raw.get("scope") or {}).get("protected", []) or []:
+            g = str(g).strip()
+            if not g or any(c in g for c in "\r\n"):
+                raise PolicyError("scope.protected entries must be non-empty globs")
+            protected.append(g)
         return cls(
             spend_classes=[str(x) for x in auth.get("spend_classes", [])],
             auto_amend=auto,
@@ -123,7 +133,24 @@ class Policy:
             require_cap=bool(budget.get("require_cap", False)),
             currency=currency.upper(),
             caps=caps,
+            protected=protected,
         )
+
+    # -- protected write paths --------------------------------------------
+    def is_protected(self, path: str) -> bool:
+        """Whether a write path falls under a protected glob. A directory
+        protected root also protects everything below it."""
+        p = str(path).strip().rstrip("/")
+        while p.startswith("./"):
+            p = p[2:]
+        for g in self.protected:
+            gg = str(g).strip().rstrip("/")
+            while gg.startswith("./"):
+                gg = gg[2:]
+            if fnmatch.fnmatch(p, gg) or p == gg \
+                    or p.startswith(gg.rstrip("/*") + "/"):
+                return True
+        return False
 
     # -- cap matching ------------------------------------------------------
     def caps_for(self, *, ticket: str = "", profile: str = "",

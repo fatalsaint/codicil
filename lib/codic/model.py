@@ -62,6 +62,11 @@ class Ticket:
     merge_commit: str | None = None
     lease_deadline: str = ""
     cap_locks: dict = field(default_factory=dict)  # cap name -> claim reservation
+    # dynamic write reservations granted during implementation (issue #138):
+    # lease-bound path patterns that extend the contract's initial estimate
+    # without amending the engineering contract. Effective write scope is
+    # contract.files + res_paths.
+    res_paths: list = field(default_factory=list)
     quarantined: bool = False
     gate_ok: bool = False                  # deterministic acceptance evidence passed
     acceptance_epoch: int = 0              # lease epoch the evidence applies to
@@ -78,6 +83,8 @@ class Ticket:
             "question": self.contract.get("question", ""),
             "acceptance": self.contract.get("acceptance", ""),
             "files": list(self.contract.get("files", [])),
+            "reservations": list(self.res_paths),
+            "write_scope": effective_scope(self),
             "priority": self.priority, "priority_class": self.priority_class,
             "profile": self.profile, "profile_effective": effective_profile(self),
             "escalations": self.escalations,
@@ -138,6 +145,18 @@ def is_ready(state: State, t: Ticket) -> bool:
 
 def is_blocked(state: State, t: Ticket) -> bool:
     return t.status == "proposed" and not t.held and not deps_done(state, t)
+
+
+def effective_scope(t: Ticket) -> list[str]:
+    """The write scope in force: the contract's declared file estimate plus
+    dynamic reservations granted during the assignment. Verification and
+    contention checks use this; the engineering contract itself never changes
+    (issue #138)."""
+    out = [str(x) for x in t.contract.get("files", [])]
+    for x in t.res_paths:
+        if str(x) not in out:
+            out.append(str(x))
+    return out
 
 
 def effective_profile(t: Ticket, default: str = "standard") -> str:
@@ -526,6 +545,15 @@ def apply(state: State, ev: Event) -> State:
         else:
             _release(state, t, restored=False)
         t.resources = []
+        t.updated_at = at
+    elif ev.type == "ticket.scope_grant":
+        t = state.tickets[str(ev.ticket)]
+        cur = list(t.res_paths)
+        for x in p.get("add", []):
+            if str(x) not in cur:
+                cur.append(str(x))
+        drops = {str(x) for x in p.get("drop", [])}
+        t.res_paths = [x for x in cur if x not in drops]
         t.updated_at = at
     elif ev.type == "budget.spend":
         budgets.spend(state.budgets, str(p["key"]), float(p.get("usd", 0)),

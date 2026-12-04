@@ -40,6 +40,7 @@ def _ticket_md(t: model.Ticket, cap: Capacity, effective: int) -> str:
               "profile", "profile_effective", "escalations",
               "escalation_reason",
               "status", "held", "lease_epoch", "leased_to", "attempts",
+              "reservations",
               "contract_digest", "commit", "evidence", "pinned_contract",
               "pinned_law", "created_at", "updated_at"):
         lines.append(f"{k}: {json.dumps(fm[k])}")

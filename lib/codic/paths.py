@@ -240,6 +240,11 @@ POLICY_TEMPLATE = """\
 # window = "assignment"            # assignment | ticket | day
 # on_exhaustion = "stop"           # stop | quarantine | refuse
 # allow_unknown = false            # unreadable cost fails closed
+#
+# [scope]
+# protected = ["policy.toml", "capacity.toml", "objectives.toml",
+#              ".codic/**"]        # globs no dynamic write reservation
+#                                  # may grant; maintainer amendment only
 """
 
 OBJECTIVES_TEMPLATE = """\

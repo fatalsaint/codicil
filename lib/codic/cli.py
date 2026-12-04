@@ -151,6 +151,45 @@ def cmd_submit(f: Codic, a) -> int:
                           actor={"role": a.role, "id": a.worker}))
 
 
+def cmd_scope(f: Codic, a) -> int:
+    from . import model, planning
+    c = Controller(f)
+    if a.action == "show":
+        t = c.state().get(a.id)
+        if t is None:
+            print(json.dumps({"error": f"no ticket {a.id}"}))
+            return 2
+        out = {"ticket": t.id, "status": t.status,
+               "initial": list(t.contract.get("files", [])),
+               "granted": list(t.res_paths),
+               "write_scope": model.effective_scope(t),
+               "lease_epoch": t.lease_epoch, "leased_to": t.leased_to}
+        if a.check:
+            state = c.state()
+            hit = planning.reservation_conflict(state, a.check, exclude=t.id)
+            checks = {}
+            for p in a.check:
+                if c.policy.is_protected(p):
+                    checks[p] = "protected: maintainer amendment required"
+                elif any(planning.patterns_overlap(p, h)
+                         for h in model.effective_scope(t)):
+                    checks[p] = "already held by this ticket"
+                elif hit and any(r == p for r, _ in hit[1]):
+                    checks[p] = {"blocked_by": hit[0],
+                                 "held": [h for r, h in hit[1] if r == p]}
+                else:
+                    checks[p] = "free"
+            out["check"] = checks
+        print(json.dumps(out, sort_keys=True))
+        return 0
+    if a.action == "request":
+        return _emit(c.scope_request(
+            _op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
+            add=a.add, drop=a.drop,
+            actor={"role": a.role, "id": a.worker}))
+    return 2
+
+
 def cmd_attempt_fail(f: Codic, a) -> int:
     c = Controller(f)
     return _emit(c.attempt_fail(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
@@ -363,6 +402,7 @@ def cmd_status(f: Codic, a) -> int:
         {"id": t.id, "status": t.status,
          "orphaned": (t.status == "implementing"
                       and f"{t.id}|e{t.lease_epoch}" in orph),
+         "reservations": list(t.res_paths),
          "declared": t.priority,
          "declared_class": (t.priority_class
                             or c.capacity.priority_class_name(t.priority)),
@@ -1098,6 +1138,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="work-product failure (eligible for profile escalation); "
                          "infra/provider/quota failures must not set this")
     af.add_argument("--role", default="implementer"); af.set_defaults(fn=cmd_attempt_fail)
+
+    sc = sub.add_parser("scope")
+    sc.add_argument("action", choices=["show", "request"])
+    sc.add_argument("id")
+    sc.add_argument("--add", action="append", default=[])
+    sc.add_argument("--drop", action="append", default=[])
+    sc.add_argument("--check", action="append", default=[])
+    sc.add_argument("--worker", default="")
+    sc.add_argument("--epoch", type=int, default=0)
+    sc.add_argument("--role", default="implementer")
+    mut(sc); sc.set_defaults(fn=cmd_scope)
 
     hb = sub.add_parser("heartbeat"); mut(hb)
     hb.add_argument("id"); hb.add_argument("--worker", required=True)
