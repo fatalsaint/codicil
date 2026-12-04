@@ -228,6 +228,18 @@ POLICY_TEMPLATE = """\
 # [budget]
 # metered = "deny"                 # deny | allow
 # cap_claims = 0                   # 0 = uncapped
+# require_cap = false              # true: metered work refuses unless an
+#                                  #      open cap matches (default deny)
+# currency = "USD"                 # the only supported cap currency
+# [budget.caps.t24_glm]            # bounded, auditable, revocable spend
+# ticket = "24"                    # optional: only this ticket
+# profile = "glm_24"               # optional: only this execution profile
+# models = ["glm_plan"]            # optional: only these models
+# limit_usd = 5.00                 # monetary ceiling (and/or limit_tokens)
+# limit_tokens = 2000000           # secondary ceiling where tokens are reliable
+# window = "assignment"            # assignment | ticket | day
+# on_exhaustion = "stop"           # stop | quarantine | refuse
+# allow_unknown = false            # unreadable cost fails closed
 """
 
 OBJECTIVES_TEMPLATE = """\

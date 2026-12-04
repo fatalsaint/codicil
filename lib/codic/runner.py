@@ -162,6 +162,7 @@ class Runner:
         report["scheduled"] = self._schedule()
         report["acceptance_run"] = self._acceptance_execution()
         report["resources"] = self._resources()
+        report["budgets"] = self._budgets()
         report["reviewed"] = self._dispatch_reviews()
         report["approved"] = self._dispatch_approvals()
         report["merged"] = self._merge()
@@ -1641,6 +1642,79 @@ sys.exit(0 if ok else 1)
             env["CODIC_MODEL"] = model or ""
         env.update(ticket_extra)
         return env
+
+    def _budgets(self) -> list[str]:
+        """Spend-cap enforcement (SPEC M4): record actual usage from the
+        harness against the claim's cap instances, and when an instance is
+        exhausted apply the cap's on_exhaustion action - stop the agent and
+        fence the attempt (optionally quarantining the ticket), or refuse
+        further admission only. Never silently one completion more."""
+        from . import costing, worktree
+        state = self.c.state()
+        if not state.budgets:
+            return []
+        acts: list[str] = []
+        for t in list(state.tickets.values()):
+            if t.status != "implementing" or not getattr(t, "cap_locks", {}):
+                continue
+            clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
+            cost = costing.for_directory(clone)
+            for cname, lk in dict(t.cap_locks).items():
+                key = str(lk.get("key", ""))
+                e = state.budgets.get(key)
+                if e is None:
+                    continue
+                if cost is not None:
+                    du = cost["usd"] - float(e.get("reported_usd", 0.0))
+                    dt = cost["tokens"] - int(e.get("reported_tokens", 0))
+                    if du > 1e-9 or dt > 0:
+                        # deterministic op id over the observed totals: a
+                        # retry of the same observation dedupes, never
+                        # double-counts.
+                        op = (f"bspend-{key}-{round(cost['usd'], 6)}-{cost['tokens']}")
+                        try:
+                            self.c.budget_spend(
+                                op, key, usd=max(0.0, du), tokens=max(0, dt),
+                                report_usd=cost["usd"],
+                                report_tokens=cost["tokens"],
+                                note="session cost", actor=CONT)
+                            acts.append(f"spend:{cname}")
+                            state = self.c.state()
+                            e = state.budgets.get(key)
+                        except Rejection:
+                            pass
+                if e and e.get("exhausted"):
+                    action = str(lk.get("on_exhaustion", "stop"))
+                    if action == "refuse":
+                        continue    # block the next admission; do not stop
+                    acts.append(f"cap-{action}:{cname}")
+                    if self.execution == "real" and self.agents is not None \
+                            and t.session:
+                        try:
+                            self.agents.stop(t.session)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        self.c.attempt_fail(
+                            f"af-cap-{t.id}-{t.lease_epoch}", t.id,
+                            worker=t.leased_to or f"w-{_slug(t.id)}",
+                            lease_epoch=t.lease_epoch,
+                            reason=f"spend cap {cname} exhausted: "
+                                   f"{e.get('spent_usd', 0)} USD / "
+                                   f"{e.get('spent_tokens', 0)} tokens",
+                            actor=CONT)
+                    except Rejection:
+                        pass
+                    if action == "quarantine":
+                        try:
+                            self.c.quarantine(f"qn-cap-{t.id}-{t.lease_epoch}",
+                                              t.id,
+                                              reason=f"spend cap {cname} exhausted; "
+                                                     "maintainer must verify and resume",
+                                              actor=CONT)
+                        except Rejection:
+                            pass
+        return acts
 
     def _launch(self, session: str, cmd: list[str], env: dict) -> bool:
         launch = getattr(self.backend, "launch", None)

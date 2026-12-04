@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from . import contracts, resources
+from . import budgets, contracts, resources
 from .events import Event
 
 # Lifecycle stages (stored). `held` is an orthogonal flag; `blocked` and
@@ -61,6 +61,7 @@ class Ticket:
     review: dict = field(default_factory=dict)   # accepted review binding
     merge_commit: str | None = None
     lease_deadline: str = ""
+    cap_locks: dict = field(default_factory=dict)  # cap name -> claim reservation
     quarantined: bool = False
     gate_ok: bool = False                  # deterministic acceptance evidence passed
     acceptance_epoch: int = 0              # lease epoch the evidence applies to
@@ -111,6 +112,7 @@ class State:
     tickets: dict = field(default_factory=dict)   # id -> Ticket
     reservations: dict = field(default_factory=dict)  # session -> slot record
     resource_ledger: dict = field(default_factory=dict)  # resource -> lifecycle
+    budgets: dict = field(default_factory=dict)  # cap instance key -> spend ledger
     law_rev: int = 0
     law_set: list = field(default_factory=list)   # last applied law summary (audit)
     plan_sig: str = ""                            # last planning trigger (loop guard)
@@ -186,6 +188,11 @@ def _release(state: "State", t: "Ticket", *, restored: bool = False) -> None:
                     e["sup"] = None
                     e["deadline"] = ""
         t.session = ""
+    # cap reservations follow the claim lifecycle exactly: when the
+    # assignment ends by any transition, its reservations free.
+    if getattr(t, "cap_locks", None):
+        budgets.release(state.budgets, t.cap_locks)
+        t.cap_locks = {}
 
 
 def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
@@ -257,6 +264,9 @@ def apply(state: State, ev: Event) -> State:
         t.impl_family = p.get("family", "") or ""
         t.impl_model = p.get("model")
         t.session = p.get("session", "")
+        t.cap_locks = dict(p.get("cap_locks") or {})
+        if t.cap_locks:
+            budgets.reserve(state.budgets, t.cap_locks, t.id)
         for name in p.get("drains", []) or []:
             resources.mark_drained(state.resource_ledger, name,
                                    by=str(t.id), reason=p.get("drain_reason")
@@ -517,6 +527,10 @@ def apply(state: State, ev: Event) -> State:
             _release(state, t, restored=False)
         t.resources = []
         t.updated_at = at
+    elif ev.type == "budget.spend":
+        budgets.spend(state.budgets, str(p["key"]), float(p.get("usd", 0)),
+                      int(p.get("tokens", 0)),
+                      p.get("report_usd"), p.get("report_tokens"))
     elif ev.type == "resource.acquire":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["phase"] = resources.ACQUIRING
