@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -426,6 +427,63 @@ def cmd_admission(f: Codic, a) -> int:
     return cmd_fleet(f, _map_admission(a))
 
 
+def _plan_native(f: Codic, c: Controller, specs: list[Path]) -> dict:
+    """Run the planning agent as a named, visible Herdr agent (OMP/opencode)
+    with its model passed on the CLI, then read the JSON plan it writes."""
+    from . import agent_worker
+    from .harness import HerdrAgents
+    cap = c.capacity
+    model = agent_worker._planner_model(cap)
+    kind = cap.agent_kind(model)
+    if not cap.agent_model(model):
+        raise SystemExit("planner has no agent_model")
+    spec_text = "\n\n".join(Path(p).read_text() for p in specs if Path(p).exists())
+    roles = sorted(cap.roles.keys())
+    prompt = agent_worker._build_planner_prompt(spec_text, roles)
+    prompt += ("\n\nWrite the fenced JSON block to a file named "
+               "bootstrap-plan.json in the current directory, then print "
+               "CODIC_PLAN_DONE on its own line.")
+    base = f.root / "state" / "planner" / f"boot-{uuid.uuid4().hex[:8]}"
+    base.mkdir(parents=True, exist_ok=True)
+    for p in specs:
+        shutil.copy2(p, base / Path(p).name)
+    h = HerdrAgents(session=str(cap.harness.get("herdr_session", "") or ""),
+                    workspace=str(cap.harness.get("workspace", "") or "codic"))
+    name = "planner-boot"
+    h.start(name, kind, str(base),
+            args=agent_worker.native_agent_args(cap, model))
+    data: dict = {}
+    try:
+        h.prompt(name, prompt)
+        if cap.coding_agent(kind).get("submit_enter"):
+            try:
+                h.press_enter(name)
+            except Exception:  # noqa: BLE001
+                pass
+        deadline = time.time() + int(os.environ.get("CODIC_PLAN_TIMEOUT", "900"))
+        while time.time() < deadline:
+            path = base / "bootstrap-plan.json"
+            if path.exists():
+                data = agent_worker.extract_json(path.read_text())
+                if data.get("add") or data.get("amend"):
+                    break
+            a = h.get(name) or {}
+            if a.get("agent_status") in ("exited", "stopped"):
+                break
+            time.sleep(2)
+        if not data:
+            try:
+                data = agent_worker.extract_json(h.read(name, 400))
+            except Exception:  # noqa: BLE001
+                data = {}
+    finally:
+        h.stop(name)
+    if not data:
+        raise SystemExit(f"planner agent produced no JSON proposals (cwd={base})")
+    shutil.rmtree(base, ignore_errors=True)
+    return data
+
+
 def cmd_boot(f: Codic, a) -> int:
     """Bootstrap from SPEC.md via a temporary planning agent, then launch the
     autonomous runner in the background (detached, with a pidfile and log)."""
@@ -440,9 +498,18 @@ def cmd_boot(f: Codic, a) -> int:
     if not specs:
         print("boot: no SPEC.md found (pass --from)", file=sys.stderr)
         return 2
+    backend = getattr(a, "backend", "") or str(c.capacity.harness.get("backend", ""))
+    if backend not in ("mock", "herdr", "none"):
+        print("boot: no backend; pass --backend or set [harness].backend", file=sys.stderr)
+        return 2
+    if backend == "herdr" and not c.capacity.real_agent_ready():
+        print("boot: herdr requires a configured real coding agent; refusing mock fallback",
+              file=sys.stderr)
+        return 2
     try:
         _agent_env(f)
-        data = plan_from_spec(specs, f.repo)
+        data = (_plan_native(f, c, specs) if backend == "herdr"
+                else plan_from_spec(specs, f.repo))
     except SystemExit as e:
         print(f"boot: {e}", file=sys.stderr)
         return 2
@@ -454,14 +521,6 @@ def cmd_boot(f: Codic, a) -> int:
         print(json.dumps({"booted": False, "reason": str(e)}, sort_keys=True))
     if getattr(a, "no_run", False):
         return 0
-    backend = getattr(a, "backend", "") or str(c.capacity.harness.get("backend", ""))
-    if backend not in ("mock", "herdr", "none"):
-        print("boot: no backend; pass --backend or set [harness].backend", file=sys.stderr)
-        return 2
-    if backend == "herdr" and not c.capacity.real_agent_ready():
-        print("boot: herdr requires a configured real coding agent; refusing mock fallback",
-              file=sys.stderr)
-        return 2
     binp = (os.environ.get("CODIC_BIN") or shutil.which("codic")
             or str(Path(sys.argv[0]).resolve()))
     f.runner_log_path.parent.mkdir(parents=True, exist_ok=True)

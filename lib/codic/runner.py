@@ -203,9 +203,12 @@ class Runner:
                 clone = worktree.ensure(self.c.f.repo, t.id, epoch, self.target)
                 self._write_agent_model(clone, model)
                 kind = cap.agent_kind(model)
-                self.agents.start(agent, kind, str(clone))
+                self.agents.start(agent, kind, str(clone),
+                                  args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.implement_prompt(
                     t.id, t.projection(), self._laws_text()))
+                if cap.coding_agent(kind).get("submit_enter"):
+                    self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001
                 try:
                     self.c.attempt_fail(f"af-{t.id}-{attempt}", t.id, worker=f"w-{slug}",
@@ -254,9 +257,12 @@ class Runner:
             diff = subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
                                   capture_output=True, text=True).stdout
             try:
-                self.agents.start(agent, cap.agent_kind(model), str(reviewdir))
+                self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
+                                  args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.review_prompt(
                     t.id, t.projection(), t.commit, diff, self._laws_text()))
+                if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
+                    self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
                 worktree.cleanup(reviewdir)
                 try:
@@ -308,9 +314,12 @@ class Runner:
             diff = subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
                                   capture_output=True, text=True).stdout
             try:
-                self.agents.start(agent, cap.agent_kind(model), str(reviewdir))
+                self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
+                                  args=agent_worker.native_agent_args(cap, model))
                 self.agents.prompt(agent, agent_worker.approve_prompt(
                     t.id, t.projection(), t.commit, diff, self._laws_text()))
+                if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
+                    self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
                 worktree.cleanup(reviewdir)
                 try:
@@ -346,14 +355,29 @@ class Runner:
             epoch = int(intent.get("lease_epoch") or 0)
             tid = str(intent.get("ticket") or "")
             clone = intent.get("cwd") or ""
+            marker = (Path(clone) / ".codic") if clone else None
             if kind == "worker":
-                if status != "done" and agent_worker.DONE not in text:
+                done = (marker / "DONE") if marker else None
+                if status != "done" and not (done and done.exists()):
                     continue
+                if done and done.exists():
+                    try:
+                        text = done.read_text()
+                    except OSError:
+                        pass
                 agent_worker.finalize_implement(
                     self.c.f.root, self.c.f.repo, self.bin, tid, epoch,
                     f"w-{_slug(tid)}", model, clone)
             elif kind == "review":
-                if status != "done" and "DECISION:" not in text.upper():
+                dec = (marker / "decision") if marker else None
+                if dec and dec.exists():
+                    try:
+                        text = dec.read_text()
+                    except OSError:
+                        pass
+                elif status != "done":
+                    continue
+                if "DECISION:" not in text.upper():
                     continue
                 agent_worker.finalize_review(self.c.f.root, self.bin, tid,
                                              env.get("commit", ""), f"r-{_slug(tid)}",
@@ -363,7 +387,15 @@ class Runner:
                 except Rejection:
                     pass
             else:
-                if status != "done" and "DECISION:" not in text.upper():
+                dec = (marker / "decision") if marker else None
+                if dec and dec.exists():
+                    try:
+                        text = dec.read_text()
+                    except OSError:
+                        pass
+                elif status != "done":
+                    continue
+                if "DECISION:" not in text.upper():
                     continue
                 agent_worker.finalize_approve(self.c.f.root, self.bin, tid,
                                               env.get("commit", ""), f"a-{_slug(tid)}",

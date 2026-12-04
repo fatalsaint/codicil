@@ -104,6 +104,23 @@ def _agent_argv(cap: Capacity, model: str, prompt: str) -> list[str]:
     return argv
 
 
+def native_agent_args(cap: Capacity, model: str) -> list[str]:
+    """Arguments for an interactive Herdr agent when the agent takes its model
+    on the command line (e.g. omp). Empty for agents that only read a project
+    config file (e.g. the opencode TUI)."""
+    kind = cap.agent_kind(model)
+    spec = cap.coding_agent(kind)
+    real = cap.agent_model(model)
+    if not real or not spec.get("cli_model"):
+        return []
+    args: list[str] = []
+    flag = str(spec.get("model_flag", "") or "")
+    if flag:
+        args += [flag, real]
+    args += [str(a) for a in spec.get("extra_args", []) or []]
+    return args
+
+
 def _run_agent(cap: Capacity, model: str, prompt: str, cwd: Path) -> tuple[int, str, str]:
     argv = _agent_argv(cap, model, prompt)
     # opencode resolves the project directory from the inherited PWD, not the
@@ -370,15 +387,25 @@ def _ticket_at(root, binp, tid: str) -> dict:
 
 
 def implement_prompt(tid: str, t: dict, laws: str) -> str:
-    return _build_impl_prompt(tid, t, laws) + f"\n\nWhen you have finished, print {DONE} on its own line."
+    return (_build_impl_prompt(tid, t, laws) +
+            "\n\nWhen you have finished, create the file `.codic/DONE` in the "
+            "current working directory (create the directory if needed) and stop.")
 
 
 def review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
-    return _build_review_prompt(tid, t, commit, diff, laws)
+    return (_build_review_prompt(tid, t, commit, diff, laws) +
+            "\n\nWrite your decision to the file `.codic/decision` in the "
+            "current working directory. The file must start with exactly "
+            "'DECISION: accept' or 'DECISION: reject', followed by findings, "
+            "then stop.")
 
 
 def approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str) -> str:
-    return _build_approve_prompt(tid, t, commit, diff, laws)
+    return (_build_approve_prompt(tid, t, commit, diff, laws) +
+            "\n\nWrite your decision to the file `.codic/decision` in the "
+            "current working directory. The file must start with exactly "
+            "'DECISION: accept' or 'DECISION: reject', followed by findings, "
+            "then stop.")
 
 
 def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone) -> int:

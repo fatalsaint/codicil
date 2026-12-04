@@ -135,6 +135,12 @@ class HerdrAgents:
         validate_name(name)
         self._json(["agent", "prompt", name, text], timeout=60)
 
+    def press_enter(self, name: str) -> None:
+        """Some TUIs (omp) receive the prompt text but not the final newline
+        from `agent prompt`; send Enter explicitly to start the turn."""
+        validate_name(name)
+        self._json(["agent", "send-keys", name, "Enter"], timeout=30)
+
     def read(self, name: str, lines: int = 200) -> str:
         cp = self._run(["agent", "read", name, "--source", "recent-unwrapped",
                         "--lines", str(lines)], timeout=30)
