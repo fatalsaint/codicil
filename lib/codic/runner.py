@@ -34,7 +34,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import blockers, eligibility, fs, laws, objectives as obj_mod, worktree
+from . import blockers, eligibility, fs, laws, model, objectives as obj_mod, worktree
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -701,7 +701,11 @@ sys.exit(0 if ok else 1)
                 self.agents.prompt(agent, agent_worker.implement_prompt(
                     t.id, t.projection(), self._laws_text(),
                     attempt_fail_cmd=self._submission_command(
-                        "worker", t, name=f"w-{slug}", epoch=epoch)))
+                        "worker", t, name=f"w-{slug}", epoch=epoch),
+                    scope_cmd=(f"{sys.executable} {self.bin} --codic "
+                               f"{self.c.f.root} scope request {t.id} "
+                               f"--worker w-{slug} --epoch {epoch} "
+                               f"--add <path> --op-id scope-{t.id}-<n>")))
                 if cap.coding_agent(kind).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001
@@ -1586,7 +1590,8 @@ sys.exit(0 if ok else 1)
             pass
 
     def _scope_violation(self, t) -> list[str]:
-        """Changed paths in the commit outside the ticket's declared scope. Only
+        """Changed paths in the commit outside the ticket's authorized scope
+        (contract files plus granted reservations). Only
         real Git integration can verify this; the mock backend returns none."""
         from .merge import GitMergeBackend
         from . import worktree
@@ -1595,7 +1600,7 @@ sys.exit(0 if ok else 1)
         if not isinstance(self.merge, GitMergeBackend):
             return []
         return worktree.verify_scope(self.merge.repo, t.commit,
-                                     list(t.contract.get("files", [])),
+                                     model.effective_scope(t),
                                      base=self.target)
 
     def _cleanup_worktree(self, t) -> None:

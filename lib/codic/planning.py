@@ -18,12 +18,14 @@ explicitly supported coordination policy).
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 
-from . import eligibility
+from . import eligibility, model
 from .fs import sha256_bytes
 
 ACTIVE = ("implementing", "review_ready", "approval_ready", "merge_ready", "merging")
+_GLOB_CHARS = set("*?[]")
 
 
 def exhausted(state, objectives_report) -> bool:
@@ -72,4 +74,44 @@ def write_conflict(state, files, exclude=None):
         overlap = want & set(t.contract.get("files", []))
         if overlap:
             return t.id, sorted(overlap)
+    return None
+
+
+def patterns_overlap(a: str, b: str) -> bool:
+    """Whether two write-scope patterns can authorize the same path. Covers
+    exact equality, glob-vs-concrete in both directions (fnmatch `*` spans
+    path separators), and a glob-free directory root against anything below
+    it. Deterministic; no path IO."""
+    def norm(s):
+        s = str(s).strip().rstrip("/")
+        while s.startswith("./"):
+            s = s[2:]
+        return s
+    a, b = norm(a), norm(b)
+    if not a or not b:
+        return False
+    if a == b or fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
+        return True
+    if not _GLOB_CHARS.intersection(a) and b.startswith(a + "/"):
+        return True
+    if not _GLOB_CHARS.intersection(b) and a.startswith(b + "/"):
+        return True
+    return False
+
+
+def reservation_conflict(state, patterns, exclude=None):
+    """Return (ticket_id, [(requested, held_pattern), ...]) if any requested
+    pattern overlaps the effective write scope (declared files + granted
+    reservations) of an open ticket other than `exclude`. Pending-integration
+    work (review/merge states) keeps ownership; done/cancelled releases."""
+    for t in state.tickets.values():
+        if exclude is not None and t.id == str(exclude):
+            continue
+        if t.status in ("done", "cancelled"):
+            continue
+        held = model.effective_scope(t)
+        hits = [(p, h) for p in patterns or [] for h in held
+                if patterns_overlap(p, h)]
+        if hits:
+            return t.id, hits
     return None

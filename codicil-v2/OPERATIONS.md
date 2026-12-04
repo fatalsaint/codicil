@@ -50,6 +50,34 @@ Run the fleet: `codic run --max-workers 3 --interval 1.0`. The runner is a
 foreground loop, not a daemon; stop it any time. Restart reconciles from the
 journal and never double-launches or leaks capacity.
 
+### Write reservations
+
+The ticket contract's file list is a planning estimate, not an ownership
+ceiling. Engineering boundaries (question, acceptance, protected paths) are
+immutable without amendment; *write ownership* is a lease-bound reservation
+the active assignment can grow deterministically.
+
+```
+codic scope request 1 --worker w1 --epoch 1 --add src/kernels/mod.rs \
+     --op scope-1-1                  # granted: journal event, session keeps running
+codic scope show 1                   # initial, granted, effective scope
+codic scope show 1 --check src/b.rs  # free | blocked_by ticket | protected
+codic scope request 1 --worker w1 --epoch 1 --drop src/b.rs --op scope-1-2
+```
+
+A grant requires a valid, unfenced lease; adds are rejected if protected
+(`[scope].protected` in `policy.toml` — amendment territory), already covered
+by the ticket's own scope, or overlapping the effective scope (declared files
+**plus** granted reservations) of any open ticket — pending-integration work
+keeps ownership until merged or cancelled. The rejection names the blocking
+ticket; conflicts never preempt, never force a restart, and never consume a
+repair attempt — an unresolved conflict is an operational dependency. A grant
+touches neither the contract, its digest, nor the lease, so completed review
+and approval stay valid. Drops release dynamically granted paths (freeing them
+for other tickets); contract files are amended, never dropped. Submission and
+merge verify the complete ticket delta against the effective scope, and
+reservations reconstruct exactly from the journal after a restart.
+
 ## Worker completion and agent lifecycle
 
 With the Herdr backend, agents never write marker files and chat output is

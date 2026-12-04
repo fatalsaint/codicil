@@ -36,6 +36,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "budget.spend":     {"key": True, "usd": True, "tokens": True,
                          "report_usd": False, "report_tokens": False,
                          "note": False},
+    "ticket.scope_grant": {"worker": True, "lease_epoch": True, "add": True,
+                           "drop": False},
     "ticket.window_complete": {"worker": True, "lease_epoch": True, "commit": True,
                                "evidence": True, "drains": False},
     "ticket.window_fail": {"worker": True, "lease_epoch": True, "reason": True,

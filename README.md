@@ -386,6 +386,7 @@ only if its class is granted and the budget allows.
 | `budget.cap_claims` | int | `0` = uncapped | Maximum concurrent metered claims when allowed. |
 | `budget.require_cap` | bool | `false` | Metered claims refuse unless a `[budget.caps.*]` entry matches (default deny). |
 | `budget.currency` | `USD` | `USD` | The only supported cap currency. |
+| `scope.protected` | list of globs | `[]` | Write paths no dynamic reservation may grant (requirements, policy, controller state). Expanding into them requires a maintainer amendment. |
 
 `[budget.caps.<name>]` entries are bounded, revocable spend authorizations.
 A claim reserves the selected model's `est_usd` against the matching window

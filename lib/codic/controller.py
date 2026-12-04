@@ -412,6 +412,71 @@ class Controller:
             return payload, result
         return self._transact(op_id, "attempt.fail", str(tid), actor, build)
 
+    # -- dynamic write-scope reservations (SPEC 6, issue #138) -------------
+    def scope_request(self, op_id, tid, *, worker, lease_epoch, add=None,
+                      drop=None, actor) -> Outcome:
+        """Grow or shrink the write reservations of the ACTIVE assignment
+        without touching the engineering contract. The declared file scope is
+        a planning estimate; ownership is a lease-bound reservation. Grants
+        are deterministic: a valid unfenced lease, protected paths never
+        granted (amendment instead), and no overlap with the effective scope
+        of any open ticket - a conflict names the blocking ticket, never
+        preempts it, and consumes no repair attempt. The session, worktree,
+        lease, contract and contract digest are untouched by a grant. Drops
+        only release dynamically granted paths; contract files are amended,
+        never dropped."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if t.quarantined:
+                raise Rejection(f"ticket {tid} is quarantined; write ownership "
+                                "cannot change until a maintainer resolves it")
+            def norm(ps):
+                out = []
+                for p in (ps or []):
+                    p = str(p).strip().rstrip("/")
+                    while p.startswith("./"):
+                        p = p[2:]
+                    if p:
+                        out.append(p)
+                return out
+            adds, drops = norm(add), norm(drop)
+            if not adds and not drops:
+                raise Rejection("scope request must add or drop at least one path")
+            for p in adds:
+                if p == ".." or p.startswith("../") or p.startswith("/"):
+                    raise Rejection(f"path {p!r} escapes the repository")
+                if self.policy.is_protected(p):
+                    raise Rejection(f"path {p!r} is a protected write path; "
+                                    "requires an explicit maintainer amendment")
+            held = model.effective_scope(t)
+            for p in adds:
+                if any(planning.patterns_overlap(p, h) for h in held):
+                    raise Rejection(f"path {p!r} is already within ticket "
+                                    f"{tid}'s write scope")
+            for p in drops:
+                if p not in [str(x) for x in t.res_paths]:
+                    raise Rejection(f"cannot drop {p!r}: not a dynamic "
+                                    "reservation (contract files are amended, "
+                                    "never dropped)")
+            hit = planning.reservation_conflict(state, adds, exclude=tid)
+            if hit:
+                oid, pairs = hit
+                detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])
+                raise Rejection(f"scope conflict: {detail} held by ticket "
+                                f"{oid}; that assignment keeps ownership. "
+                                "Continue work outside the conflict or ask "
+                                "the maintainer to resequence")
+            cur = [str(x) for x in t.res_paths]
+            after = [x for x in cur if x not in drops]
+            after += [p for p in adds if p not in cur and p not in drops]
+            final = [str(x) for x in t.contract.get("files", [])]
+            final += [x for x in after if x not in final]
+            payload = {"worker": worker, "lease_epoch": int(lease_epoch),
+                       "add": adds, "drop": drops}
+            return payload, {"ticket": str(tid), "granted": adds,
+                             "dropped": drops, "write_scope": final}
+        return self._transact(op_id, "ticket.scope_grant", str(tid), actor, build)
+
     # -- worker lifecycle: heartbeat / checkpoint -------------------------
     def heartbeat(self, op_id, tid, *, worker, lease_epoch, actor) -> Outcome:
         """Extend the lease deadline for the current epoch. A stale worker
