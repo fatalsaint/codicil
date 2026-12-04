@@ -69,12 +69,14 @@ def cmd_ticket_add(f: Codic, a) -> int:
                               resources=a.resource or [],
                               kind=getattr(a, "kind", "") or "",
                               workload=getattr(a, "workload", "") or "",
-                              workload_timeout=getattr(a, "workload_timeout", 0) or 0))
+                              workload_timeout=getattr(a, "workload_timeout", 0) or 0,
+                              profile=getattr(a, "profile", None)))
 
 
 def cmd_ticket_amend(f: Codic, a) -> int:
     c = Controller(f)
     q, acc, files, deps, prio = a.question, a.accept, a.file, a.blocked_by, a.priority
+    prof = getattr(a, "profile", None)
     af = getattr(a, "amend_file", "")
     if af:
         data = _parse_amend_doc(Path(af).read_text())
@@ -83,12 +85,19 @@ def cmd_ticket_amend(f: Codic, a) -> int:
         files = data.get("files", files)
         deps = data.get("deps", deps)
         prio = data.get("priority", prio)
+        prof = data.get("profile", prof)
     return _emit(c.amend_ticket(_op(a), a.id, question=q, acceptance=acc,
                                 files=files, deps=deps, priority=prio, actor=MAINT,
                                 resources=(a.resource if a.resource else None),
                                 kind=getattr(a, "kind", None),
                                 workload=getattr(a, "workload", None),
-                                workload_timeout=getattr(a, "workload_timeout", None)))
+                                workload_timeout=getattr(a, "workload_timeout", None),
+                                profile=prof))
+
+
+def cmd_ticket_profile(f: Codic, a) -> int:
+    return _emit(Controller(f).set_profile(_op(a), a.id, profile=a.profile,
+                                           actor=MAINT))
 
 
 def cmd_ticket_priority(f: Codic, a) -> int:
@@ -108,6 +117,9 @@ def cmd_ticket_show(f: Codic, a) -> int:
     effective = eligibility.effective_priority(state, t.id)
     out["effective_priority"] = effective
     out["effective_priority_class"] = c.capacity.priority_class_name(effective)
+    out["profile"] = t.profile or c.capacity.profile_default
+    out["profile_effective"] = model.effective_profile(
+        t, c.capacity.profile_default)
     print(json.dumps(out, sort_keys=True, indent=1))
     return 0
 
@@ -142,7 +154,8 @@ def cmd_submit(f: Codic, a) -> int:
 def cmd_attempt_fail(f: Codic, a) -> int:
     c = Controller(f)
     return _emit(c.attempt_fail(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
-                                reason=a.reason, actor={"role": a.role, "id": a.worker}))
+                                reason=a.reason, actor={"role": a.role, "id": a.worker},
+                                substantive=getattr(a, "substantive", False)))
 
 
 def cmd_heartbeat(f: Codic, a) -> int:
@@ -351,7 +364,11 @@ def cmd_status(f: Codic, a) -> int:
                             or c.capacity.priority_class_name(t.priority)),
          "effective": memo.get(t.id, t.priority),
          "effective_class": c.capacity.priority_class_name(
-             memo.get(t.id, t.priority))}
+             memo.get(t.id, t.priority)),
+         "profile": t.profile or c.capacity.profile_default,
+         "profile_effective": model.effective_profile(
+             t, c.capacity.profile_default),
+         "escalations": t.escalations}
         for t in ordered
     ]
     print(json.dumps({
@@ -360,6 +377,10 @@ def cmd_status(f: Codic, a) -> int:
         "priorities": {"default": c.capacity.priority_default,
                        "classes": c.capacity.priority_classes,
                        "tickets": tickets},
+        "profiles": {"default": c.capacity.profile_default,
+                     "configured": {n: {s: v for s, v in p.items() if v}
+                                    for n, p in c.capacity.profiles.items()},
+                     "max_escalations": c.capacity.max_escalations},
     }, sort_keys=True))
     return 0
 
@@ -993,6 +1014,8 @@ def build_parser() -> argparse.ArgumentParser:
     ta.add_argument("--blocked-by", action="append")
     ta.add_argument("--priority", default=None,
                     help="priority class name or integer (default: normal)")
+    ta.add_argument("--profile", default=None,
+                    help="execution profile name (default: profile.default)")
     ta.add_argument("--resource", action="append", help="required managed resource")
     ta.add_argument("--kind", default="", help="validation for a supervised window")
     ta.add_argument("--workload", default="", help="validation workload command")
@@ -1007,10 +1030,15 @@ def build_parser() -> argparse.ArgumentParser:
     tam.add_argument("--amend-file", dest="amend_file", default="")
     tam.add_argument("--priority", default=None,
                      help="priority class name or integer")
+    tam.add_argument("--profile", default=None,
+                     help="execution profile name")
     tam.set_defaults(fn=cmd_ticket_amend)
     tp = t.add_parser("priority"); mut(tp)
     tp.add_argument("id"); tp.add_argument("priority")
     tp.set_defaults(fn=cmd_ticket_priority)
+    tp2 = t.add_parser("profile"); mut(tp2)
+    tp2.add_argument("id"); tp2.add_argument("profile")
+    tp2.set_defaults(fn=cmd_ticket_profile)
     tpr = t.add_parser("prioritize"); mut(tpr)
     tpr.add_argument("id"); tpr.add_argument("level")
     tpr.set_defaults(fn=cmd_ticket_prioritize)
@@ -1043,6 +1071,9 @@ def build_parser() -> argparse.ArgumentParser:
     af = sub.add_parser("attempt-fail"); mut(af)
     af.add_argument("id"); af.add_argument("--worker", required=True)
     af.add_argument("--epoch", type=int, required=True); af.add_argument("--reason", required=True)
+    af.add_argument("--substantive", action="store_true",
+                    help="work-product failure (eligible for profile escalation); "
+                         "infra/provider/quota failures must not set this")
     af.add_argument("--role", default="implementer"); af.set_defaults(fn=cmd_attempt_fail)
 
     hb = sub.add_parser("heartbeat"); mut(hb)

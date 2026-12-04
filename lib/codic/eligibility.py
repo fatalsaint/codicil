@@ -50,6 +50,28 @@ def check_deps(state: model.State, deps: list[str]) -> None:
             raise EligibilityError(f"unknown dependency {d}")
 
 
+# Execution profile stages by worker role. Roles with no stage (e.g. the
+# integrator judging acceptance gates) are never profile-restricted; a
+# profile that lists no models for a stage imposes no restriction.
+ROLE_STAGES = {"implementer": "implementation", "reviewer": "review",
+               "approver": "approval"}
+
+
+def stage_for_role(role: str) -> str:
+    return ROLE_STAGES.get(str(role or ""), "")
+
+
+def profile_models(cap, t, role: str) -> list[str] | None:
+    """The ticket's effective execution profile: ordered eligible models for
+    the role's stage (intersected with role configuration). None means
+    unrestricted: the role's own model list applies unchanged."""
+    stage = stage_for_role(role)
+    if not stage:
+        return None
+    prof = model.effective_profile(t, cap.profile_default)
+    return cap.profile_eligible(prof, stage, cap.role_models(role))
+
+
 def effective_priorities(state: model.State) -> dict[str, int]:
     """Return declared-or-inherited priority for every ticket.
 

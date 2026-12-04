@@ -193,6 +193,20 @@ CAPACITY_TEMPLATE = """\
 # high = 100
 # urgent = 1000
 #
+# [profile]                        # execution profiles: capability tiers per
+# default = "standard"             #   stage; independent of priority
+# max_escalations = 1              # bounded upgrades after substantive fails
+# [profile.classes.standard]       # stage list = eligible + preferred models;
+#                                  #   omit a stage to keep the role default
+# implementation = ["impl"]
+# review = ["rev"]
+# approval = ["app"]
+# escalate_to = "deep"             # optional; absent ends the chain
+# [profile.classes.deep]           # higher-capability tier for risky work
+# implementation = ["impl"]
+# review = ["rev"]
+# approval = ["app"]
+#
 # [notifications]
 # command = "notify-send codic"   # JSON event on stdin; detached, bounded
 # timeout_secs = 30

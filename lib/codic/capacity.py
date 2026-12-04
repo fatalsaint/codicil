@@ -8,7 +8,10 @@ runner and the controller:
       the first eligible model for a role that has capacity, a usable provider,
       satisfies spending authorization, and (for review/approval) whose model
       family differs from the given families. None means "hold" — do not run
-      non-independently or on an unauthorized paid model.
+      non-independently or on an unauthorized paid model. With `restrict` (an
+      execution profile) the restricted list replaces the role order and
+      bounds eligibility; no usable restricted model means hold, never a
+      downgrade outside the profile.
 
   admit(role, model, resources, usage)
       whether a new worker for (role, model) with these resources fits every
@@ -39,6 +42,15 @@ QUOTA_STATES = ("unknown", "available", "exhausted")
 DEFAULT_PRIORITY_CLASSES = {"low": -100, "normal": 0, "high": 100,
                             "urgent": 1000}
 DEFAULT_PRIORITY_CLASS = "normal"
+
+# Execution profiles (SPEC: task-specific model capability selection): named
+# maintainer-configured model eligibility AND preference lists per lifecycle
+# stage. Distinct from priority: priority orders eligible work, a profile
+# restricts which models may do the work. An empty stage list means "no
+# restriction beyond the role configuration". A profile never overrides
+# dependencies, independence, capacity, policy or spending authority.
+DEFAULT_PROFILE = "standard"
+PROFILE_STAGES = ("implementation", "review", "approval")
 
 
 class CapacityError(Exception):
@@ -96,6 +108,11 @@ class Capacity:
     priority_classes: dict = field(
         default_factory=lambda: dict(DEFAULT_PRIORITY_CLASSES))
     priority_default: str = DEFAULT_PRIORITY_CLASS
+    profiles: dict = field(
+        default_factory=lambda: {DEFAULT_PROFILE: {
+            "implementation": [], "review": [], "approval": [], "escalate_to": ""}})
+    profile_default: str = DEFAULT_PROFILE
+    max_escalations: int = 1
 
     @property
     def enabled(self) -> bool:
@@ -163,6 +180,61 @@ class Capacity:
                 f"priority.default must be {DEFAULT_PRIORITY_CLASS!r}")
         cap.priority_classes = parsed
         cap.priority_default = DEFAULT_PRIORITY_CLASS
+        prof = raw.get("profile", {})
+        if not isinstance(prof, dict):
+            raise CapacityError("[profile] must be a table")
+        pclasses = prof.get("classes")
+        profiles: dict[str, dict] = {}
+        if pclasses is None:
+            profiles = {DEFAULT_PROFILE: {"implementation": [], "review": [],
+                                          "approval": [], "escalate_to": ""}}
+        else:
+            if not isinstance(pclasses, dict) or not pclasses:
+                raise CapacityError("profile.classes must be a non-empty table")
+            for name, entry in pclasses.items():
+                key = str(name).strip()
+                if not key:
+                    raise CapacityError("profile name must not be empty")
+                if not isinstance(entry, dict):
+                    raise CapacityError(f"profile {key!r} must be a table")
+                item = {"implementation": [], "review": [], "approval": [],
+                        "escalate_to": ""}
+                for stage_key, stage_v in entry.items():
+                    stage_key = str(stage_key)
+                    if stage_key in PROFILE_STAGES:
+                        models_v = stage_v
+                        if isinstance(models_v, str):
+                            models_v = [models_v]
+                        if not isinstance(models_v, list) or any(
+                                not isinstance(m, str) or not m.strip()
+                                for m in models_v):
+                            raise CapacityError(
+                                f"profile {key!r}.{stage_key} must be a list "
+                                f"of model names")
+                        if len(set(models_v)) != len(models_v):
+                            raise CapacityError(
+                                f"profile {key!r}.{stage_key} repeats a model")
+                        item[stage_key] = [str(m) for m in models_v]
+                    elif stage_key == "escalate_to":
+                        item["escalate_to"] = str(stage_v or "").strip()
+                    else:
+                        raise CapacityError(
+                            f"profile {key!r} has unknown key {stage_key!r}; "
+                            f"expected {list(PROFILE_STAGES) + ['escalate_to']}")
+                profiles[key] = item
+        pdefault = str(prof.get("default", DEFAULT_PROFILE)).strip()
+        if pdefault not in profiles:
+            raise CapacityError(
+                f"profile.default {pdefault!r} is not a configured profile "
+                f"({sorted(profiles)})")
+        maxesc = prof.get("max_escalations", 1)
+        if isinstance(maxesc, bool) or not isinstance(maxesc, int):
+            raise CapacityError("profile.max_escalations must be an integer")
+        if maxesc < 0:
+            raise CapacityError("profile.max_escalations must be >= 0")
+        cap.profiles = profiles
+        cap.profile_default = pdefault
+        cap.max_escalations = int(maxesc)
         cap._validate()
         return cap
 
@@ -202,6 +274,46 @@ class Capacity:
                 return name
         return str(number)
 
+    # -- execution profiles -------------------------------------------------
+    def resolve_profile(self, value) -> str:
+        """Canonical profile name for a declared value (None/"" -> default).
+        Unknown names fail closed; there is no silent fallback."""
+        if value is None or not str(value).strip():
+            return self.profile_default
+        key = str(value).strip()
+        if key in self.profiles:
+            return key
+        matches = [n for n in self.profiles if n.lower() == key.lower()]
+        if len(matches) == 1:
+            return matches[0]
+        raise ValueError(
+            f"unknown execution profile {value!r}; configured profiles are "
+            f"{sorted(self.profiles)}")
+
+    def profile_stage(self, name, stage: str) -> list[str]:
+        """Ordered preference list for one stage; [] means unrestricted."""
+        if stage not in PROFILE_STAGES:
+            return []
+        return list(self.profiles.get(name or self.profile_default,
+                                      {}).get(stage, []))
+
+    def profile_eligible(self, name, stage: str,
+                         role_models: list[str]) -> list[str] | None:
+        """Ordered eligible models for (profile, stage) intersected with the
+        role's configured models (role eligibility is never widened). None
+        means the profile does not restrict this stage."""
+        listed = self.profile_stage(name, stage)
+        if not listed:
+            return None
+        allowed = set(role_models or [])
+        return [m for m in listed if m in allowed]
+
+    def profile_escalate(self, name) -> str:
+        """The profile a failed ticket escalates to, or "" when the profile
+        chain ends (escalation is opt-in per profile)."""
+        return str(self.profiles.get(name or self.profile_default,
+                                     {}).get("escalate_to", ""))
+
     def _validate(self) -> None:
         for role, rc in self.roles.items():
             for m in rc.get("models", []):
@@ -220,6 +332,16 @@ class Capacity:
                 raise CapacityError("pairing decision must be 'permitted' or 'prohibited'")
             if "actor" not in pr or "target" not in pr:
                 raise CapacityError("pairing needs 'actor' and 'target'")
+        for name, item in self.profiles.items():
+            for stage in PROFILE_STAGES:
+                for m in item.get(stage, []):
+                    if m not in self.models:
+                        raise CapacityError(
+                            f"profile {name} references unknown model {m!r}")
+            tgt = item.get("escalate_to", "")
+            if tgt and tgt not in self.profiles:
+                raise CapacityError(
+                    f"profile {name} escalates to unknown profile {tgt!r}")
 
     # -- model / provider eligibility -------------------------------------
     def family(self, model: str) -> str:
@@ -386,9 +508,16 @@ class Capacity:
 
     def select_model(self, role: str, usage: Usage,
                      differ_families: set[str] | None = None,
-                     ledger: dict | None = None) -> str | None:
+                     ledger: dict | None = None,
+                     restrict: list[str] | None = None) -> str | None:
+        """First eligible model for the role. `restrict` (an execution
+        profile's ordered eligible list) replaces the role's declaration
+        order as the preference AND bounds eligibility: when no restricted
+        model is usable, the answer is None (hold) — the ticket never
+        silently downgrades to a model outside its profile."""
         differ_families = differ_families or set()
-        for m in self.role_models(role):
+        order = self.role_models(role) if restrict is None else list(restrict)
+        for m in order:
             if not self.model_usable(m):
                 continue
             if ledger is not None and any(

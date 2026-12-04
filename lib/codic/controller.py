@@ -90,6 +90,31 @@ class Controller:
         except ValueError as e:
             raise Rejection(f"priority: {e}") from None
 
+    def _profile(self, value) -> str:
+        """Resolve an execution profile name before the transaction; an
+        unknown profile is a refusal, never an implicit default."""
+        try:
+            return self.capacity.resolve_profile(value)
+        except ValueError as e:
+            raise Rejection(f"profile: {e}") from None
+
+    def _escalation(self, t, cause: str, detail: str) -> dict | None:
+        """Bounded profile escalation for a SUBSTANTIVE failure: an
+        authoritative reject or a work-product attempt failure. Provider
+        errors, quota exhaustion and infrastructure failures never reach
+        this path — they produce no verdict and are recorded
+        non-substantive. Escalation is opt-in per profile (escalate_to) and
+        bounded per ticket by profile.max_escalations."""
+        cap = self.capacity
+        cur = model.effective_profile(t, cap.profile_default)
+        nxt = cap.profile_escalate(cur)
+        if not nxt or nxt not in cap.profiles:
+            return None
+        if t.escalations >= cap.max_escalations:
+            return None
+        return {"from": cur, "to": nxt, "cause": cause,
+                "reason": str(detail or "")[:300]}
+
     # -- transaction core --------------------------------------------------
     def _transact(self, op_id: str, etype: str, ticket: str | None,
                   actor: dict, build) -> Outcome:
@@ -114,7 +139,7 @@ class Controller:
                    resources=None, kind="", workload="",
                    workload_timeout=0, gate_for="", scope_digest="",
                    spec="", commands=None, attempt=0,
-                   acceptance_timeout=0) -> Outcome:
+                   acceptance_timeout=0, profile=None) -> Outcome:
         contract = {"question": question, "acceptance": acceptance,
                     "files": list(files), "role": role,
                     "resources": list(resources or []), "kind": str(kind or ""),
@@ -139,6 +164,7 @@ class Controller:
 
         def build(state: model.State):
             priority_value, priority_class = self._priority(priority)
+            prof_name = self._profile(profile)
             if str(tid) in state.tickets:
                 raise Rejection(f"ticket {tid} already exists")
             dep_ids = [str(d) for d in deps]
@@ -147,10 +173,11 @@ class Controller:
             payload = {"contract": contract, "deps": dep_ids,
                        "priority": priority_value,
                        "priority_class": priority_class,
+                       "profile": prof_name,
                        "role": role, "title": title, "objective": str(objective)}
             result = {"ticket": str(tid), "status": "proposed",
                       "contract_digest": digest, "priority": priority_value,
-                      "priority_class": priority_class}
+                      "priority_class": priority_class, "profile": prof_name}
             return payload, result
         return self._transact(op_id, "ticket.add", str(tid), actor, build)
 
@@ -202,12 +229,35 @@ class Controller:
             sel_model = model_id
             usage = usage_from(state) if self.capacity.enabled else None
             if self.capacity.enabled and (not is_window or is_acceptance):
+                # The ticket's execution profile bounds eligibility: an
+                # explicitly named model outside the profile is refused, and
+                # selection prefers within the profile and never reaches a
+                # model outside it. If no profile-eligible model is usable
+                # the claim holds; work waits rather than silently
+                # downgrading to an incapable model.
+                restricted = eligibility.profile_models(self.capacity, t, t.role)
+                prof_name = model.effective_profile(
+                    t, self.capacity.profile_default)
                 if sel_model is None:
                     sel_model = self.capacity.select_model(
-                        t.role, usage, ledger=state.resource_ledger)
+                        t.role, usage, ledger=state.resource_ledger,
+                        restrict=restricted)
                     if sel_model is None:
+                        if restricted is not None:
+                            raise Rejection(
+                                f"no eligible model with capacity for role "
+                                f"{t.role!r} under execution profile "
+                                f"{prof_name!r} (profile allows "
+                                f"{restricted or 'nothing'}; limits, provider "
+                                f"or spend refuse the rest)")
                         raise Rejection(f"no eligible model with capacity for role "
                                         f"{t.role!r} (limits, provider or spend)")
+                elif restricted is not None and sel_model not in restricted:
+                    raise Rejection(
+                        f"model {sel_model!r} is not eligible for ticket {tid} "
+                        f"under execution profile {prof_name!r} (eligible: "
+                        f"{restricted or 'none'}); refusing rather than "
+                        f"silently switching capability class")
                 provider = self.capacity.provider_of(sel_model)
                 # A model's provider may depend on a managed service; hold it
                 # for the worker's lifetime so a window can drain it.
@@ -290,12 +340,27 @@ class Controller:
                              "commit": commit, "evidence_digest": digest}
         return self._transact(op_id, "ticket.submit", str(tid), actor, build)
 
-    def attempt_fail(self, op_id, tid, *, worker, lease_epoch, reason, actor) -> Outcome:
+    def attempt_fail(self, op_id, tid, *, worker, lease_epoch, reason, actor,
+                     substantive=False) -> Outcome:
+        """Record a failed implementation attempt. `substantive=True` marks a
+        work-product failure (the attempt produced nothing usable, or
+        violated scope) — the only attempt failure class eligible for
+        bounded profile escalation. Infrastructure losses (crash, lease
+        expiry) never record substantive; neither do provider or quota
+        problems, which refuse the claim before an attempt exists."""
         def build(state: model.State):
             t = self._fence(state, tid, worker, lease_epoch)
-            payload = {"worker": worker, "lease_epoch": int(lease_epoch), "reason": reason}
-            return payload, {"ticket": str(tid), "status": "proposed",
-                             "lease_epoch": t.lease_epoch + 1}
+            payload = {"worker": worker, "lease_epoch": int(lease_epoch),
+                       "reason": reason, "substantive": bool(substantive)}
+            if substantive:
+                esc = self._escalation(t, "substantive-attempt-failure", reason)
+                if esc:
+                    payload["escalation"] = esc
+            result = {"ticket": str(tid), "status": "proposed",
+                      "lease_epoch": t.lease_epoch + 1}
+            if "escalation" in payload:
+                result["profile_escalated"] = payload["escalation"]
+            return payload, result
         return self._transact(op_id, "attempt.fail", str(tid), actor, build)
 
     # -- worker lifecycle: heartbeat / checkpoint -------------------------
@@ -344,6 +409,13 @@ class Controller:
         def build(state: model.State):
             if session in state.reservations:
                 raise Rejection(f"session {session!r} already holds a slot")
+            # The ticket's execution profile also bounds non-claim workers
+            # (reviewers/approvers): a launch on an ineligible model is
+            # refused before any spend happens.
+            t = state.tickets.get(str(ticket))
+            if t is not None:
+                self._check_profile_stage(t, role, model,
+                                          eligibility.stage_for_role(role) or role)
             res = list(resources or [])
             provider = None
             if res:
@@ -670,6 +742,21 @@ class Controller:
             return self.capacity.family(model_id)
         return ""
 
+    def _check_profile_stage(self, t, role: str, model_id, action: str) -> None:
+        """Mechanical execution-profile enforcement for a lifecycle stage.
+        An unspecified model (legacy or low-level manual path) is left to the
+        stage's own eligibility rules; a model outside the ticket's profile
+        is refused — never substituted."""
+        if not model_id:
+            return
+        restricted = eligibility.profile_models(self.capacity, t, role)
+        if restricted is not None and model_id not in restricted:
+            raise Rejection(
+                f"model {model_id!r} is not eligible to {action} {t.id} under "
+                f"execution profile "
+                f"{model.effective_profile(t, self.capacity.profile_default)!r} "
+                f"(eligible: {restricted or 'none'})")
+
     def verdict(self, op_id, tid, *, reviewer, decision, findings, review_of, actor,
                 model_id=None, family=None) -> Outcome:
         def build(state: model.State):
@@ -684,13 +771,26 @@ class Controller:
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract to bind")
             fam = self._resolve_family(model_id, family)
+            self._check_profile_stage(t, "reviewer", model_id, "review")
             self._check_independence("reviewer", model_id, fam, reviewer, t)
             payload = {"reviewer": reviewer, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
                        "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
                        "model": model_id, "family": fam}
             status = "approval_ready" if decision == "accept" else "proposed"
-            return payload, {"ticket": str(tid), "status": status}
+            result = {"ticket": str(tid), "status": status}
+            if decision != "accept":
+                # A reviewer reject is by construction a substantive failure
+                # of the work product; bounded profile escalation applies to
+                # the NEXT attempt, never preempting anything active.
+                esc = self._escalation(
+                    t, "review-reject",
+                    "; ".join(str(x)[:120] for x in (findings or []))
+                    or "reviewer rejected without findings")
+                if esc:
+                    payload["escalation"] = esc
+                    result["profile_escalated"] = esc
+            return payload, result
         return self._transact(op_id, "verdict.record", str(tid), actor, build)
 
     def approve(self, op_id, tid, *, approver, decision, findings, review_of, actor,
@@ -717,13 +817,23 @@ class Controller:
             if t.review.get("evidence") != t.evidence:
                 raise Rejection("evidence changed since review; verdict invalidated")
             fam = self._resolve_family(model_id, family)
+            self._check_profile_stage(t, "approver", model_id, "approve")
             self._check_independence("approver", model_id, fam, approver, t)
             payload = {"approver": approver, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
                        "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
                        "model": model_id, "family": fam}
             status = "merge_ready" if decision == "accept" else "proposed"
-            return payload, {"ticket": str(tid), "status": status}
+            result = {"ticket": str(tid), "status": status}
+            if decision != "accept":
+                esc = self._escalation(
+                    t, "approval-reject",
+                    "; ".join(str(x)[:120] for x in (findings or []))
+                    or "approver rejected without findings")
+                if esc:
+                    payload["escalation"] = esc
+                    result["profile_escalated"] = esc
+            return payload, result
         return self._transact(op_id, "ticket.approve", str(tid), actor, build)
 
     def merge_start(self, op_id, tid, *, actor) -> Outcome:
@@ -827,24 +937,29 @@ class Controller:
     def amend_ticket(self, op_id, tid, *, question=None, acceptance=None,
                      files=None, deps=None, priority=None, actor,
                      resources=None, kind=None, workload=None,
-                     workload_timeout=None) -> Outcome:
+                     workload_timeout=None, profile=None) -> Outcome:
         """Amend a ticket contract. A maintainer may always amend; any other
         actor needs standing in-scope amendment authority (policy.toml), else
         the amendment is refused as an out-of-authority decision. The new
         contract is stored as a new revision, the prior one is kept in history,
         and any verdict bound to the superseded contract is invalidated (the
         ticket returns to proposed if it had advanced). A priority-only
-        amendment is routed through set_priority, so it never fences active
-        work or invalidates a verdict."""
-        if (priority is not None and question is None and acceptance is None
-                and files is None and deps is None and resources is None
-                and kind is None and workload is None
-                and workload_timeout is None):
-            return self.set_priority(op_id, tid, priority=priority, actor=actor)
+        amendment is routed through set_priority and a profile-only amendment
+        through set_profile, so neither fences active work or invalidates a
+        verdict."""
+        if (question is None and acceptance is None and files is None
+                and deps is None and resources is None and kind is None
+                and workload is None and workload_timeout is None):
+            if priority is not None and profile is None:
+                return self.set_priority(op_id, tid, priority=priority, actor=actor)
+            if profile is not None and priority is None:
+                return self.set_profile(op_id, tid, profile=profile, actor=actor)
 
         def build(state: model.State):
             priority_value, priority_class = (
                 self._priority(priority) if priority is not None else (None, None))
+            profile_name = (self._profile(profile) if profile is not None
+                            else None)
             t = self._need(state, tid)
             if t.status in ("done", "cancelled"):
                 raise Rejection(f"ticket {tid} is {t.status}; cannot amend")
@@ -879,11 +994,13 @@ class Controller:
                        "contract_rev": t.contract_rev + 1, "by": actor.get("id", ""),
                        "deps": dep_ids,
                        "priority": priority_value,
-                       "priority_class": priority_class}
+                       "priority_class": priority_class,
+                       "profile": profile_name}
             return payload, {"ticket": str(tid), "contract_rev": t.contract_rev + 1,
                              "contract_digest": digest,
                              "priority": t.priority if priority_value is None else priority_value,
                              "priority_class": t.priority_class if priority_class is None else priority_class,
+                             "profile": t.profile if profile_name is None else profile_name,
                              "verdict_invalidated": bool(t.review) or t.status != "proposed"}
         return self._transact(op_id, "ticket.amend", str(tid), actor, build)
 
@@ -900,6 +1017,22 @@ class Controller:
                     {"ticket": str(tid), "priority": priority_value,
                      "priority_class": priority_class})
         return self._transact(op_id, "ticket.priority", str(tid), actor, build)
+
+    def set_profile(self, op_id, tid, *, profile, actor) -> Outcome:
+        """Maintainer reassignment of the execution profile. Prospective and
+        non-preemptive: future stages use the new profile, an active lease,
+        review or merge is never interrupted, and the maintainer declaration
+        supersedes any automatic escalation."""
+
+        def build(state: model.State):
+            profile_name = self._profile(profile)
+            t = self._need(state, tid)
+            if t.status in ("done", "cancelled"):
+                raise Rejection(f"ticket {tid} is {t.status}; cannot reprofile")
+            return ({"profile": profile_name, "by": actor.get("id", "")},
+                    {"ticket": str(tid), "profile": profile_name,
+                     "profile_effective": profile_name})
+        return self._transact(op_id, "ticket.profile", str(tid), actor, build)
 
     # -- planning / adaptation (SPEC 8) -----------------------------------
     def propose(self, op_id, *, adds, amends, actor) -> Outcome:
@@ -964,6 +1097,7 @@ class Controller:
             p_adds = []
             for a in adds:
                 prio_value, prio_class = self._priority(a.get("priority"))
+                prof_name = self._profile(a.get("profile"))
                 contract = {"question": a.get("question", ""),
                             "acceptance": a.get("acceptance", ""),
                             "files": list(a.get("files", [])), "role": a["role"],
@@ -974,7 +1108,7 @@ class Controller:
                 digest = contracts.store(self.f.contracts_dir, str(a["id"]), contract)
                 p_adds.append({"id": str(a["id"]), "title": a.get("title", str(a["id"])),
                                "role": a["role"], "priority": prio_value,
-                               "priority_class": prio_class,
+                               "priority_class": prio_class, "profile": prof_name,
                                "objective": str(a.get("objective", "")),
                                "deps": [str(d) for d in a.get("deps", [])],
                                "contract": contract, "contract_digest": digest})
@@ -1000,11 +1134,14 @@ class Controller:
                 prio_value, prio_class = (
                     self._priority(m["priority"]) if m.get("priority") is not None
                     else (None, None))
+                prof_name = (self._profile(m["profile"])
+                             if m.get("profile") is not None else None)
                 p_amends.append({"id": str(m["id"]), "contract": contract,
                                  "contract_digest": digest, "contract_rev": t.contract_rev + 1,
                                  "deps": ([str(d) for d in m["deps"]] if m.get("deps") is not None else None),
                                  "priority": prio_value,
                                  "priority_class": prio_class,
+                                 "profile": prof_name,
                                  "by": actor.get("id", "")})
             return ({"adds": p_adds, "amends": p_amends},
                     {"added": [a["id"] for a in p_adds],

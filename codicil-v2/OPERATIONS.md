@@ -40,7 +40,9 @@ codic approve 1 accept --approver a1 --commit SHA --model ma
 codic requeue|hold|resume|cancel 1 --reason ...
 codic ticket priority 1 high              # class name or integer
 codic ticket prioritize 1 urgent          # equivalent
+codic ticket profile 1 deep               # execution profile (capability tier)
 codic ticket amend 1 --priority high      # prospective; active work is not preempted
+codic ticket amend 1 --profile deep       # prospective; supersedes escalation
 codic ticket amend 1 --accept "new scope" # invalidates bound verdicts
 ```
 
@@ -77,6 +79,61 @@ approver independence, policy or spending authority.
 `codic status`, `codic board` and `codic ticket show` expose both the declared
 and effective priority. The planner assigns a class to each proposed ticket
 based on its value to the current milestone or project acceptance.
+
+## Execution profiles
+
+Execution profiles are maintainer-configurable model capability tiers per
+lifecycle stage, independent of priority. Priority orders work that is
+eligible; a profile decides which models are eligible to implement, review
+and approve a ticket. Configure them in `capacity.toml`:
+
+```toml
+[profile]
+default = "standard"
+max_escalations = 1        # bounded upgrades per ticket, lifetime
+
+[profile.classes.standard]
+implementation = ["impl"]  # first listed is preferred
+review = ["rev"]
+approval = ["app"]
+escalate_to = "deep"       # optional; absent ends the chain
+
+[profile.classes.deep]
+implementation = ["frontier", "impl"]
+review = ["frontier", "rev"]
+approval = ["frontier"]
+```
+
+Each stage list is both the eligibility bound and the preference order. An
+omitted stage keeps the role's own model list unchanged. A profile can only
+narrow role configuration: unknown profile names, unknown stage keys or
+models that are not configured fail closed at load and at assignment.
+
+- Tickets declare a profile at creation (`codic ticket add --profile deep`).
+  The planner assigns one per ticket from technical complexity, correctness
+  risk and required expertise, defaulting to `standard`.
+- The controller enforces eligibility mechanically at every stage: claim,
+  reviewer/approver launch, verdict and approval. An explicitly named model
+  outside the profile is refused. If no profile-eligible model is usable
+  (provider outage, quota, spend refusal, concurrency limit or family
+  separation), the work holds instead of silently downgrading to a model
+  the ticket does not trust.
+- Escalation is opt-in per profile (`escalate_to`) and bounded per ticket
+  (`max_escalations`). Only substantive failures escalate: reviewer or
+  approver rejects, and work-product attempt failures such as "agent
+  produced no changes" or write-scope violations. Provider errors, quota
+  exhaustion, lease expiry and other infrastructure failures never change a
+  profile. Every escalation is journalled with cause and reason and applies
+  to future stages only; an active worker keeps its model.
+- Maintainer reassignment (`codic ticket profile`, `codic ticket amend
+  --profile`) is prospective, never fences an active lease, and supersedes
+  automatic escalation.
+- Profiles never override dependencies, resource restrictions, reviewer or
+  approver independence, policy or spending authority.
+
+`codic status`, `codic board`, `codic ticket show` and the generated ticket
+files expose the declared profile, the effective profile (escalated or
+declared) and the escalation count with its reason.
 
 ## Laws, policy, authority, budget
 

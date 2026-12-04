@@ -671,8 +671,11 @@ sys.exit(0 if ok else 1)
             differ = ({cap.family(t.model)}
                       if (cap.enabled and t.model and cap.strict_family_separation)
                       else set())
-            model = cap.select_model("reviewer", usage_from(state), differ,
-                                                 ledger=state.resource_ledger) if cap.enabled else None
+            model = cap.select_model(
+                "reviewer", usage_from(state), differ,
+                ledger=state.resource_ledger,
+                restrict=eligibility.profile_models(cap, t, "reviewer"),
+            ) if cap.enabled else None
             if cap.enabled and model is None:
                 continue
             try:
@@ -734,8 +737,11 @@ sys.exit(0 if ok else 1)
                     differ.add(t.impl_family)
                 if t.review.get("family"):
                     differ.add(t.review["family"])
-            model = cap.select_model("approver", usage_from(state), differ,
-                                                 ledger=state.resource_ledger) if cap.enabled else None
+            model = cap.select_model(
+                "approver", usage_from(state), differ,
+                ledger=state.resource_ledger,
+                restrict=eligibility.profile_models(cap, t, "approver"),
+            ) if cap.enabled else None
             if cap.enabled and model is None:
                 continue
             try:
@@ -980,8 +986,11 @@ sys.exit(0 if ok else 1)
             differ = ({cap.family(t.model)}
                       if (cap.enabled and t.model and cap.strict_family_separation)
                       else set())
-            model = cap.select_model("reviewer", usage_from(state), differ,
-                                                 ledger=state.resource_ledger) if cap.enabled else None
+            model = cap.select_model(
+                "reviewer", usage_from(state), differ,
+                ledger=state.resource_ledger,
+                restrict=eligibility.profile_models(cap, t, "reviewer"),
+            ) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent reviewer capacity: hold
                 continue
@@ -1024,8 +1033,11 @@ sys.exit(0 if ok else 1)
                     differ.add(t.impl_family)
                 if t.review.get("family"):
                     differ.add(t.review["family"])
-            model = cap.select_model("approver", usage_from(state), differ,
-                                                 ledger=state.resource_ledger) if cap.enabled else None
+            model = cap.select_model(
+                "approver", usage_from(state), differ,
+                ledger=state.resource_ledger,
+                restrict=eligibility.profile_models(cap, t, "approver"),
+            ) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent approver capacity: hold
                 continue

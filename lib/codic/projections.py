@@ -21,14 +21,24 @@ def _priority_class(cap: Capacity, t: model.Ticket) -> str:
     return t.priority_class or cap.priority_class_name(t.priority)
 
 
+def _profile_names(cap: Capacity, t: model.Ticket) -> tuple[str, str]:
+    declared = t.profile or cap.profile_default
+    return declared, model.effective_profile(t, cap.profile_default)
+
+
 def _ticket_md(t: model.Ticket, cap: Capacity, effective: int) -> str:
     fm = t.projection()
     fm["priority_class"] = _priority_class(cap, t)
     fm["effective_priority"] = int(effective)
     fm["effective_priority_class"] = cap.priority_class_name(effective)
+    declared_profile, effective_profile = _profile_names(cap, t)
+    fm["profile"] = declared_profile
+    fm["profile_effective"] = effective_profile
     lines = ["---"]
     for k in ("id", "title", "role", "priority", "priority_class",
               "effective_priority", "effective_priority_class",
+              "profile", "profile_effective", "escalations",
+              "escalation_reason",
               "status", "held", "lease_epoch", "leased_to", "attempts",
               "contract_digest", "commit", "evidence", "pinned_contract",
               "pinned_law", "created_at", "updated_at"):
@@ -41,8 +51,15 @@ def _ticket_md(t: model.Ticket, cap: Capacity, effective: int) -> str:
 def _label(cap: Capacity, t: model.Ticket, effective: int) -> str:
     declared = _priority_class(cap, t)
     eff = cap.priority_class_name(effective)
-    return (f"priority {declared}={t.priority}, "
-            f"effective {eff}={effective}")
+    declared_profile, effective_profile = _profile_names(cap, t)
+    label = (f"priority {declared}={t.priority}, "
+             f"effective {eff}={effective}")
+    if effective_profile != declared_profile:
+        label += (f", profile {declared_profile}->"
+                  f"{effective_profile} ({t.escalations})")
+    else:
+        label += f", profile {declared_profile}"
+    return label
 
 
 def render(f: Codic, state: model.State, capacity: Capacity | None = None) -> None:

@@ -31,6 +31,10 @@ class Ticket:
     contract: dict
     contract_digest: str
     priority_class: str = ""
+    profile: str = ""                    # declared execution profile
+    profile_active: str = ""             # escalated profile ("" = declared)
+    escalations: int = 0                 # substantive-failure escalations (bounded)
+    escalation_reason: str = ""          # last escalation reason (journalled)
     deps: list = field(default_factory=list)
     status: str = "proposed"
     held: bool = False
@@ -74,6 +78,9 @@ class Ticket:
             "acceptance": self.contract.get("acceptance", ""),
             "files": list(self.contract.get("files", [])),
             "priority": self.priority, "priority_class": self.priority_class,
+            "profile": self.profile, "profile_effective": effective_profile(self),
+            "escalations": self.escalations,
+            "escalation_reason": self.escalation_reason,
             "status": self.status, "held": self.held,
             "deps": list(self.deps), "lease_epoch": self.lease_epoch,
             "leased_to": self.leased_to, "attempts": self.attempts,
@@ -130,6 +137,25 @@ def is_blocked(state: State, t: Ticket) -> bool:
     return t.status == "proposed" and not t.held and not deps_done(state, t)
 
 
+def effective_profile(t: Ticket, default: str = "standard") -> str:
+    """The profile in force: an escalation override wins over the declared
+    profile; the default applies when neither is set (legacy journals)."""
+    return t.profile_active or t.profile or default
+
+
+def _apply_escalation(t: "Ticket", p: dict) -> None:
+    """Apply the controller-computed escalation embedded in a substantive
+    failure event (review reject, approval reject, substantive attempt
+    failure). The bound check already happened at record time; replay just
+    applies the journalled transition."""
+    esc = p.get("escalation") or {}
+    if not esc:
+        return
+    t.profile_active = str(esc.get("to") or "")
+    t.escalations += 1
+    t.escalation_reason = f"{esc.get('cause', '')}: {esc.get('reason', '')}"[:400]
+
+
 def _release(state: "State", t: "Ticket", *, restored: bool = False) -> None:
     """Free the worker slot held by a ticket's current assignment and release
     the external resources it held. A resource that needs restoration is not
@@ -162,10 +188,13 @@ def _release(state: "State", t: "Ticket", *, restored: bool = False) -> None:
 
 
 def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
-           deps, priority, priority_class, by: str, at: str) -> None:
+           deps, priority, priority_class, by: str, at: str,
+           profile=None) -> None:
     """Apply a contract amendment. Only a contract or dependency change
     invalidates bound verdicts and fences active work; a priority-only change
-    is prospective and non-preemptive."""
+    is prospective and non-preemptive. A profile change is prospective too:
+    it replaces the declared profile for future stages and clears any
+    escalation override, never fencing active work by itself."""
     old_digest = t.contract_digest
     old_deps = list(t.deps)
     invalidate = digest != old_digest or (
@@ -179,6 +208,9 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
         t.priority = int(priority)
     if priority_class is not None:
         t.priority_class = str(priority_class)
+    if profile is not None:
+        t.profile = str(profile)
+        t.profile_active = ""
     t.contract_history.append({"rev": int(rev), "digest": digest, "at": at, "by": by})
     if invalidate:
         t.review = {}
@@ -205,6 +237,7 @@ def apply(state: State, ev: Event) -> State:
         state.tickets[cid] = Ticket(
             id=cid, title=p["title"], role=p["role"], priority=int(p.get("priority", 0)),
             priority_class=str(p.get("priority_class", "")),
+            profile=str(p.get("profile") or ""),
             contract=c, contract_digest=contracts.digest(c), deps=list(p.get("deps", [])),
             objective=str(p.get("objective", "")),
             status="proposed", created_at=at, updated_at=at, created_seq=ev.seq)
@@ -282,6 +315,7 @@ def apply(state: State, ev: Event) -> State:
             t.model = t.provider = None
             t.resources = []
             _release(state, t)
+            _apply_escalation(t, p)
         t.updated_at = at
     elif ev.type == "ticket.acceptance_evidence":
         t = state.tickets[str(ev.ticket)]
@@ -331,6 +365,7 @@ def apply(state: State, ev: Event) -> State:
             t.resources = []
             t.review = {}
             _release(state, t)
+            _apply_escalation(t, p)
         t.updated_at = at
     elif ev.type == "ticket.merge_start":
         t = state.tickets[str(ev.ticket)]
@@ -385,12 +420,17 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         _amend(state, t, p["contract"], p["contract_digest"], int(p["contract_rev"]),
                p.get("deps"), p.get("priority"), p.get("priority_class"),
-               p.get("by", ""), at)
+               p.get("by", ""), at, p.get("profile"))
     elif ev.type == "ticket.priority":
         t = state.tickets[str(ev.ticket)]
         t.priority = int(p["priority"])
         if "priority_class" in p:
             t.priority_class = str(p.get("priority_class") or "")
+        t.updated_at = at
+    elif ev.type == "ticket.profile":
+        t = state.tickets[str(ev.ticket)]
+        t.profile = str(p["profile"])
+        t.profile_active = ""   # a maintainer declaration supersedes escalation
         t.updated_at = at
     elif ev.type == "ticket.cancel":
         t = state.tickets[str(ev.ticket)]
@@ -407,6 +447,7 @@ def apply(state: State, ev: Event) -> State:
         t.model = t.provider = None
         t.resources = []
         _release(state, t)
+        _apply_escalation(t, p)
         t.updated_at = at
     elif ev.type == "lease.expire":
         t = state.tickets[str(ev.ticket)]
@@ -588,7 +629,8 @@ def apply(state: State, ev: Event) -> State:
             state.tickets[cid] = Ticket(
                 id=cid, title=a["title"], role=a["role"],
                 priority=int(a.get("priority", 0)),
-                priority_class=str(a.get("priority_class", "")), contract=c,
+                priority_class=str(a.get("priority_class", "")),
+                profile=str(a.get("profile") or ""), contract=c,
                 contract_digest=contracts.digest(c), deps=list(a.get("deps", [])),
                 objective=str(a.get("objective", "")), status="proposed",
                 created_at=at, updated_at=at, created_seq=ev.seq)
@@ -596,7 +638,7 @@ def apply(state: State, ev: Event) -> State:
             t = state.tickets[str(m["id"])]
             _amend(state, t, m["contract"], m["contract_digest"],
                    int(m["contract_rev"]), m.get("deps"), m.get("priority"),
-                   m.get("priority_class"), m.get("by", ""), at)
+                   m.get("priority_class"), m.get("by", ""), at, m.get("profile"))
     elif ev.type == "plan.trigger":
         state.plan_sig = p["sig"]
     else:  # events.from_dict already rejects unknown types; belt and braces

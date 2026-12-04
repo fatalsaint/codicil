@@ -266,13 +266,28 @@ def finalize_acceptance(root, binp, tid: str, epoch: int, worker: str,
 
 def _build_planner_prompt(spec: str, roles: list[str], context: str = "",
                           priority_classes: dict | None = None,
-                          default_priority: str = "normal") -> str:
+                          default_priority: str = "normal",
+                          profiles: dict | None = None,
+                          default_profile: str = "standard") -> str:
     role_list = ", ".join(roles) or "implementer"
     classes = priority_classes or {"low": -100, "normal": 0, "high": 100,
                                    "urgent": 1000}
     priority_text = ", ".join(
         f"{name}={value}" for name, value in sorted(
             classes.items(), key=lambda kv: (kv[1], kv[0])))
+    profiles = profiles or {default_profile: {}}
+    profile_lines = []
+    for name in sorted(profiles):
+        entry = profiles.get(name) or {}
+        parts = []
+        for stage in ("implementation", "review", "approval"):
+            tier_models = entry.get(stage) or []
+            shown = "|".join(tier_models) if tier_models else "role default"
+            parts.append(f"{stage}={shown}")
+        chain = entry.get("escalate_to") or ""
+        profile_lines.append(
+            f"  - {name}: {', '.join(parts)}"
+            + (f", escalates to {chain}" if chain else ""))
     ctx = f"\n\n# Failure context to correct\n{context[:20000]}\n" if context else ""
     return (
         f"{_skill('architect')}\n\n"
@@ -287,7 +302,8 @@ def _build_planner_prompt(spec: str, roles: list[str], context: str = "",
         '"spec":"SPEC.md","acceptance":["<end-to-end command>"]}],'
         ' "add": [{"id":"T1","title":"...","role":"implementer",'
         '"question":"...","acceptance":"...","files":["src/x.py"],'
-        f'"deps":[],"priority":"{default_priority}","objective":"m1"}}], '
+        f'"deps":[],"priority":"{default_priority}",'
+        f'"profile":"{default_profile}","objective":"m1"}}], '
         '"amend": []}\n\n'
         f"Every ticket MUST use one of these configured roles: {role_list}. "
         "Use 'implementer' for code work; do not invent roles such as tester. "
@@ -300,6 +316,19 @@ def _build_planner_prompt(spec: str, roles: list[str], context: str = "",
         "work, lower values for optional polish. Priority only orders eligible "
         "work; it never bypasses dependencies, capacity, independence, policy or "
         "spending authority.\n\n"
+        "Execution profiles (model capability tiers, independent of priority). "
+        f"Default: {default_profile}. Configured:\n"
+        + "\n".join(profile_lines) + "\n"
+        "Assign each ticket a profile based on technical complexity, correctness "
+        "risk and required expertise: the default profile for routine, "
+        "well-scoped work; a higher tier for subtle concurrency, state-machine, "
+        "migration or security-sensitive changes where an incorrect attempt is "
+        "expensive. A profile restricts which models may implement, review and "
+        "approve the ticket and the controller enforces it mechanically; it "
+        "never bypasses dependencies, capacity, independence or spending "
+        "authority. Do not over-assign high tiers: work whose profile's models "
+        "are unavailable waits rather than downgrades, so an unjustified tier "
+        "stalls delivery.\n\n"
         "Planning must account for component integration, executable entry "
         "points and actual operator workflows from the start. Do not produce a "
         "board of isolated components. Each milestone must declare observable "
@@ -323,9 +352,13 @@ def _submit(tid: str, worker: str, epoch: str, commit: str, evidence: str) -> in
                 op=f"submit-{tid}-{epoch}").returncode
 
 
-def _attempt_fail(tid: str, worker: str, epoch: str, reason: str) -> int:
-    return _cli("attempt-fail", tid, "--worker", worker, "--epoch", epoch,
-                "--reason", reason, op=f"af-{tid}-{epoch}").returncode
+def _attempt_fail(tid: str, worker: str, epoch: str, reason: str,
+                  substantive: bool = False) -> int:
+    args = ["attempt-fail", tid, "--worker", worker, "--epoch", epoch,
+            "--reason", reason]
+    if substantive:
+        args.append("--substantive")
+    return _cli(*args, op=f"af-{tid}-{epoch}").returncode
 
 
 # -- entry points ----------------------------------------------------------
@@ -470,7 +503,8 @@ def plan_from_spec(spec_paths: list[Path], cwd: Path, context: str = "") -> dict
     rc, out, err = _run_agent(
         cap, model,
         _build_planner_prompt(spec, roles, context, cap.priority_classes,
-                              cap.priority_default), cwd)
+                              cap.priority_default, cap.profiles,
+                              cap.profile_default), cwd)
     if rc != 0:
         raise SystemExit(f"planner agent failed (rc={rc}): {(err or out).strip()[-800:]}")
     data = extract_json(out)
@@ -538,16 +572,19 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone) -> in
     sha = _g(clone, "rev-parse", "HEAD").stdout.strip()
     tip = _g(repo, "rev-parse", "main").stdout.strip()
     if not sha or sha == tip:
+        # Work-product failure: the attempt produced nothing usable. This is
+        # the substantive class eligible for bounded profile escalation.
         return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",
                        str(epoch), "--reason", "agent produced no changes",
-                       op=f"af-{tid}-{epoch}").returncode
+                       "--substantive", op=f"af-{tid}-{epoch}").returncode
     worktree.fetch_into(Path(repo), clone, tid, int(epoch))
     t = _ticket_at(root, binp, tid)
     viol = worktree.verify_scope(clone, sha, list(t.get("files", [])))
     if viol:
+        # Work-product failure: the attempt violated its write scope.
         return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",
                        str(epoch), "--reason", f"write-scope violation: {viol}",
-                       op=f"af-{tid}-{epoch}").returncode
+                       "--substantive", op=f"af-{tid}-{epoch}").returncode
     ev = f"model={model} commit={sha}"
     return _cli_at(root, binp, "submit", tid, "--worker", worker, "--epoch", str(epoch),
                    "--commit", sha, "--evidence", ev,
