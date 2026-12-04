@@ -85,7 +85,8 @@ def operational(state, *, capacity, policy, laws_list, objectives_declared) -> l
     return [_attach_created(state, d) for d in out]
 
 
-def compute(state, *, capacity, policy, laws_list, objectives_declared) -> list[dict]:
+def compute(state, *, capacity, policy, laws_list, objectives_declared,
+            worker_orphans=None) -> list[dict]:
     """Actionable human decisions only, deduplicated by stable id."""
     out: list[dict] = []
     report = objectives.report(state, objectives_declared)
@@ -102,6 +103,21 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared) -> list[
                           "status": t.status},
                 actions=[{"label": "resolve the worker, then clear quarantine",
                           "command": f"codic resume {t.id}"}],
+                seed={"lease_epoch": t.lease_epoch}))
+        note = (worker_orphans or {}).get(f"{t.id}|e{t.lease_epoch}")
+        if note and t.status == "implementing":
+            # Issue #135: the claim is live but no intent points at its
+            # session. The runner cannot finalize or fence it; committed work
+            # may be sitting in the attempt worktree unseen.
+            out.append(_condition(
+                "worker_orphaned", f"ticket {t.id}", "high",
+                str(note.get("reason", "worker session left with no intent")),
+                tickets=[t.id],
+                evidence={"agent": note.get("agent", ""),
+                          "at": note.get("at", ""),
+                          "lease_epoch": t.lease_epoch},
+                actions=[{"label": "check the attempt worktree, then requeue",
+                          "command": f"codic requeue {t.id}"}],
                 seed={"lease_epoch": t.lease_epoch}))
         if cap is not None and t.repairs >= cap and t.status == "proposed":
             out.append(_condition(
