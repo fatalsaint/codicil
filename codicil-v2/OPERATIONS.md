@@ -80,8 +80,10 @@ review and approval simply release their slot for re-dispatch; a gate requeues
 the same way. A missing submission never records a reject verdict. Three
 protocol failures at the same evidence stop re-dispatching that stage (guards
 in `.codic/state/lifecycle/guards.json`); any scope/evidence change opens a
-fresh window. Panes and sessions not owned by the controller are never read,
-prompted, or closed.
+fresh window. A maintainer may delete a guard entry to re-arm the stage once
+the underlying launch problem is fixed; a reconciled failure retires its
+intent, so clearing the entry no longer re-inflates. Panes and sessions not
+owned by the controller are never read, prompted, or closed.
 
 ## Priority classes
 
