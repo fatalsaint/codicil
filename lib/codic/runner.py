@@ -34,7 +34,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import blockers, eligibility, fs, laws, objectives as obj_mod
+from . import blockers, eligibility, fs, laws, objectives as obj_mod, worktree
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -121,6 +121,17 @@ def implementation_base(t, target: str) -> str:
     if int(getattr(t, "repairs", 0) or 0) > 0 and getattr(t, "commit", ""):
         return t.commit
     return target
+
+
+def read_orphans(f) -> dict:
+    """Runner notes for `implementing` tickets whose worker session lost its
+    intent pointer (crash recovery, refused transition after intent removal).
+    Operational state, not journal truth: blockers and status surface it; the
+    journal never reads it."""
+    try:
+        return json.loads((Path(f.state) / "lifecycle" / "orphans.json").read_text())
+    except (OSError, ValueError):
+        return {}
 
 
 class Runner:
@@ -957,6 +968,67 @@ sys.exit(0 if ok else 1)
                 self._protocol_fail(name, intent, t,
                                     "no valid submission after one correction")
                 acts.append(name)
+        # Pointerless claims (issue #135): an `implementing` ticket whose
+        # session has no intent record. The intent is normally the pointer;
+        # if it vanished (crash recovery, or removal before a transition
+        # landed), the committed work and evidence in the worktree are
+        # invisible to the loop above. A confirmed-gone session is finalized
+        # from the clone: committed work and the evidence file submit as they
+        # are, and an attempt that produced nothing is fenced. A session that
+        # cannot be proven dead is never seized - it surfaces as a blocker
+        # instead of idling silently.
+        by_sess = self.intents.by_session()
+        notes = read_orphans(self.c.f)
+        for t in list(state.tickets.values()):
+            if t.status != "implementing":
+                continue
+            sess = str(t.session or "")
+            if not sess:
+                continue
+            key = f"{t.id}|e{t.lease_epoch}"
+            st = self.agents.status(sess)
+            if sess in by_sess:
+                if st != "gone":
+                    notes.pop(key, None)   # pointer recovered, session live
+                continue
+            if st == "gone" and not (t.quarantined or t.held) \
+                    and str(t.contract.get("kind", "")) not in (
+                        "validation", "acceptance"):
+                acts.append(f"orphan-finalize:{t.id}")
+                clone = str(worktree.path_for(self.c.f.repo, t.id,
+                                              t.lease_epoch))
+                err = ""
+                try:
+                    rc = agent_worker.finalize_implement(
+                        self.c.f.root, self.c.f.repo, self.bin, t.id,
+                        t.lease_epoch,
+                        str(t.leased_to or f"w-{_slug(t.id)}"),
+                        str(t.model or ""), clone, base=self.target)
+                except Exception as e:  # noqa: BLE001 - surfaced, retried next tick
+                    rc, err = -1, str(e)
+                state = self.c.state()
+                t2 = state.get(t.id)
+                if t2 is None or t2.status != "implementing" \
+                        or t2.lease_epoch != t.lease_epoch:
+                    continue      # recovery landed; the stale note drops below
+                notes[key] = {**(notes.get(key) or {}), "agent": sess,
+                              "reason": err or (
+                                  f"finalize refused (rc {rc}); committed work "
+                                  "may sit in the attempt worktree"),
+                              "at": _fmt(_parse(now_utc()))}
+                continue
+            acts.append(f"orphan:{t.id}")
+            notes[key] = {**(notes.get(key) or {}), "agent": sess,
+                          "reason": f"session {st} with no intent",
+                          "at": _fmt(_parse(now_utc()))}
+        for k in list(notes):
+            tt = state.get(k.split("|", 1)[0])
+            if tt is None or tt.status != "implementing" \
+                    or k.split("|", 1)[1] != f"e{tt.lease_epoch}":
+                notes.pop(k)      # resolved or superseded
+        d = self.c.f.state / "lifecycle"
+        d.mkdir(parents=True, exist_ok=True)
+        fs.atomic_write(d / "orphans.json", json.dumps(notes, sort_keys=True))
         return acts
 
     # -- lifecycle bookkeeping (mutable runner notes, not journal truth) ---
@@ -979,6 +1051,15 @@ sys.exit(0 if ok else 1)
             self._lc_path(name).unlink()
         except OSError:
             pass
+
+    def _orphan_note(self, t, agent: str, reason: str) -> None:
+        key = f"{t.id}|e{t.lease_epoch}"
+        notes = read_orphans(self.c.f)
+        notes[key] = {**(notes.get(key) or {}), "agent": agent,
+                      "reason": reason, "at": _fmt(_parse(now_utc()))}
+        d = self.c.f.state / "lifecycle"
+        d.mkdir(parents=True, exist_ok=True)
+        fs.atomic_write(d / "orphans.json", json.dumps(notes, sort_keys=True))
 
     def _guards_path(self) -> Path:
         d = self.c.f.state / "lifecycle"
@@ -1038,13 +1119,20 @@ sys.exit(0 if ok else 1)
         protocol failure: fence through the existing repair/requeue path. It
         is never a substantive engineering rejection, never a profile
         escalation, and a late submission can only land via the normal
-        fenced transition (or be refused as stale)."""
+        fenced transition (or be refused as stale).
+
+        The transition lands BEFORE the intent is retired. Retiring first and
+        then losing the transition to a refusal (quarantine, held) deleted the
+        only pointer to a live worktree and left the ticket `implementing`
+        with no agent and no blocker (T24, issue #135). A refused worker
+        transition keeps the intent, records an orphan note for the blocker
+        surface, and bounds re-fencing through the guard counter."""
         kind = str(intent.get("kind") or "")
         tid = str(intent.get("ticket") or "")
         env = intent.get("env") or {}
         if t is not None and kind != "worker":
             self._guard_bump(kind, t)
-        self._retire_agent(name, intent)
+        landed = True
         try:
             if kind in ("worker", "acceptance") and t is not None \
                     and t.status == "implementing":
@@ -1054,11 +1142,22 @@ sys.exit(0 if ok else 1)
                                     worker=worker, lease_epoch=t.lease_epoch,
                                     reason=f"protocol failure: {why}",
                                     actor=CONT)
-            else:
+            elif kind != "worker":
                 actor = {"review": REV, "approve": APP}.get(kind, INTEG)
                 self.c.worker_end(f"wend-{name}", name, actor=actor)
+            # else: dead worker on a superseded ticket; nothing to fence.
         except Rejection:
-            pass  # superseded by a concurrent transition
+            # superseded by a concurrent transition - or the ticket is still
+            # fenced. For a worker claim that means the worktree is live with
+            # no landing path: keep the intent, surface the condition.
+            if kind in ("worker", "acceptance") and t is not None \
+                    and t.status == "implementing":
+                self._guard_bump(kind, t)
+                self._orphan_note(t, name,
+                                  f"protocol transition refused: {why}")
+                landed = False
+        if landed:
+            self._retire_agent(name, intent)
 
     def _submission_command(self, kind: str, t, *, name: str, epoch: int,
                             env: dict | None = None) -> str:

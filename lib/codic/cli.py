@@ -357,8 +357,12 @@ def cmd_status(f: Codic, a) -> int:
         counts[key] = counts.get(key, 0) + 1
     memo = eligibility.effective_priorities(state)
     ordered = eligibility.priority_order(state, state.tickets.values(), memo)
+    from .runner import read_orphans
+    orph = read_orphans(f)
     tickets = [
         {"id": t.id, "status": t.status,
+         "orphaned": (t.status == "implementing"
+                      and f"{t.id}|e{t.lease_epoch}" in orph),
          "declared": t.priority,
          "declared_class": (t.priority_class
                             or c.capacity.priority_class_name(t.priority)),
@@ -487,11 +491,13 @@ def cmd_objectives(f: Codic, a) -> int:
 
 def cmd_blockers(f: Codic, a) -> int:
     from . import blockers, objectives as obj_mod
+    from .runner import read_orphans
     c = Controller(f)
     state = c.state()
     out = blockers.compute(state, capacity=c.capacity, policy=c.policy,
                            laws_list=laws.load(f.laws_dir),
-                           objectives_declared=obj_mod.load(f.objectives_path))
+                           objectives_declared=obj_mod.load(f.objectives_path),
+                           worker_orphans=read_orphans(f))
     print(json.dumps(out, sort_keys=True))
     return 1 if out else 0
 
@@ -710,10 +716,12 @@ def cmd_planner(f: Codic, a) -> int:
 
 def _human_decisions(c: Controller) -> list[dict]:
     from . import blockers, objectives as obj_mod
+    from .runner import read_orphans
     return blockers.compute(
         c.state(), capacity=c.capacity, policy=c.policy,
         laws_list=laws.load(c.f.laws_dir),
-        objectives_declared=obj_mod.load(c.f.objectives_path))
+        objectives_declared=obj_mod.load(c.f.objectives_path),
+        worker_orphans=read_orphans(c.f))
 
 
 def cmd_decisions(f: Codic, a) -> int:

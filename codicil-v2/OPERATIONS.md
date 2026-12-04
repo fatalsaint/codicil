@@ -85,6 +85,19 @@ the underlying launch problem is fixed; a reconciled failure retires its
 intent, so clearing the entry no longer re-inflates. Panes and sessions not
 owned by the controller are never read, prompted, or closed.
 
+**Lost pointers recover, never idle silently.** The fence's journal
+transition lands *before* the launch intent is retired; a transition refused
+(fenced ticket, superseded lease) keeps the intent so the worktree never loses
+its pointer. Each tick the sweep also checks every `implementing` ticket whose
+session has no intent at all (crash recovery mid-launch): a session confirmed
+`gone` is finalized from its worktree — committed work plus the run log submit
+as they are, and an attempt that produced nothing is fenced as a substantive
+work-product failure — while a session that cannot be proven dead (`idle`,
+`blocked`, `unknown`) is never seized. Either way a `worker_orphaned` blocker
+appears in `codic blockers`, `codic decisions` and `codic status`
+(`"orphaned": true`) until the ticket leaves the attempt or the pointer
+returns.
+
 ## Priority classes
 
 Priorities are optional named classes mapped to integers. Higher values run
