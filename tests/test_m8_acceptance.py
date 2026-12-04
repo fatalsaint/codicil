@@ -375,6 +375,69 @@ def t_objective_config_roundtrip(tmp):
         pass
 
 
+def t_successes_do_not_consume_gate_allowance(tmp):
+    obj_txt = MILESTONE.replace('role = "integrator"',
+                                'role = "integrator"\nmax_attempts = 2')
+    f = project(tmp, obj_txt)
+    c = Controller(f)
+    add(c, "T1")
+    full_cycle(c, "T1")
+
+    def load_obj():
+        return next(x for x in obj_mod.load(f.objectives_path) if x.id == "m1")
+
+    def prog():
+        return obj_mod.progress(c.state(), load_obj())
+
+    def gate(gid, ok):
+        o = load_obj()
+        c.add_ticket(f"g-{gid}", gid, title="Accept m1", role="integrator",
+                     question="cohesive?", acceptance="evidence", files=[],
+                     deps=["T1"], priority=0, actor=MAINT, objective="m1",
+                     kind="acceptance", gate_for="m1",
+                     scope_digest=obj_mod.scope_digest(c.state(), o),
+                     spec=str(f.repo / "SPEC.md"), commands=["x"], attempt=1)
+        cl = c.claim(f"c-{gid}", gid, worker="i1", actor=INTEG, session=gid)
+        ep = cl.result["lease_epoch"]
+        c.acceptance_evidence(f"ae-{gid}", gid, worker="i1", lease_epoch=ep,
+                              commit="c1", evidence="e", ok=ok, actor=INTEG)
+        c.acceptance_decide(f"ad-{gid}", gid, worker="i1", lease_epoch=ep,
+                            decision="accept", reason="r", evidence="e",
+                            commit="c1", actor=INTEG)
+
+    def amend(cmd):
+        f.objectives_path.write_text(obj_txt.replace(
+            'acceptance = ["true"]', f'acceptance = ["{cmd}"]'))
+
+    gate("gate-m1-1", ok=True)
+    p = prog()
+    assert p["met"] is True and p["accepted"] is True, p
+
+    # a failed gate at question B blocks only question B
+    amend("true #b")
+    gate("gate-m1-2", ok=False)
+    p = prog()
+    assert p["met"] is False and p["attempts"] == 1, p
+    assert p["ready"] is False and p["blocked_reason"], p
+
+    # a different acceptance question is a fresh budget: one success and one
+    # failure elsewhere must not consume it
+    amend("true #c")
+    p = prog()
+    assert p["ready"] is True, f"a new scope must reopen gating: {p}"
+    gate("gate-m1-3", ok=False)
+
+    # restoring a question reopens it while budget remains; failures of that
+    # same question accumulate to the bound
+    amend("true #b")
+    p = prog()
+    assert p["ready"] is True, f"one prior failure leaves budget: {p}"
+    gate("gate-m1-4", ok=False)
+    p = prog()
+    assert p["ready"] is False and "2 times" in p["blocked_reason"], p
+    assert prog()["gate"]["attempts"] == 4  # history still shows every gate
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("done tickets are not milestone acceptance", t_done_tickets_are_not_acceptance),
@@ -384,6 +447,7 @@ if __name__ == "__main__":
         ("failed evidence does not loop; planning fires once", t_failed_evidence_does_not_loop),
         ("scope change cancels stale acceptance", t_scope_change_cancels_stale_acceptance),
         ("objective acceptance config round-trips", t_objective_config_roundtrip),
+        ("successes do not consume gate allowance", t_successes_do_not_consume_gate_allowance),
     ]:
         check(name, fn)
     if FAILURES:

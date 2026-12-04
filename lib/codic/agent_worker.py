@@ -266,6 +266,10 @@ def _build_planner_prompt(spec: str, roles: list[str], context: str = "",
         f'"deps":[],"priority":"{default_priority}",'
         f'"profile":"{default_profile}","objective":"m1"}}], '
         '"amend": []}\n\n'
+        "You operate strictly READ-ONLY in this checkout: do not create, edit "
+        "or delete any file, do not run git write commands, and do not run any "
+        "`codic` mutation. Proposals in your reply are the only channel; the "
+        "controller validates and applies them.\n\n"
         f"Every ticket MUST use one of these configured roles: {role_list}. "
         "Use 'implementer' for code work; do not invent roles such as tester. "
         "Create ONLY implementation tickets. Do NOT create review, approval or "
@@ -457,9 +461,20 @@ def extract_json(text: str) -> dict:
         return {}
 
 
+def _tracked_changes(repo: Path) -> set[str]:
+    r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"],
+                       capture_output=True, text=True)
+    return {ln[3:].split(" -> ")[-1] for ln in r.stdout.splitlines() if len(ln) > 3}
+
+
 def plan_from_spec(spec_paths: list[Path], cwd: Path, context: str = "") -> dict:
     """Run the temporary planning agent over SPEC.md (+ optional PLAN.md) and
-    return structured proposals for the controller to validate and apply."""
+    return structured proposals for the controller to validate and apply.
+
+    The agent has no authority over the checkout: its only output is the
+    proposal JSON. Tracked files it dirties (in a run that started clean) are
+    reverted before returning."""
+    before = _tracked_changes(cwd)
     cap = _cap()
     model = _planner_model(cap)
     spec = "\n\n".join(Path(p).read_text() for p in spec_paths if Path(p).exists())
@@ -471,6 +486,12 @@ def plan_from_spec(spec_paths: list[Path], cwd: Path, context: str = "") -> dict
         _build_planner_prompt(spec, roles, context, cap.priority_classes,
                               cap.priority_default, cap.profiles,
                               cap.profile_default), cwd)
+    for p in sorted(_tracked_changes(cwd) - before):
+        subprocess.run(["git", "-C", str(cwd), "reset", "-q", "--", p],
+                       capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(cwd), "checkout", "--", p],
+                       capture_output=True, text=True)
+        print(f"planner: reverted unauthorized edit of {p}", file=sys.stderr)
     if rc != 0:
         raise SystemExit(f"planner agent failed (rc={rc}): {(err or out).strip()[-800:]}")
     data = extract_json(out)

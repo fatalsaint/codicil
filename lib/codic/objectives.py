@@ -252,11 +252,16 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
             break
     open_gate = next((g for g in reversed(gs) if g.status in OPEN), None)
     last = gs[-1] if gs else None
-    attempts = len(gs)
     gated = bool(obj.acceptance)
+    # SPEC 8: successful delivery must not consume a lifetime allowance. The
+    # bounded retry counts UNSUCCESSFUL gates at the acceptance question that
+    # is actually being asked (the current scope); a new or restored scope is
+    # a new question with a fresh budget.
+    failed_here = [g for g in gs if g.status == "cancelled"
+                   and g.contract.get("scope_digest") == cur]
     last_failed_same = bool(last is not None and last.status == "cancelled"
                             and last.contract.get("scope_digest") == cur)
-    attempts_exhausted = attempts >= obj.max_attempts
+    attempts_exhausted = len(failed_here) >= obj.max_attempts
     ready = (gated and all_done and deps_met and accepted_gate is None
              and open_gate is None and not last_failed_same
              and not attempts_exhausted)
@@ -270,7 +275,8 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
     elif not all_done:
         reason = "linked tickets are not done"
     elif attempts_exhausted and not met:
-        reason = f"acceptance attempts reached max_attempts={obj.max_attempts}"
+        reason = (f"acceptance failed {len(failed_here)} times at this scope "
+                  f"(max_attempts={obj.max_attempts}); amend criteria or add work")
     elif last_failed_same and not met:
         reason = "acceptance failed at this scope; corrective work is required"
     gate_info = None
@@ -278,7 +284,7 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
         gate_info = {"id": last.id, "status": last.status,
                      "scope_digest": last.contract.get("scope_digest", ""),
                      "stale": last.contract.get("scope_digest") != cur,
-                     "attempts": attempts,
+                     "attempts": len(gs),
                      "findings": list(last.findings)[-3:]}
     out = {"id": obj.id, "title": obj.title, "kind": obj.kind,
            "total": total, "done": sorted(done),
@@ -290,7 +296,8 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
            "dep_progress": dep_progress,
            "active": sorted(active), "eligible": sorted(eligible),
            "missing": sorted(missing), "all_done": all_done,
-           "attempts": attempts, "max_attempts": obj.max_attempts,
+           "attempts": len(failed_here), "max_attempts": obj.max_attempts,
+           "gate_count": len(gs),
            "ready": ready, "open_gate": open_gate.id if open_gate else None,
            "gate": gate_info, "scope_digest": cur, "blocked_reason": reason,
            "stagnant": stagnant}
@@ -315,7 +322,9 @@ def gate_candidate(state, obj: Objective, prog: dict) -> dict | None:
     caller supplies a stable op id derived from the attempt number."""
     if not obj.acceptance or not prog["ready"]:
         return None
-    attempt = int(prog["attempts"]) + 1
+    # Numbering follows the total gate history so ids are never reused; the
+    # retry bound (prog["attempts"], failures at this scope) is separate.
+    attempt = int(prog.get("gate_count", prog["attempts"])) + 1
     safe = re.sub(r"[^A-Za-z0-9_.-]", "-", obj.id).strip("-") or "objective"
     return {
         "id": f"gate-{safe}-{attempt}",

@@ -8,6 +8,7 @@ Run: python3 tests/test_lifecycle.py
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -379,6 +380,44 @@ def t_misplaced_marker_is_inert(tmp):
     assert t.review == {}
 
 
+def t_planner_edits_are_reverted(tmp):
+    import json as _json
+    from codic import agent_worker
+    repo = tmp / "repo"
+    repo.mkdir()
+    (repo / "SPEC.md").write_text("# Spec\n")
+    (repo / "f.txt").write_text("orig\n")
+    (repo / "maintainer_dirty.txt").write_text("mine\n")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "SPEC.md", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@e",
+                    "-c", "user.name=t", "commit", "-qm", "seed"], check=True)
+    (repo / "maintainer_dirty.txt").write_text("mine edited\n")  # pre-existing
+
+    def fake_agent(cap, model, prompt, cwd):
+        (Path(cwd) / "f.txt").write_text("tampered by agent\n")
+        return 0, "```json\n" + _json.dumps({"add": [], "amend": []}) + "\n```", ""
+
+    saved = (agent_worker._cap, agent_worker._planner_model, agent_worker._run_agent,
+             agent_worker._build_planner_prompt)
+    import types
+    agent_worker._cap = lambda: types.SimpleNamespace(
+        roles={}, priority_classes=None, priority_default="normal",
+        profiles=None, profile_default="standard")
+    agent_worker._planner_model = lambda cap: "m"
+    agent_worker._run_agent = fake_agent
+    agent_worker._build_planner_prompt = lambda *a, **k: "plan"
+    try:
+        agent_worker.plan_from_spec([repo / "SPEC.md"], repo)
+    finally:
+        (agent_worker._cap, agent_worker._planner_model, agent_worker._run_agent,
+         agent_worker._build_planner_prompt) = saved
+    assert (repo / "f.txt").read_text() == "orig\n", \
+        "a temporary planner must not keep edits of the checkout"
+    assert (repo / "maintainer_dirty.txt").read_text() == "mine edited\n", \
+        "the revert must not touch files the planner did not change"
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("idle without submission nudges once", t_idle_without_submission_nudges_once),
@@ -393,6 +432,7 @@ if __name__ == "__main__":
         ("landed states are authoritative", t_landed_states_are_authoritative),
         ("stale submission is refused", t_stale_submission_is_refused),
         ("misplaced marker is inert", t_misplaced_marker_is_inert),
+        ("planner edits are reverted", t_planner_edits_are_reverted),
     ]:
         check(name, fn)
     print()
