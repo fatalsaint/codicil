@@ -207,6 +207,44 @@ def t_native_agent_args(tmp):
         "opencode must not receive a TUI --model argument"
 
 
+def t_write_agent_model_config(tmp):
+    """The interactive TUI drops '#variant' on the top-level model string
+    for some models (Sol#high silently recorded medium). The emitted
+    per-clone config must carry the variant on the agent-scoped entry and
+    keep a plain model at top level for headless paths."""
+    import json
+    from codic.runner import Runner
+
+    class Cap:
+        def agent_model(self, m):
+            return {"sol": "openai/gpt-6.1-sol#high",
+                    "luna": "openai/gpt-5.2-luna#max",
+                    "plain": "anthropic/claude-x",
+                    "none": None}[m]
+
+    class C:
+        capacity = Cap()
+
+    fake = type("R", (), {"c": C(),
+                          "_write_agent_model": Runner._write_agent_model})()
+
+    def emit(m):
+        d = tmp / m
+        d.mkdir()
+        fake._write_agent_model(d, m)
+        p = d / "opencode.json"
+        return json.loads(p.read_text()) if p.exists() else None
+
+    sol = emit("sol")
+    assert sol["model"] == "openai/gpt-6.1-sol", sol
+    assert sol["agent"]["build"] == {"model": "openai/gpt-6.1-sol",
+                                     "variant": "high"}, sol
+    assert emit("luna")["agent"]["build"]["variant"] == "max"
+    plain = emit("plain")
+    assert plain["model"] == "anthropic/claude-x" and "agent" not in plain
+    assert emit("none") is None, "no bound agent model: no config file"
+
+
 def t_press_enter(tmp):
     log = fake_herdr(tmp)
     from codic.harness import HerdrAgents
@@ -277,6 +315,7 @@ if __name__ == "__main__":
         ("session prefix on every call", t_session_prefix),
         ("backend scoping fails safe", t_backend_scoping_fails_safe),
         ("native agent args by kind", t_native_agent_args),
+        ("agent model config carries the variant", t_write_agent_model_config),
         ("explicit enter after prompt", t_press_enter),
         ("prompt submission contract", t_prompt_submission_contract),
     ]:
