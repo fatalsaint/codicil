@@ -161,7 +161,11 @@ def t_merge_recovery_needs_verification(tmp):
     run_until(r, lambda st: st.get("A").status != "merging", ticks=400)
     t = c.state().get("A")
     assert t.status != "done", "ancestry alone must not complete a reverted integration"
-    assert t.merge_evidence, "failed gate must leave durable evidence"
+    integ = t.integration
+    assert integ.get("evidence"), "failed gate must leave durable evidence"
+    assert integ.get("classification") == "gate", integ
+    ev = (f.evidence_dir / integ["evidence"]).read_text()
+    assert "integration gate failed" in ev, ev
     assert git(repo, "rev-parse", "HEAD").stdout.strip() == before
 
 

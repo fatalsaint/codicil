@@ -24,10 +24,12 @@ the only truth; `BOARD.md` and `state/tickets` are regenerated projections.
 ## Ticket lifecycle
 
 `proposed → implementing → review_ready → approval_ready → merge_ready →
-merging → done`. A rejection or failed merge returns the ticket to `proposed`
-with a new lease epoch. Free-form status edits are refused; use the validated
-transitions. Every mutation takes an `--op-id`; reusing an op-id retries the
-same intent without double-applying.
+merging → done`, plus the recovery stage `integration_conflict` (see
+Integration below). A rejection or failed implementation returns the ticket
+to `proposed` with a new lease epoch; an integration conflict or failed gate
+preserves the accepted work instead. Free-form status edits are refused; use
+the validated transitions. Every mutation takes an `--op-id`; reusing an
+op-id retries the same intent without double-applying.
 
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
@@ -37,6 +39,9 @@ codic claim --next --worker w1            # or: codic claim 1 --worker w1
 codic submit 1 --worker w1 --epoch 1 --commit SHA --evidence EV
 codic verdict 1 accept --reviewer r1 --commit SHA --model mr
 codic approve 1 accept --approver a1 --commit SHA --model ma
+codic resolve show|claim 1 --integrator i1      # integration recovery
+codic resolve submit 1 --integrator i1 --commit SHA --evidence EV
+codic resolve escalate 1 --integrator i1 --reason "contract defect"
 codic requeue|hold|resume|cancel 1 --reason ...
 codic ticket priority 1 high              # class name or integer
 codic ticket prioritize 1 urgent          # equivalent
@@ -392,9 +397,22 @@ timeout_secs = 300
 
 Gates are project commands, not language-specific. They run with the isolated
 checkout as the working directory and a per-command timeout. A conflict or
-failed gate aborts the tentative merge, never touches the target branch, stores
-the output as content-addressed evidence, and returns the ticket to `proposed`
-through the normal repair cycle. A HEAD change during verification discards
+failed gate aborts the tentative merge, never touches the target branch, and
+stores the output as content-addressed evidence. The ticket then enters
+`integration_conflict`: the accepted commit, review, and approval are kept,
+and no implementation attempt or repair is charged. The runner (or a
+maintainer with `codic resolve`) hands the actual conflicted merge to a
+resolver in an isolated worktree under `.codic/state/recoveries/`; the
+resolution must carry both parents, stay inside the ticket's write scope plus
+the conflicting paths, and contain no conflict markers. It earns a fresh
+focused review and approval (the resolver may not certify its own
+resolution), then merges through the same gates and compare-and-swap. If the
+defect is real, `codic resolve escalate` charges one repair and returns the
+ticket to implementation with the conflict evidence. Recovery rounds are
+bounded separately from repair; a fourth unresolved round raises a visible
+`integration_unresolved` decision instead of looping. An infrastructure
+failure of the merge machinery itself is retried operationally and never
+recorded against the ticket. A HEAD change during verification discards
 the tentative result and the next pass re-evaluates against the new HEAD.
 Merge work is serialized per target branch. A restart after a publish but
 before `done` reconciles from actual Git history and does not merge twice.

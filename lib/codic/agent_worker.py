@@ -595,6 +595,133 @@ def approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
     return _build_approve_prompt(tid, t, commit, diff, laws, evidence) + tail
 
 
+def resolution_review_prompt(tid: str, t: dict, commit: str, diff: str,
+                             laws: str, evidence: str = "",
+                             submit_cmd: str = "") -> str:
+    """Focused independent review of an integration resolution (issue #142):
+    the delta between two already-accepted sides, not a full implementation
+    review. Reports how far the checks were walked."""
+    integ = t.get("integration") or {}
+    impl = str(integ.get("impl_commit") or "")
+    base = str(integ.get("base") or "")
+    paths = ", ".join(str(p) for p in (integ.get("conflict_paths") or [])) \
+        or "(none recorded)"
+    head = (
+        "You are performing a FOCUSED INTEGRATION REVIEW of a conflict "
+        "resolution, not a full implementation review.\n\n"
+        f"The ticket's accepted implementation {impl[:12]} conflicted with "
+        f"the integration target ({base[:12]}) in: {paths}. A resolver "
+        f"produced revision {commit[:12]} reconciling both sides. Review "
+        "ONLY the integration delta:\n"
+        f"  1. `git diff {impl[:12]} {commit[:12]}` - what the resolution "
+        "changed against the accepted implementation.\n"
+        f"  2. `git diff {base[:12]} {commit[:12]}` - what it carries "
+        "against the target.\n"
+        "Accept only if the resolution preserves the intended functionality "
+        "of BOTH previously accepted changes, contains no changes outside "
+        "the conflict scope, and leaves no conflict markers. Report "
+        "explicitly how far you walked these checks. Reject with findings "
+        "if the resolution alters behavior either side was accepted for.\n\n")
+    tail = ("\n\nRecord your verdict by running exactly this command in your "
+            "shell, replacing only the decision word (accept or reject) and the "
+            "finding text. The command is the authoritative submission; a chat "
+            "message or a file is not a verdict:\n" + submit_cmd)
+    return head + _build_review_prompt(tid, t, commit, diff, laws, evidence) + tail
+
+
+def recover_prompt(tid: str, t: dict, laws: str, conflicts: list, base: str,
+                   impl: str, gates: list, evidence: str, binp: str, root: str,
+                   integrator: str) -> str:
+    """The integration resolver (issue #142): reconcile the accepted
+    implementation with the integration target in an isolated merge worktree
+    where the conflicts are already staged. Mechanical reconciliation only;
+    genuine engineering change escalates instead of silently expanding the
+    resolution."""
+    py = sys.executable
+    g = "\n".join(f"  - {x}" for x in (gates or [])) or "  (none configured)"
+    files = "\n".join(f"  - {p}" for p in (conflicts or [])) or "  (see git status)"
+    submit = (f"{py} {binp} --codic {root} resolve submit {tid} "
+              f"--integrator {integrator} --commit $(git rev-parse HEAD) "
+              "--evidence \"<what you reconciled and how you verified it>\" "
+              f"--op-id rs-{tid}-<short-sha>")
+    escalate = (f"{py} {binp} --codic {root} resolve escalate {tid} "
+                f"--integrator {integrator} --reason \"<the engineering "
+                "reason this is not a mechanical conflict>\" "
+                f"--op-id re-{tid}-<n>")
+    body = (
+        "You are the INTEGRATION RESOLVER for one ticket. The implementation "
+        "below was already reviewed and approved; it conflicted with the "
+        "integration target during merge. Your worktree contains the actual "
+        "conflicted merge - resolve it, do not re-implement.\n\n"
+        f"Accepted implementation: {impl}\n"
+        f"Integration target:      {base}\n"
+        f"Conflicted files:\n{files}\n\n"
+        f"## Ticket contract\n- question: {t.get('question', '')}\n"
+        f"- acceptance: {t.get('acceptance', '')}\n"
+        f"- write scope: {', '.join(t.get('write_scope') or t.get('files') or [])}\n\n"
+        "Rules:\n"
+        "  1. Preserve the intended functionality of BOTH sides. The "
+        "conflicted files above are your resolution scope; do not touch any "
+        "other file.\n"
+        "  2. Remove every conflict marker. Stage the result with git add; "
+        "leave the tree otherwise identical to the merge.\n"
+        "  3. Run the required integration gates and make them pass against "
+        f"the resolved tree:\n{g}\n"
+        "  4. If correct reconciliation requires material behavioral or "
+        "architectural change, DO NOT do it: escalate with the precise "
+        "engineering reason so the work returns to implementation review.\n"
+        "  5. Commit the resolution (git commit, merge commit), then submit "
+        "it. Submission is the authoritative transition:\n"
+        f"  {submit}\n"
+        "  Escalation command:\n"
+        f"  {escalate}\n\n"
+        f"## Implementation evidence\n{evidence}\n\n"
+        f"## Laws\n{laws}\n")
+    return body
+
+
+def finalize_resolution(root, repo, binp, tid, integrator, workdir, impl,
+                        base, conflict_paths):
+    """Build the integration resolution submission after the resolver's turn
+    settled: commit the reconciliation, bring the objects into the main
+    repository, validate mechanically (both parents present, scope held, no
+    conflict markers), and submit. Returns (ok, note, sha); a rejection is a
+    protocol failure bounded by the recovery guard - never an
+    implementation charge."""
+    from . import worktree
+    clone = Path(workdir)
+    if not (clone / ".git").exists():
+        return False, "recovery worktree is gone", ""
+    # the launcher's project config belongs to neither side of the merge
+    (clone / "opencode.json").unlink(missing_ok=True)
+    if _g(clone, "ls-files", "-u").stdout.strip():
+        return False, "conflicts were left unresolved", ""
+    _g(clone, "add", "-A")
+    if _g(clone, "diff", "--cached", "--quiet").returncode != 0:
+        c = _g(clone, "-c", "user.name=Codicil", "-c", "user.email=codic@invalid",
+               "commit", "-q", "-m", f"integration resolution {tid}")
+        if c.returncode != 0:
+            return False, f"resolution commit failed: {c.stderr.strip()[:200]}", ""
+    sha = _g(clone, "rev-parse", "HEAD").stdout.strip()
+    if not sha:
+        return False, "no resolution commit", ""
+    if base and sha == str(base):
+        return False, "the worktree contains no reconciliation (still at target)", ""
+    if not worktree.fetch_into(Path(repo), clone, sha):
+        return False, "resolution commit never reached the main repository", ""
+    problems = worktree.validate_resolution(Path(repo), None, sha, impl, base,
+                                            list(conflict_paths or []))
+    if problems:
+        return False, "; ".join(problems), sha
+    ev = (f"integration resolution by {integrator}\n"
+          f"parents: target={str(base)[:40]} accepted={str(impl)[:40]}\n"
+          f"conflicts: {', '.join(str(p) for p in (conflict_paths or [])) or '(clean auto-merge)'}")
+    rc = _cli_at(root, binp, "resolve", "submit", tid, "--integrator",
+                 integrator, "--commit", sha, "--evidence", ev,
+                 op=f"rs-{tid}-{sha[:12]}").returncode
+    return rc == 0, f"resolve submit rc={rc}", sha
+
+
 def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
                        base="main") -> int:
     """Build the implementer submission from the clone after the agent's turn

@@ -86,7 +86,7 @@ def operational(state, *, capacity, policy, laws_list, objectives_declared) -> l
 
 
 def compute(state, *, capacity, policy, laws_list, objectives_declared,
-            worker_orphans=None, launch_failures=None) -> list[dict]:
+            worker_orphans=None, launch_failures=None, merge_infra=None) -> list[dict]:
     """Actionable human decisions only, deduplicated by stable id."""
     out: list[dict] = []
     report = objectives.report(state, objectives_declared)
@@ -138,6 +138,46 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                                    "counter",
                           "command": f"codic launch clear {t.id}"}],
                 seed={"at": lf.get("at", "")}))
+        integ = t.integration or {}
+        if (t.status == "integration_conflict"
+                and int(integ.get("attempts") or 0) > model.RECOVER_CAP):
+            # Issue #142: recovery is bounded separately from implementation
+            # repair. The accepted implementation is preserved; a human
+            # decides between manual resolution and a contract change.
+            out.append(_condition(
+                "integration_unresolved", f"ticket {t.id}", "high",
+                f"{int(integ['attempts'])} integration recovery attempts "
+                f"(cap {model.RECOVER_CAP}); accepted commit "
+                f"{str(integ.get('impl_commit') or '')[:12]} is preserved "
+                f"and waiting: {str(integ.get('reason') or '')[:160]}",
+                tickets=[t.id],
+                evidence={"classification": integ.get("classification"),
+                          "conflict_paths": list(integ.get("conflict_paths") or []),
+                          "impl_commit": integ.get("impl_commit"),
+                          "accepted_reviewer":
+                              (integ.get("accepted") or {}).get("review",
+                                                                {}).get("reviewer")},
+                actions=[{"label": "resolve by hand and submit",
+                          "command": f"codic resolve claim {t.id} "
+                                     "--integrator maint-<name>"},
+                         {"label": "or amend the contract and requeue",
+                          "command": f"codic ticket amend {t.id} ..."}],
+                seed={"attempts": int(integ["attempts"])}))
+        mi = (merge_infra or {}).get(t.id)
+        if (mi and t.status == "merging"
+                and str(mi.get("commit") or "") == str(t.commit or "")
+                and int(mi.get("count") or 0) >= 3):
+            out.append(_condition(
+                "integration_infra", f"ticket {t.id}", "high",
+                "integration keeps failing for infrastructure reasons; "
+                f"the ticket stays merging: {str(mi.get('reason') or '')[:200]}",
+                tickets=[t.id],
+                evidence={"consecutive": int(mi["count"]),
+                          "commit": t.commit, "at": mi.get("at", "")},
+                actions=[{"label": "repair the integration environment; the "
+                                   "next tick retries",
+                          "command": "codic run"}],
+                seed={"at": mi.get("at", "")}))
         if cap is not None and t.repairs >= cap and t.status == "proposed":
             out.append(_condition(
                 "repair_limit", f"ticket {t.id}", "high",

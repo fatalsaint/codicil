@@ -30,6 +30,7 @@ class MergeResult:
     head_changed: bool = False
     evidence: str = ""
     gates: list = field(default_factory=list)
+    conflict_paths: list = field(default_factory=list)
 
 
 class MergeBackend:
@@ -188,11 +189,17 @@ class GitMergeBackend(MergeBackend):
                                        gates=gate_results)
                 mg = self._git_at(clone, "merge", "--no-ff", "--no-commit", commit)
                 if mg.returncode != 0:
+                    # Name the conflicts BEFORE aborting: recovery dispatches
+                    # a resolver against exactly these paths (issue #142).
+                    u = self._git_at(clone, "diff", "--name-only",
+                                     "--diff-filter=U")
+                    conflicts = [p for p in u.stdout.splitlines() if p.strip()]
                     self._git_at(clone, "merge", "--abort")
                     reason = "merge conflict: " + (mg.stderr or mg.stdout).strip()
                     evidence.append(reason)
                     return MergeResult(False, None, reason, base=base,
-                                       evidence="\n".join(evidence))
+                                       evidence="\n".join(evidence),
+                                       conflict_paths=conflicts)
                 ok, gate_results, reason = self._run_gates(
                     clone, gates, timeout, evidence)
                 if not ok:

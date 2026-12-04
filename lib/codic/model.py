@@ -19,7 +19,13 @@ from .events import Event
 # approval_ready = review accepted awaiting final approval; merge_ready =
 # approved awaiting integration; merging = merge intent persisted, in flight.
 STAGES = ("proposed", "implementing", "review_ready", "approval_ready",
-          "merge_ready", "merging", "done", "cancelled")
+          "merge_ready", "merging", "integration_conflict", "done", "cancelled")
+
+# Integration recovery attempts before the fleet stops re-dispatching
+# resolvers and raises a human decision. Implementation attempts and repair
+# allowances are NEVER charged for a recoverable integration conflict; this
+# counter is the separate integration-recovery metric (issue #142).
+RECOVER_CAP = 3
 
 # Consecutive agent-launch failures after which a ticket's claims pause and
 # a visible blocker replaces the claim/attempt loop (issue #140). One retry
@@ -78,6 +84,13 @@ class Ticket:
     acceptance_epoch: int = 0              # lease epoch the evidence applies to
     merge_evidence: str | None = None      # failed integration evidence digest
     merge_verification: dict = field(default_factory=dict)
+    # integration recovery state (issue #142): a recoverable conflict or gate
+    # failure keeps the accepted implementation and runs its own recovery.
+    # Keys: classification, reason, evidence, base (target head), conflict_paths,
+    # impl_commit (the accepted implementation to preserve), attempts, resolver,
+    # resolve_epoch, resolved, resolution, accepted ({commit, review, evidence}
+    # snapshot of the original acceptance before the first resolution).
+    integration: dict = field(default_factory=dict)
     checkpoints: list = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
@@ -113,6 +126,7 @@ class Ticket:
             "acceptance_epoch": self.acceptance_epoch,
             "merge_evidence": self.merge_evidence,
             "merge_verification": dict(self.merge_verification),
+            "integration": dict(self.integration),
             "kind": str(self.contract.get("kind", "")),
             "gate_for": str(self.contract.get("gate_for", "")),
             "checkpoints": list(self.checkpoints),
@@ -432,6 +446,79 @@ def apply(state: State, ev: Event) -> State:
                                           "rejected_commit": t.commit}]
         t.lease_epoch += 1
         t.review = {}
+        t.updated_at = at
+    elif ev.type == "ticket.integration_conflict":
+        # Issue #142: integration failed recoverably (merge conflict or gate
+        # red on the candidate). The accepted implementation and its review
+        # history survive; recovery runs in its own stage with its own
+        # counters - no implementation attempt, no repair charged.
+        t = state.tickets[str(ev.ticket)]
+        prev = dict(t.integration or {})
+        impl = prev.get("impl_commit") or t.commit
+        accepted = prev.get("accepted") or {"commit": t.commit,
+                                            "review": dict(t.review),
+                                            "evidence": t.evidence}
+        if prev.get("resolved"):
+            # a resolution is being reworked: restore the accepted tip so the
+            # next cycle always starts from reviewed engineering, and drop the
+            # unreviewed resolution binding
+            t.commit = impl
+            t.evidence = accepted.get("evidence") or t.evidence
+            t.review = dict(accepted.get("review") or {})
+        t.status = "integration_conflict"
+        t.merge_verification = {}
+        t.integration = {
+            "classification": str(p.get("classification") or "conflict"),
+            "reason": str(p.get("reason") or ""),
+            "evidence": p.get("evidence") or "",
+            "base": str(p.get("base") or ""),
+            "conflict_paths": list(p.get("conflict_paths") or []),
+            "impl_commit": impl,
+            "accepted": accepted,
+            "attempts": int(prev.get("attempts") or 0) + 1,
+            "resolver": None,
+            "resolved": False,
+            "resolve_epoch": int(prev.get("resolve_epoch") or t.lease_epoch),
+        }
+        t.findings = list(t.findings) + [
+            {"integration_failure": str(p.get("reason") or ""),
+             "classification": t.integration["classification"],
+             "evidence": t.integration["evidence"] or None,
+             "commit": t.integration["impl_commit"]}]
+        t.updated_at = at
+    elif ev.type == "ticket.recover_claim":
+        t = state.tickets[str(ev.ticket)]
+        if t.status == "integration_conflict":
+            t.integration = {**(t.integration or {}),
+                             "resolver": str(p["integrator"]),
+                             "resolve_epoch": int(p["resolve_epoch"])}
+            if p.get("base"):
+                t.integration["recover_base"] = str(p["base"])
+        t.updated_at = at
+    elif ev.type == "ticket.resolution_submit":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "review_ready"
+        t.commit = str(p["commit"])
+        t.evidence = str(p["evidence"])
+        t.review = {}          # the resolved tree earns a fresh verdict
+        t.integration = {**(t.integration or {}), "resolved": True,
+                         "resolution": str(p["commit"])}
+        t.updated_at = at
+    elif ev.type == "ticket.integration_escalate":
+        # The resolver proved the conflict is not mechanical: the affected
+        # work returns to implementation as a substantive engineering
+        # finding (this is the one charged transition of the recovery path).
+        t = state.tickets[str(ev.ticket)]
+        t.status = "proposed"
+        t.repairs += 1
+        t.review = {}
+        t.integration = {**(t.integration or {}), "resolver": None,
+                         "resolved": False}
+        t.lease_epoch += 1
+        t.findings = list(t.findings) + [
+            {"integration_defect": str(p.get("reason") or ""),
+             "escalated_by": str(p.get("integrator") or ""),
+             "commit": t.commit}]
         t.updated_at = at
     elif ev.type == "ticket.requeue":
         t = state.tickets[str(ev.ticket)]
