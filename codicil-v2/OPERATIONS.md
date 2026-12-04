@@ -138,6 +138,38 @@ distinct state. The planner prompt requires integration tickets, executable
 entry points, operator workflows, milestone acceptance commands and one project
 gate; `codic boot` writes those objectives when it bootstraps a new project.
 
+## Integration gates
+
+Only the deterministic runner integrates into the protected branch. Approval
+does not publish anything. For each `merge_ready` ticket the controller:
+
+1. re-checks that review and approval bind the exact commit, contract and
+   evidence;
+2. records merge intent;
+3. clones the current target HEAD into an isolated merge checkout;
+4. constructs a tentative merge there;
+5. runs the configured gates in that tentative merged tree;
+6. creates the merge commit and checks the target HEAD is still the base it
+   verified;
+7. publishes with an atomic compare-and-swap update, then verifies the target
+   contains the commit and marks the ticket `done`.
+
+```toml
+[integration]
+branch = "main"
+gates = ["python -m pytest -q", "python -m app --smoke"]
+timeout_secs = 300
+```
+
+Gates are project commands, not language-specific. They run with the isolated
+checkout as the working directory and a per-command timeout. A conflict or
+failed gate aborts the tentative merge, never touches the target branch, stores
+the output as content-addressed evidence, and returns the ticket to `proposed`
+through the normal repair cycle. A HEAD change during verification discards
+the tentative result and the next pass re-evaluates against the new HEAD.
+Merge work is serialized per target branch. A restart after a publish but
+before `done` reconciles from actual Git history and does not merge twice.
+
 ## Resources and validation windows
 
 External resources (a GPU, a shared inference service, a device) are managed by

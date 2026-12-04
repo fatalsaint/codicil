@@ -375,7 +375,10 @@ def t_cli_end_to_end(tmp):
     codic("submit", "1", "--worker", "w1", "--epoch", str(ep), "--commit", "c1", "--evidence", "e1")
     codic("verdict", "1", "accept", "--reviewer", "r1", "--commit", "c1")
     codic("approve", "1", "accept", "--approver", "a1", "--commit", "c1")
-    codic("merge", "1")
+    # Integration is controller-only; there is no manual CLI merge.
+    c = Controller(f)
+    c.merge_start("ms-1", "1", actor=MAINT)
+    c.merge_complete("mc-1", "1", merge_commit="merge-1", actor=MAINT)
     # now 2 is ready; claim it with a stable intent id
     out = json.loads(codic("claim", "2", "--worker", "w2", "--op-id", "n2").stdout)
     assert out["ticket"] == "2" and out["op"] == "committed", out

@@ -39,7 +39,7 @@ from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
 from .fs import now_utc, sha256_bytes
 from .intents import Intents
-from .merge import MockMergeBackend
+from .merge import GitMergeBackend, MockMergeBackend
 from .reconciler import reconcile
 from .supervisor import Supervisor
 
@@ -870,16 +870,56 @@ class Runner:
             if viol:
                 try:
                     self.c.merge_fail(f"mf-{t.id}-{c8}", t.id,
-                                      reason=f"write-scope violation: {viol}", actor=MERGE)
+                                      reason=f"write-scope violation: {viol}",
+                                      evidence=f"write-scope violation: {viol}",
+                                      actor=MERGE)
                 except Rejection:
                     pass
                 continue
             if self.merge.contains(t.commit, self.target):
                 # a prior attempt already landed it (crash after integrate):
                 # reconcile to done from actual state, never re-merge blindly
-                self._complete(t.id, c8, f"merge-{t.commit}")
+                head = (self.merge.head(self.target)
+                        if isinstance(self.merge, GitMergeBackend)
+                        else f"merge-{t.commit}")
+                self._complete(t.id, c8, head)
                 self._cleanup_worktree(t)
                 merged.append(t.id)
+                continue
+            if isinstance(self.merge, GitMergeBackend):
+                res = None
+                for _ in range(3):
+                    res = self.merge.integrate_verified(
+                        t.id, t.commit, self.target,
+                        gates=self.c.capacity.integration_gates,
+                        timeout=self.c.capacity.integration_timeout)
+                    if not res.head_changed:
+                        break
+                if res is None:
+                    continue
+                if res.head_changed:
+                    # re-evaluate against the new HEAD on the next tick
+                    continue
+                if res.ok and self.merge.contains(t.commit, self.target):
+                    self._complete(t.id, c8, res.merge_commit)
+                    self._cleanup_worktree(t)
+                    merged.append(t.id)
+                elif res.ok:
+                    try:
+                        self.c.merge_fail(
+                            f"mf-{t.id}-{c8}", t.id,
+                            reason="integration reported success but commit is not "
+                                   "on the target branch",
+                            evidence=res.evidence, actor=MERGE)
+                    except Rejection:
+                        pass
+                else:
+                    try:
+                        self.c.merge_fail(f"mf-{t.id}-{c8}", t.id,
+                                          reason=res.reason,
+                                          evidence=res.evidence, actor=MERGE)
+                    except Rejection:
+                        pass
                 continue
             res = self.merge.integrate(t.id, t.commit, self.target)
             if res.ok and self.merge.contains(t.commit, self.target):
@@ -888,7 +928,8 @@ class Runner:
                 merged.append(t.id)
             elif not res.ok:
                 try:
-                    self.c.merge_fail(f"mf-{t.id}-{c8}", t.id, reason=res.reason, actor=MERGE)
+                    self.c.merge_fail(f"mf-{t.id}-{c8}", t.id, reason=res.reason,
+                                      evidence=res.evidence, actor=MERGE)
                 except Rejection:
                     pass
         return merged

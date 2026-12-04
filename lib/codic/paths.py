@@ -165,6 +165,8 @@ CAPACITY_TEMPLATE = """\
 #
 # [integration]
 # branch = "main"
+# gates = ["python -m pytest -q"]  # run in the tentative merged tree
+# timeout_secs = 300
 #
 # [harness]
 # backend = "herdr"                # herdr | mock | none

@@ -104,6 +104,7 @@ independent_of = ["implementer", "reviewer"]
 
 [integration]
 branch = "main"
+gates = ["python -m pytest -q"]   # run in the tentative merged tree
 
 [harness]
 backend = "herdr"            # herdr | mock | none
@@ -198,7 +199,8 @@ Everything is rebuilt from the journal on restart; nothing lives in memory.
   execution `agent_model` and `agent`.
 - `[roles.<role>]` `models` (ordered eligible list), optional `limit`,
   `reserved`, `independent_of`, `resources`.
-- `[integration] branch` protected branch the runner merges into.
+- `[integration] branch`, `gates` (commands run in the tentative merged
+  tree), `timeout_secs` (bounded integration verification).
 - `[harness] backend` (`herdr|mock|none`), `herdr_session`, `workspace`.
 - `[coding_agent] default` and `[coding_agents.<kind>]` `launch`,
   `model_flag`, `extra_args`, `herdr_kind`.
@@ -317,7 +319,7 @@ codic law apply            # record the current law revision
 | `codic status` / `codic board` / `codic events` | observe |
 | `codic ticket add|show|amend|prioritize` | author and adjust work |
 | `codic claim` / `codic submit` | manual worker protocol |
-| `codic verdict` / `codic approve` / `codic merge` | verification and integration |
+| `codic verdict` / `codic approve` | independent review and approval |
 | `codic requeue|hold|resume|cancel` | maintainer lifecycle |
 | `codic objectives` / `codic decisions` / `codic decide <id>` | progress and stable human decisions |
 | `codic blockers` | actionable human decisions (non-zero exit if any) |
@@ -376,8 +378,11 @@ proposed -> implementing -> review_ready -> approval_ready -> merge_ready -> mer
   changed contract or commit invalidates a stale verdict.
 - Before merge, the changed paths are checked against the ticket's declared
   `files`; a change outside scope fails closed.
-- Merge is serialized and verified against real Git history before a ticket is
-  marked done.
+- The controller constructs a tentative merge in an isolated clone of the
+  actual target HEAD, runs `[integration].gates` against that merged tree, and
+  publishes with a compare-and-swap only if gates pass and HEAD is unchanged.
+- Merge is serialized per target branch and verified against real Git history
+  before a ticket is marked done. Gate output is durable evidence on failure.
 
 An agent never reviews or approves its own work; the controller refuses it by
 identity. When `strict_family_separation` is on, the reviewer and approver model

@@ -12,9 +12,13 @@ without git. GitMergeBackend performs real `git merge` for production.
 """
 from __future__ import annotations
 
+import re
+import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from .fs import single_writer
 
 
 @dataclass
@@ -22,6 +26,10 @@ class MergeResult:
     ok: bool
     merge_commit: str | None
     reason: str = ""
+    base: str = ""
+    head_changed: bool = False
+    evidence: str = ""
+    gates: list = field(default_factory=list)
 
 
 class MergeBackend:
@@ -65,11 +73,159 @@ class MockMergeBackend(MergeBackend):
 
 
 class GitMergeBackend(MergeBackend):
-    """Real git integration on a repository checkout. The runner is the only
-    caller, so merges are serialized by the single-writer lock; no agent pushes
-    to the protected branch directly."""
+    """Real git integration. Integration is controller-owned and serialized per
+    target branch. A tentative merge is constructed in an isolated clone from
+    the actual target HEAD, configurable gates run against that merged tree,
+    and the target is published with a compare-and-swap update only if every
+    gate passed and HEAD is still the base that was verified."""
     def __init__(self, repo_dir: Path):
         self.repo = Path(repo_dir)
+
+    def head(self, target: str) -> str:
+        cp = self._git("rev-parse", f"refs/heads/{target}")
+        return cp.stdout.strip() if cp.returncode == 0 else ""
+
+    def _clone_at(self, tag: str, base: str) -> Path:
+        root = self.repo / ".codic" / "state" / "merges"
+        path = root / re.sub(r"[^A-Za-z0-9_.-]", "-", tag)[:120]
+        shutil.rmtree(path, ignore_errors=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["git", "clone", "--quiet", "--shared",
+                            str(self.repo), str(path)],
+                           capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            raise RuntimeError(f"clone failed: {r.stderr.strip()}")
+        c = self._git_at(path, "checkout", "--quiet", "--detach", base)
+        if c.returncode != 0:
+            raise RuntimeError(f"checkout {base} failed: {c.stderr.strip()}")
+        return path
+
+    def _git_at(self, cwd: Path, *args, timeout: int = 120):
+        return subprocess.run(["git", "-C", str(cwd), *args],
+                              capture_output=True, text=True, timeout=timeout)
+
+    def integrate_verified(self, ticket: str, commit: str, target: str, *,
+                           gates=None, timeout: int = 300) -> MergeResult:
+        """Tentative merge, isolated gate execution, CAS publish.
+
+        The target branch is never touched until every gate passes. A HEAD
+        change during verification returns `head_changed` with no publish, so
+        the caller re-evaluates against the new HEAD.
+        """
+        gates = [str(g) for g in (gates or [])]
+        timeout = int(timeout or 300)
+        safe_target = re.sub(r"[^A-Za-z0-9_.-]", "-", target)
+        lock = self.repo / ".codic" / "state" / "locks" / f"merge-{safe_target}.lock"
+        with single_writer(lock):
+            base = self.head(target)
+            if not base:
+                return MergeResult(False, None, f"target branch {target!r} has no HEAD")
+            tag = f"{ticket}-{base[:12]}-{commit[:12]}"
+            clone = None
+            evidence = [f"# Integration evidence for {ticket}",
+                        f"target: {target}", f"base: {base}",
+                        f"candidate: {commit}", ""]
+            try:
+                clone = self._clone_at(tag, base)
+                mg = self._git_at(clone, "merge", "--no-ff", "--no-commit", commit)
+                if mg.returncode != 0:
+                    self._git_at(clone, "merge", "--abort")
+                    reason = "merge conflict: " + (mg.stderr or mg.stdout).strip()
+                    evidence.append(reason)
+                    return MergeResult(False, None, reason, base=base,
+                                       evidence="\n".join(evidence))
+                gate_results = []
+                for gate in gates:
+                    evidence.append(f"$ {gate}")
+                    try:
+                        cp = subprocess.run(["bash", "-lc", gate], cwd=clone,
+                                            capture_output=True, text=True,
+                                            timeout=timeout)
+                        rc, out, err = cp.returncode, cp.stdout, cp.stderr
+                    except subprocess.TimeoutExpired:
+                        rc, out, err = 124, "", f"timed out after {timeout}s"
+                    gate_results.append({"gate": gate, "rc": rc,
+                                         "stdout": out[-20000:],
+                                         "stderr": err[-8000:]})
+                    evidence += [f"exit: {rc}"]
+                    if out:
+                        evidence += ["stdout:", out[-20000:]]
+                    if err:
+                        evidence += ["stderr:", err[-8000:]]
+                    if rc != 0:
+                        self._git_at(clone, "merge", "--abort")
+                        reason = f"integration gate failed: {gate} (exit {rc})"
+                        evidence.append(reason)
+                        return MergeResult(False, None, reason, base=base,
+                                           evidence="\n".join(evidence),
+                                           gates=gate_results)
+                # HEAD may have moved while gates ran; the tentative tree is
+                # then stale even though it passed.
+                if self.head(target) != base:
+                    reason = "target HEAD changed during gate verification"
+                    evidence.append(reason)
+                    return MergeResult(False, None, reason, base=base,
+                                       head_changed=True,
+                                       evidence="\n".join(evidence),
+                                       gates=gate_results)
+                cm = self._git_at(
+                    clone, "-c", "user.name=Codicil",
+                    "-c", "user.email=codic@invalid", "commit", "-q", "-m",
+                    f"Integrate ticket {ticket} ({commit[:12]})")
+                if cm.returncode != 0:
+                    reason = f"tentative merge commit failed: {cm.stderr.strip()}"
+                    evidence.append(reason)
+                    return MergeResult(False, None, reason, base=base,
+                                       evidence="\n".join(evidence),
+                                       gates=gate_results)
+                merge_sha = self._git_at(clone, "rev-parse", "HEAD").stdout.strip()
+                # A final CAS publish. If HEAD moved between the check and this
+                # update, update-ref refuses and the caller retries.
+                safe_tag = re.sub(r"[^A-Za-z0-9_.-]", "-", tag)[:100]
+                branch = f"codic-merge-{safe_tag}"
+                self._git_at(clone, "branch", "-f", branch, merge_sha)
+                ref = f"refs/codic/merge/{safe_tag}"
+                f = self._git("fetch", "--quiet", str(clone),
+                              f"+refs/heads/{branch}:{ref}")
+                if f.returncode != 0:
+                    reason = f"fetch tentative merge failed: {f.stderr.strip()}"
+                    evidence.append(reason)
+                    return MergeResult(False, None, reason, base=base,
+                                       evidence="\n".join(evidence),
+                                       gates=gate_results)
+                up = self._git("update-ref", f"refs/heads/{target}", merge_sha, base)
+                self._git("update-ref", "-d", ref)
+                if up.returncode != 0:
+                    reason = "target HEAD changed before publish"
+                    evidence.append(reason)
+                    return MergeResult(False, None, reason, base=base,
+                                       head_changed=True,
+                                       evidence="\n".join(evidence),
+                                       gates=gate_results)
+                if self.head(target) != merge_sha:
+                    reason = "published merge is not the target HEAD"
+                    evidence.append(reason)
+                    return MergeResult(False, None, reason, base=base,
+                                       head_changed=True,
+                                       evidence="\n".join(evidence),
+                                       gates=gate_results)
+                # Keep a checked-out integration worktree in sync when it is
+                # clean. Never discard operator changes.
+                current = self._git("symbolic-ref", "--quiet", "--short", "HEAD")
+                if current.returncode == 0 and current.stdout.strip() == target:
+                    status = self._git("status", "--porcelain")
+                    if status.returncode == 0 and not status.stdout.strip():
+                        self._git("reset", "--hard", "--quiet", merge_sha)
+                evidence.append(f"published merge: {merge_sha}")
+                return MergeResult(True, merge_sha, "", base=base,
+                                   evidence="\n".join(evidence),
+                                   gates=gate_results)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                return MergeResult(False, None, f"integration setup failed: {e}",
+                                   base=base, evidence="\n".join(evidence + [str(e)]))
+            finally:
+                if clone is not None:
+                    shutil.rmtree(clone, ignore_errors=True)
 
     def _git(self, *args, timeout: int = 120) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "-C", str(self.repo), *args],
@@ -78,14 +234,3 @@ class GitMergeBackend(MergeBackend):
     def contains(self, commit: str, target: str) -> bool:
         cp = self._git("merge-base", "--is-ancestor", commit, target)
         return cp.returncode == 0
-
-    def integrate(self, ticket: str, commit: str, target: str) -> MergeResult:
-        co = self._git("checkout", target)
-        if co.returncode != 0:
-            return MergeResult(False, None, f"checkout {target} failed: {co.stderr.strip()}")
-        mg = self._git("merge", "--no-ff", "-m", f"Merge ticket {ticket} ({commit})", commit)
-        if mg.returncode != 0:
-            self._git("merge", "--abort")
-            return MergeResult(False, None, f"merge conflict: {mg.stderr.strip()}")
-        head = self._git("rev-parse", "HEAD")
-        return MergeResult(True, head.stdout.strip(), "")

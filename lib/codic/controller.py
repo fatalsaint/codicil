@@ -729,12 +729,15 @@ class Controller:
                     {"ticket": str(tid), "status": "done", "merge_commit": merge_commit})
         return self._transact(op_id, "ticket.merge_complete", str(tid), actor, build)
 
-    def merge_fail(self, op_id, tid, *, reason, actor) -> Outcome:
+    def merge_fail(self, op_id, tid, *, reason, evidence="", actor) -> Outcome:
         def build(state: model.State):
             t = self._need(state, tid)
             if t.status != "merging":
                 raise Rejection(f"ticket {tid} is {t.status}, not merging")
-            return {"reason": reason}, {"ticket": str(tid), "status": "proposed"}
+            digest = evstore.store(self.f.evidence_dir, str(evidence)) if evidence else ""
+            return ({"reason": reason, "evidence": digest},
+                    {"ticket": str(tid), "status": "proposed",
+                     "evidence_digest": digest})
         return self._transact(op_id, "ticket.merge_fail", str(tid), actor, build)
 
     # -- maintainer lifecycle ---------------------------------------------

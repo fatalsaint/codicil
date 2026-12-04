@@ -50,7 +50,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                          "evidence_digest": False, "model": False, "family": False},
     "ticket.merge_start":   {},
     "ticket.merge_complete": {"merge_commit": True},
-    "ticket.merge_fail":    {"reason": True},
+    "ticket.merge_fail":    {"reason": True, "evidence": False},
     "ticket.requeue":   {"reason": True},
     "ticket.amend":     {"contract": True, "contract_digest": True,
                          "contract_rev": True, "by": False, "deps": False,

@@ -58,6 +58,7 @@ class Ticket:
     lease_deadline: str = ""
     quarantined: bool = False
     gate_ok: bool = False                  # deterministic acceptance evidence passed
+    merge_evidence: str | None = None      # failed integration evidence digest
     checkpoints: list = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
@@ -83,6 +84,7 @@ class Ticket:
             "impl_model": self.impl_model, "impl_worker": self.impl_worker,
             "merge_commit": self.merge_commit,
             "quarantined": self.quarantined, "gate_ok": self.gate_ok,
+            "merge_evidence": self.merge_evidence,
             "kind": str(self.contract.get("kind", "")),
             "gate_for": str(self.contract.get("gate_for", "")),
             "checkpoints": list(self.checkpoints),
@@ -317,12 +319,15 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         t.status = "done"
         t.merge_commit = p["merge_commit"]
+        t.merge_evidence = None
         t.updated_at = at
     elif ev.type == "ticket.merge_fail":
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
         t.repairs += 1
+        t.merge_evidence = p.get("evidence") or None
         t.findings = list(t.findings) + [{"merge_failure": p["reason"],
+                                          "evidence": t.merge_evidence,
                                           "rejected_commit": t.commit}]
         t.lease_epoch += 1
         t.review = {}

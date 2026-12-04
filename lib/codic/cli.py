@@ -289,17 +289,6 @@ def cmd_approve(f: Codic, a) -> int:
                            actor={"role": "approver", "id": a.approver}))
 
 
-def cmd_merge(f: Codic, a) -> int:
-    """Record an integration the operator has performed out-of-band: move the
-    approved ticket through merging and, once done, to done. The autonomous
-    runner performs the git-verified path itself; this is the manual entry."""
-    c = Controller(f)
-    base = _op(a)
-    c.merge_start(base + ":start", a.id, actor=MAINT)
-    mc = a.merge_commit or f"merge-{a.id}"
-    return _emit(c.merge_complete(base + ":done", a.id, merge_commit=mc, actor=MAINT))
-
-
 def cmd_requeue(f: Codic, a) -> int:
     return _emit(Controller(f).requeue(_op(a), a.id, reason=a.reason, actor=MAINT))
 
@@ -1088,10 +1077,6 @@ def build_parser() -> argparse.ArgumentParser:
     acp.add_argument("--corrective-file", default="")
     acp.add_argument("--role", default="integrator"); acp.add_argument("--actor-id", default="")
     acp.set_defaults(fn=cmd_accept)
-
-    mg = sub.add_parser("merge"); mut(mg)
-    mg.add_argument("id"); mg.add_argument("--merge-commit", default="")
-    mg.set_defaults(fn=cmd_merge)
 
     fl = sub.add_parser("fleet"); mut(fl)
     fl.add_argument("action", choices=["start", "pause", "resume", "drain", "stop"])

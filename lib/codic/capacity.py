@@ -77,6 +77,8 @@ class Capacity:
     providers: dict = field(default_factory=dict)
     resources: dict = field(default_factory=dict)
     integration_branch: str = "main"
+    integration_gates: list = field(default_factory=list)
+    integration_timeout: int = 300
     harness: dict = field(default_factory=dict)
     coding_agents: dict = field(default_factory=dict)
     coding_agent_default: str = ""
@@ -105,7 +107,15 @@ class Capacity:
         cap.models = {m: dict(v) for m, v in raw.get("models", {}).items()}
         cap.providers = {p: dict(v) for p, v in raw.get("providers", {}).items()}
         cap.resources = {r: dict(v) for r, v in raw.get("resources", {}).items()}
-        cap.integration_branch = raw.get("integration", {}).get("branch", "main")
+        integ = raw.get("integration", {})
+        cap.integration_branch = integ.get("branch", "main")
+        gates = integ.get("gates", [])
+        if isinstance(gates, str):
+            gates = [gates]
+        cap.integration_gates = [str(g) for g in gates]
+        cap.integration_timeout = int(integ.get("timeout_secs", 300) or 300)
+        if cap.integration_timeout < 1:
+            raise CapacityError("integration.timeout_secs must be >= 1")
         cap.harness = dict(raw.get("harness", {}))
         cap.coding_agents = {k: dict(v) for k, v in raw.get("coding_agents", {}).items()}
         cap.coding_agent_default = str(raw.get("coding_agent", {}).get("default", ""))
