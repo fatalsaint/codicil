@@ -113,6 +113,15 @@ def _slug(tid: str) -> str:
     return (s or "t")[:20]
 
 
+def implementation_base(t, target: str) -> str:
+    """A repair attempt continues from the rejected commit so the reviewed
+    implementation is present in the clone; a fresh attempt branches from the
+    integration target."""
+    if int(getattr(t, "repairs", 0) or 0) > 0 and getattr(t, "commit", ""):
+        return t.commit
+    return target
+
+
 class Runner:
     # Protocol failures (finished without submission after correction) at
     # the same evidence stop re-dispatch for a stage after this many.
@@ -661,7 +670,8 @@ sys.exit(0 if ok else 1)
                 # to the model chosen on first use, so a reused clone keeps a
                 # stale (often global) model even after opencode.json changes.
                 worktree.remove(self.c.f.repo, t.id, epoch)
-                clone = worktree.ensure(self.c.f.repo, t.id, epoch, self.target)
+                clone = worktree.ensure(self.c.f.repo, t.id, epoch,
+                                        implementation_base(t, self.target))
                 self._write_agent_model(clone, model)
                 kind = cap.agent_kind(model)
                 self.agents.start(agent, kind, str(clone),
@@ -899,7 +909,8 @@ sys.exit(0 if ok else 1)
                         agent_worker.finalize_implement(
                             self.c.f.root, self.c.f.repo, self.bin, tid, epoch,
                             str(env.get("worker") or f"w-{_slug(tid)}"),
-                            str(env.get("model", "")), str(intent.get("cwd") or ""))
+                            str(env.get("model", "")), str(intent.get("cwd") or ""),
+                            base=self.target)
                     except Exception as e:  # noqa: BLE001
                         self._protocol_fail(
                             name, intent, t, f"controller finalize failed: {e}")
@@ -1440,7 +1451,8 @@ sys.exit(0 if ok else 1)
         if not isinstance(self.merge, GitMergeBackend):
             return []
         return worktree.verify_scope(self.merge.repo, t.commit,
-                                     list(t.contract.get("files", [])))
+                                     list(t.contract.get("files", [])),
+                                     base=self.target)
 
     def _cleanup_worktree(self, t) -> None:
         from .merge import GitMergeBackend
