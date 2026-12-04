@@ -410,6 +410,21 @@ def cmd_resources(f: Codic, a) -> int:
     return 0
 
 
+def cmd_budget(f: Codic, a) -> int:
+    c = Controller(f)
+    if a.action == "list":
+        state = c.state()
+        print(json.dumps({"currency": c.policy.currency,
+                          "require_cap": c.policy.require_cap,
+                          "caps": c.policy.caps,
+                          "instances": state.budgets}, sort_keys=True))
+        return 0
+    if a.action == "spend":
+        return _emit(c.budget_spend(_op(a), a.key, usd=a.usd, tokens=a.tokens,
+                                    note=a.note, actor=MAINT))
+    return 2
+
+
 def cmd_resource(f: Codic, a) -> int:
     from datetime import datetime, timedelta, timezone
     c = Controller(f)
@@ -1136,6 +1151,13 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("board"); b.set_defaults(fn=cmd_board)
     st = sub.add_parser("status"); st.set_defaults(fn=cmd_status)
     rs = sub.add_parser("resources"); rs.set_defaults(fn=cmd_resources)
+    bd = sub.add_parser("budget")
+    bd.add_argument("action", choices=["list", "spend"])
+    bd.add_argument("key", nargs="?", default="")
+    bd.add_argument("--usd", type=float, default=0.0)
+    bd.add_argument("--tokens", type=int, default=0)
+    bd.add_argument("--note", default="")
+    mut(bd); bd.set_defaults(fn=cmd_budget)
     rc = sub.add_parser("resource"); rc.add_argument("action", choices=["drain", "resume"])
     rc.add_argument("name"); mut(rc); rc.set_defaults(fn=cmd_resource)
     po = sub.add_parser("policy")

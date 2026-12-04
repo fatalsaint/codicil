@@ -384,6 +384,21 @@ only if its class is granted and the budget allows.
 | `amendment.scope_files` | list of globs | `[]` | Scope used by `in_scope`. |
 | `budget.metered` | `deny` \| `allow` | `deny` | Whether metered claims run at all. |
 | `budget.cap_claims` | int | `0` = uncapped | Maximum concurrent metered claims when allowed. |
+| `budget.require_cap` | bool | `false` | Metered claims refuse unless a `[budget.caps.*]` entry matches (default deny). |
+| `budget.currency` | `USD` | `USD` | The only supported cap currency. |
+
+`[budget.caps.<name>]` entries are bounded, revocable spend authorizations.
+A claim reserves the selected model's `est_usd` against the matching window
+instance; actual cost is recorded from the harness, never from agent output.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `ticket` / `profile` / `models` | str / str / list | unset = any | Scoping; a set field must match exactly. |
+| `limit_usd` | float > 0 | unset | Monetary ceiling for the window. |
+| `limit_tokens` | int > 0 | unset | Secondary ceiling where tokens are reliable. |
+| `window` | `assignment` \| `ticket` \| `day` | `assignment` | Spend aggregation window. |
+| `on_exhaustion` | `stop` \| `quarantine` \| `refuse` | `stop` | End the agent and fence the attempt; additionally hold the ticket for a maintainer; or only refuse the next admission. |
+| `allow_unknown` | bool | `false` | Admit when no cost reader exists for the agent kind. Unreadable cost otherwise fails closed. |
 
 ### objectives.toml
 

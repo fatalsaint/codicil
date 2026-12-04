@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import capacity as capacity_mod
-from . import contracts, eligibility, laws, model, planning, policy as policy_mod, projections
+from . import budgets, contracts, costing, eligibility, laws, model, planning, policy as policy_mod, projections
 from . import resources as res_mod
 from . import evidence as evstore
 from . import objectives as obj_mod
@@ -185,6 +185,7 @@ class Controller:
     def claim(self, op_id, tid, *, worker, actor, model_id=None, resources=None,
               session=None) -> Outcome:
         def build(state: model.State):
+            cap_locks: dict[str, dict] = {}
             if state.admission != "running":
                 raise Rejection(f"admission is {state.admission}; no new claims")
             t = state.get(tid)
@@ -292,6 +293,53 @@ class Controller:
                 ok, why = self.policy.budget_allows(True, self._metered_claims(state))
                 if not ok:
                     raise Rejection(f"budget: {why}")
+            # spend caps: bounded monetary/token ceilings. A metered claim
+            # matches the caps scoped to its ticket/profile/model; the claim
+            # reserves its estimated cost against the window instance and is
+            # refused when the cap is exhausted or the estimate exceeds the
+            # remaining budget. Unknown/unreadable cost fails closed unless
+            # the cap explicitly allows it. A cap never authorizes a model
+            # for a ticket it does not name.
+            if self.capacity.enabled and sel_model and self.capacity.is_metered(sel_model):
+                prof = model.effective_profile(t, self.capacity.profile_default)
+                matching = self.policy.caps_for(ticket=str(tid), profile=prof,
+                                                model=sel_model)
+                if self.policy.require_cap and not matching:
+                    raise Rejection(
+                        f"budget: metered model {sel_model!r} needs an open spend "
+                        f"cap; no [budget.caps.*] matches ticket {tid} "
+                        f"profile {prof!r} (default-deny)")
+                est = float(self.capacity.models.get(sel_model, {}).get("est_usd", 0) or 0)
+                today = now_utc()[:10]
+                for cname, cc in sorted(matching.items()):
+                    ckey = budgets.instance_key(cname, cc["window"], str(tid),
+                                                t.lease_epoch + 1, today)
+                    ce = state.budgets.get(ckey) or {}
+                    if ce.get("exhausted"):
+                        raise Rejection(
+                            f"budget: cap {cname!r} exhausted at "
+                            f"{ce.get('spent_usd', 0)} USD / "
+                            f"{ce.get('spent_tokens', 0)} tokens ({ckey})")
+                    if cc["limit_usd"] and est > 0:
+                        remaining = cc["limit_usd"] - ce.get("spent_usd", 0.0) \
+                            - ce.get("reserved_usd", 0.0)
+                        if est > remaining + 1e-9:
+                            raise Rejection(
+                                f"budget: estimated cost {est} USD for "
+                                f"{sel_model} exceeds the remaining {round(remaining, 6)} "
+                                f"USD of cap {cname!r}")
+                    if not cc["allow_unknown"] and not costing.cost_reportable(
+                            self.capacity, sel_model):
+                        raise Rejection(
+                            f"budget: cap {cname!r} requires readable cost; no "
+                            f"cost reader for agent kind "
+                            f"{self.capacity.agent_kind(sel_model)!r} (set "
+                            f"allow_unknown only for trusted free-tier keys)")
+                    cap_locks[cname] = {"key": ckey, "est": est,
+                                        "window": cc["window"],
+                                        "limit_usd": cc["limit_usd"],
+                                        "limit_tokens": cc["limit_tokens"],
+                                        "on_exhaustion": cc["on_exhaustion"]}
             drains: list[str] = []
             if is_window:
                 for r in res:
@@ -311,6 +359,7 @@ class Controller:
                        "provider": provider, "resources": res, "session": session,
                        "family": family,
                        "kind": "window" if is_window else "implement",
+                       "cap_locks": cap_locks,
                        "drains": drains,
                        "drain_reason": (f"window {tid}" if is_window else ""),
                        "workload": (str(t.contract.get("workload", "")) if is_window else ""),
@@ -447,6 +496,33 @@ class Controller:
         return self._transact(op_id, "worker.end", None, actor, build)
 
     # -- external resource lifecycle (SPEC 8) -----------------------------
+    def budget_spend(self, op_id, key, *, usd=0.0, tokens=0, actor,
+                     report_usd=None, report_tokens=None, note="") -> Outcome:
+        """Record actual metered usage against a cap window instance:
+        cumulative from the cost reader (via report_* deltas) or a
+        maintainer-recorded amount. Crossing the instance's snapshot limits
+        marks it exhausted; the runner enforces the cap's on_exhaustion."""
+        def build(state: model.State):
+            e = state.budgets.get(str(key))
+            if e is None:
+                raise Rejection(f"no budget cap instance {key!r}")
+            if float(usd or 0) < 0 or int(tokens or 0) < 0:
+                raise Rejection("budget spend must be >= 0")
+            payload = {"key": str(key), "usd": float(usd or 0),
+                       "tokens": int(tokens or 0), "note": str(note or "")}
+            if report_usd is not None:
+                payload["report_usd"] = float(report_usd)
+            if report_tokens is not None:
+                payload["report_tokens"] = int(report_tokens)
+            after = budgets.spend(dict((k, dict(v)) for k, v in state.budgets.items()),
+                                  str(key), payload["usd"], payload["tokens"],
+                                  report_usd, report_tokens)
+            result = {"key": str(key), "spent_usd": after["spent_usd"],
+                      "spent_tokens": after["spent_tokens"],
+                      "exhausted": bool(after["exhausted"])}
+            return payload, result
+        return self._transact(op_id, "budget.spend", str(key), actor, build)
+
     def resource_acquire(self, op_id, resource, *, session, deadline, actor) -> Outcome:
         """Begin bringing a reserved resource up for its holder: run pre-exec
         hooks via a detached supervisor. Only a held, free resource acquires."""

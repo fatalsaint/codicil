@@ -115,6 +115,17 @@ def _board(state: model.State, cap: Capacity, memo: dict[str, int]) -> str:
         for t in eligibility.priority_order(state, held, memo):
             out.append(f"- {t.id} {t.title} "
                        f"({_label(cap, t, memo.get(t.id, t.priority))})")
+    if state.budgets:
+        out.append("")
+        out.append(f"## spend caps ({len(state.budgets)})")
+        for key in sorted(state.budgets):
+            e = state.budgets[key]
+            lim = e.get("limit_usd") or "unbounded"
+            flags = " exhausted" if e.get("exhausted") else ""
+            flags += " closed" if e.get("closed") else ""
+            out.append(f"- {key}: {e.get('spent_usd', 0)} / {lim} USD, "
+                       f"{e.get('spent_tokens', 0)} tokens reserved "
+                       f"{e.get('reserved_usd', 0)}{flags}")
     return "\n".join(out) + "\n"
 
 

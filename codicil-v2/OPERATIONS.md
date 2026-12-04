@@ -198,6 +198,43 @@ A metered model needs its cost class granted AND the metered budget enabled;
 `cost = "unknown"` is never treated as free. Concurrency, provider quota and
 the monetary budget are separate limits. `codic policy` shows the loaded policy.
 
+### Spend caps
+
+Standing authority says a class MAY run; a cap says an assignment MAY spend
+only so much. Caps live in `policy.toml` and are bounded, auditable and
+revocable without enabling paid spending for the rest of the fleet:
+
+```toml
+[budget]
+metered = "allow"
+require_cap = true              # metered claims refuse unless a cap matches
+
+[budget.caps.t24_glm]
+ticket = "24"                   # any of ticket/profile/models; unset = any
+profile = "glm_24"
+models = ["glm_plan"]
+limit_usd = 5.00                # and/or limit_tokens
+window = "assignment"           # assignment | ticket | day
+on_exhaustion = "stop"          # stop | quarantine | refuse
+allow_unknown = false           # refuse when no cost reader exists
+```
+
+At claim the selected model's `est_usd` (capacity.toml) is reserved against
+the matching window instance: an exhausted cap, or an estimate above the
+remaining budget, refuses admission. While the assignment runs, the runner
+records actual cost and tokens from the harness (OpenCode sessions, keyed by
+the attempt's unique clone directory — never from agent output); maintainers
+of other harnesses record real spend with
+`codic budget spend <key> --usd 1.20 --op B1`. Crossing the limit marks the
+instance exhausted and the cap acts: `stop` ends the agent session and fences
+the attempt (a protocol failure: no verdict, no escalation), `quarantine`
+additionally fences the ticket until a maintainer resumes it, `refuse` blocks
+only the next admission. Reservations release automatically when the claim
+ends; an assignment-window instance closes with it. The board shows every open
+instance with spent/limit; `codic budget list` shows caps and instances.
+Unknown or unreadable cost fails closed: admission refuses unless the cap
+sets `allow_unknown = true`.
+
 ## Objectives, milestones and planning
 
 Ticket progress is derived from done (accepted+integrated) work, so it is

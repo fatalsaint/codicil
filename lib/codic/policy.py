@@ -20,12 +20,15 @@ is ignored, an unknown enum value fails closed at load.
 from __future__ import annotations
 
 import fnmatch
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 AMEND_SCOPES = ("none", "in_scope", "all")
 METERED_MODES = ("deny", "allow")
+CAP_WINDOWS = ("assignment", "ticket", "day")
+CAP_ACTIONS = ("stop", "quarantine", "refuse")
 
 
 class PolicyError(Exception):
@@ -44,6 +47,14 @@ class Policy:
     # monetary budget for metered work
     metered: str = "deny"          # deny | allow  (standing metered spend)
     cap_claims: int = 0            # 0 = uncapped; else max metered claims
+    # spend caps: bounded, auditable, revocable monetary/token ceilings for
+    # metered work ([budget.caps.<name>]). A cap scopes to ticket, profile,
+    # models or any combination; it never authorizes a model for a ticket it
+    # does not match. require_cap turns metered admission into default-deny:
+    # a metered claim with no open matching cap is refused.
+    require_cap: bool = False
+    currency: str = "USD"          # the only currency caps are expressed in
+    caps: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> "Policy":
@@ -64,13 +75,72 @@ class Policy:
         cap = int(budget.get("cap_claims", 0))
         if cap < 0:
             raise PolicyError("budget.cap_claims must be >= 0")
+        currency = str(budget.get("currency", "USD"))
+        if currency.upper() != "USD":
+            raise PolicyError("budget.currency: USD is the only supported cap currency")
+        caps: dict = {}
+        for name, cc in (budget.get("caps") or {}).items():
+            key = str(name).strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", key):
+                raise PolicyError(f"budget.caps name {name!r} is not key-safe")
+            if not isinstance(cc, dict):
+                raise PolicyError(f"budget.caps.{key} must be a table")
+            if cc.get("limit_usd") is None and cc.get("limit_tokens") is None:
+                raise PolicyError(f"budget.caps.{key} needs limit_usd and/or limit_tokens")
+            limit_usd = 0.0
+            if cc.get("limit_usd") is not None:
+                limit_usd = float(cc["limit_usd"])
+                if limit_usd <= 0:
+                    raise PolicyError(f"budget.caps.{key}.limit_usd must be > 0")
+            limit_tokens = 0
+            if cc.get("limit_tokens") is not None:
+                limit_tokens = int(cc["limit_tokens"])
+                if limit_tokens <= 0:
+                    raise PolicyError(f"budget.caps.{key}.limit_tokens must be > 0")
+            window = str(cc.get("window", "assignment"))
+            if window not in CAP_WINDOWS:
+                raise PolicyError(f"budget.caps.{key}.window must be one of {CAP_WINDOWS}")
+            action = str(cc.get("on_exhaustion", "stop"))
+            if action not in CAP_ACTIONS:
+                raise PolicyError(f"budget.caps.{key}.on_exhaustion must be one of {CAP_ACTIONS}")
+            caps[key] = {
+                "ticket": str(cc["ticket"]) if cc.get("ticket") is not None else "",
+                "profile": str(cc["profile"]) if cc.get("profile") is not None else "",
+                "models": [str(m) for m in (cc.get("models") or [])],
+                "limit_usd": limit_usd,
+                "limit_tokens": limit_tokens,
+                "window": window,
+                "on_exhaustion": action,
+                # unknown/unreadable cost fails closed unless explicit
+                "allow_unknown": bool(cc.get("allow_unknown", False)),
+            }
         return cls(
             spend_classes=[str(x) for x in auth.get("spend_classes", [])],
             auto_amend=auto,
             scope_files=[str(x) for x in amend.get("scope_files", [])],
             metered=metered,
             cap_claims=cap,
+            require_cap=bool(budget.get("require_cap", False)),
+            currency=currency.upper(),
+            caps=caps,
         )
+
+    # -- cap matching ------------------------------------------------------
+    def caps_for(self, *, ticket: str = "", profile: str = "",
+                 model: str = "") -> dict:
+        """Caps matching this (ticket, profile, model) triple. A field the cap
+        does not set matches anything; a field it sets must match exactly, so
+        a cap naming ticket 24 never matches ticket 25."""
+        out = {}
+        for name, cc in self.caps.items():
+            if cc["ticket"] and cc["ticket"] != str(ticket):
+                continue
+            if cc["profile"] and cc["profile"] != str(profile):
+                continue
+            if cc["models"] and model not in cc["models"]:
+                continue
+            out[name] = cc
+        return out
 
     # -- standing spend authority -----------------------------------------
     def authorize_spend(self, cost_class: str):
