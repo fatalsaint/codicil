@@ -62,5 +62,17 @@ class Intents:
                 raise IntentError(f"corrupt intent record {p.name}: {e}") from e
         return out
 
+    def remove(self, op_id: str) -> bool:
+        """Retire a reconciled intent: its outcome has been recorded, so the
+        durable note must go. Keeping it would re-process the same dead
+        action every tick, and re-recording the stable op id for a retry
+        would silently no-op against the stale record. Returns True if a
+        record was removed."""
+        p = self._path(op_id)
+        if p.exists():
+            p.unlink()
+            return True
+        return False
+
     def by_session(self) -> dict[str, dict]:
         return {r["session"]: r for r in self.read() if r.get("session")}
