@@ -6,6 +6,7 @@ Run: python3 tests/test_correctness_repairs.py
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -488,6 +489,49 @@ def t_worker_run_log_lands_in_submission_evidence(tmp):
     assert ".codic-evidence.md" not in files, files
 
 
+def t_verdict_op_is_unique_per_evidence(tmp):
+    # T24: a re-review of the SAME commit after the evidence changed got
+    # the old verdict op id; _transact replayed "duplicate of prior op"
+    # and the new decision was never journalled.
+    f, repo = base(tmp)
+    c = Controller(f)
+    c.add_ticket("add-1", "1", title="t1", role="implementer", question="Q?",
+                 acceptance="true", files=["a.txt"], deps=[], priority=0,
+                 actor=MAINT)
+    out = c.claim("c-1", "1", worker="w-1", actor=IMPL)
+    c.submit("su-1", "1", worker="w-1", lease_epoch=out.result["lease_epoch"],
+             commit="c1", evidence="e1", actor=IMPL)
+    r = runner(f)
+    t = c.state().get("1")
+    cmd1 = r._submission_command("review", t, name="rev-1", epoch=1,
+                                 env={"model": "rev"})
+    op1 = cmd1.split("--op ")[1]
+    assert re.fullmatch(r"verdict-1-c1-[0-9a-f]{12}", op1), op1
+    # same evidence -> same stable op (idempotent retry stays idempotent)
+    assert r._submission_command("review", t, name="rev-1", epoch=1,
+                                 env={"model": "rev"}).split("--op ")[1] == op1
+    # reject, rework the SAME commit with new evidence -> re-review
+    c.verdict("vd-1", "1", decision="reject", reviewer="rev-1", review_of="c1",
+              model_id="rev", findings=["gap"], actor=REV)
+    out2 = c.claim("c-2", "1", worker="w-1", actor=IMPL)
+    c.submit("su-2", "1", worker="w-1", lease_epoch=out2.result["lease_epoch"],
+             commit="c1", evidence="e2", actor=IMPL)
+    t = c.state().get("1")
+    cmd2 = r._submission_command("review", t, name="rev-2",
+                                 epoch=out2.result["lease_epoch"],
+                                 env={"model": "rev"})
+    op2 = cmd2.split("--op ")[1]
+    assert op2 != op1, \
+        f"new evidence must be a new verdict op, both were {op1}"
+    # approvals bind the same way
+    c.verdict("vd-2", "1", decision="accept", reviewer="rev-2", review_of="c1",
+              model_id="rev", findings=[], actor=REV)
+    t = c.state().get("1")
+    cmda = r._submission_command("approve", t, name="app-1", epoch=t.lease_epoch,
+                                 env={"model": "app"})
+    assert cmda.split("--op ")[1] == f"approve-1-c1-{t.evidence[:12]}", cmda
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("merge recovery requires verification evidence", t_merge_recovery_needs_verification),
@@ -501,6 +545,7 @@ if __name__ == "__main__":
         ("repair scope covers the whole branch", t_repair_scope_covers_the_whole_branch),
         ("resource pass ignores ordinary dead workers", t_resource_pass_ignores_ordinary_dead_workers),
         ("worker run log lands in submission evidence", t_worker_run_log_lands_in_submission_evidence),
+        ("verdict op is unique per evidence", t_verdict_op_is_unique_per_evidence),
     ]:
         check(name, fn)
     print()
