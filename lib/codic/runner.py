@@ -34,7 +34,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import blockers, eligibility, fs, laws, model, objectives as obj_mod, worktree
+from . import blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, worktree
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -70,6 +70,11 @@ def _submission_landed(t, kind: str) -> bool:
         # resolution_submit (-> review_ready) or integration_escalate
         # (-> proposed) is the integrator's submission
         return t.status != "integration_conflict"
+    if kind == "scope":
+        # ticket.scoped is the architect's submission, bound to the current
+        # contract; a maintainer amendment moves the ticket out of scope.
+        return (t.status != "proposed"
+                or t.scoped_digest == contracts.digest(t.contract))
     return True
 
 IMPL = {"role": "implementer", "id": "runner"}
@@ -79,6 +84,7 @@ MERGE = {"role": "controller", "id": "runner"}
 RES = {"role": "supervisor", "id": "runner"}
 INTEG = {"role": "integrator", "id": "runner"}
 CONT = {"role": "controller", "id": "runner"}
+ARCH = {"role": "architect", "id": "runner"}
 
 # Detached integration child. The runner must not hold its tick on a long
 # integration gate, so the same GitMergeBackend verification runs in a
@@ -216,6 +222,7 @@ class Runner:
         report["approved"] = self._dispatch_approvals()
         report["merged"] = self._merge()
         report["recovered"] = self._recover()
+        report["scoped"] = self._scope_tickets()
         report["planned"] = self._plan()
         report["decisions"] = self._sync_decisions()
         return report
@@ -759,6 +766,7 @@ sys.exit(0 if ok else 1)
                 self.agents.prompt(agent, agent_worker.implement_prompt(
                     t.id, t.projection(), self._laws_text(),
                     gates=list(cap.integration_gates),
+                    guidance=self._guidance_text(t),
                     attempt_fail_cmd=self._submission_command(
                         "worker", t, name=f"w-{slug}", epoch=epoch),
                     scope_cmd=(f"{sys.executable} {self.bin} --codic "
@@ -969,7 +977,7 @@ sys.exit(0 if ok else 1)
         for name, intent in list(self.intents.by_session().items()):
             kind = intent.get("kind")
             if kind not in ("worker", "review", "approve", "acceptance",
-                            "recover"):
+                            "recover", "scope"):
                 continue
             tid = str(intent.get("ticket") or "")
             t = state.get(tid)
@@ -1468,6 +1476,11 @@ sys.exit(0 if ok else 1)
                     f"--reason \"<specific evidence>\" "
                     f"--evidence-file {env.get('evidence', '')} "
                     f"--role integrator --op accept-{tid}-{epoch}")
+        if kind == "scope":
+            d12 = contracts.digest(t.contract)[:12]
+            return (f"{py} {binp} --codic {root} ticket scope {tid} "
+                    f"--by {name} --guidance \"<implementation plan>\" "
+                    f"--contract {d12} --op sc-{tid}-{d12}")
         return ""
 
     # -- resources: acquire, deferred launch, restore, release ------------
@@ -2115,6 +2128,80 @@ sys.exit(0 if ok else 1)
             return True
         except Exception:  # noqa: BLE001 - notifications never break engineering
             return False
+
+    def _guidance_text(self, t) -> str:
+        """The architect's implementation plan for the ticket's current
+        contract, or '' (issue #162)."""
+        if not t.guidance:
+            return ""
+        try:
+            return (self.c.f.evidence_dir / t.guidance).read_text(
+                errors="replace")
+        except OSError:
+            return ""
+
+    def _scope_tickets(self) -> list[str]:
+        """Opportunistic architect scoping (issue #162): the lowest-priority
+        dispatch of the tick, run after implementation, review, approval,
+        acceptance and integration have all taken their slots. One ticket per
+        run; the session ends when the ticket is scoped; it only ever fills
+        capacity nothing else claimed. Scoping is enrichment, never a gate:
+        an unscoped ticket stays immediately claimable, and an implementer
+        that wins the race loses nothing. Enabled only when [roles.architect]
+        names models; bounded by the ordinary stage guard, and a ticket whose
+        scoping keeps failing simply proceeds on its generic contract."""
+        if self.execution != "real" or self.agents is None:
+            return []
+        cap = self.c.capacity
+        if not cap.enabled or not cap.role_models("architect"):
+            return []
+        state = self.c.state()
+        for _n, it in self.intents.by_session().items():
+            if it.get("kind") == "scope":
+                return []           # one ticket at a time
+        cands = [t for t in state.tickets.values()
+                 if t.status == "proposed" and not t.held and not t.leased_to
+                 and t.scoped_digest != contracts.digest(t.contract)
+                 and str(t.contract.get("kind", "")) not in
+                 ("acceptance", "validation")
+                 and not self._stage_guarded("scope", t)]
+        if not cands:
+            return []
+        t = eligibility.priority_order(state, cands)[0]
+        m = cap.select_model("architect", usage_from(state), None,
+                             ledger=state.resource_ledger)
+        if m is None:
+            return []   # no architect capacity free: every slot has an owner
+        agent = f"arch-{_slug(t.id)}"[:32]
+        if self.agents.live(agent):
+            return []
+        try:
+            self.c.worker_start(f"wstart-{agent}", agent, role="architect",
+                                ticket=t.id, kind="scope", model=m,
+                                resources=[], actor=ARCH)
+        except Rejection:
+            return []
+        from . import agent_worker
+        try:
+            self.agents.start(agent, cap.agent_kind(m), str(self.c.f.repo),
+                              args=agent_worker.native_agent_args(cap, m),
+                              label=_tab_label(t, "architect"))
+            self.agents.prompt(agent, agent_worker.architect_scope_prompt(
+                t.id, t.projection(), self._laws_text(),
+                scope_cmd=self._submission_command("scope", t, name=agent,
+                                                   epoch=t.lease_epoch)))
+            if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
+                self.agents.press_enter(agent)
+        except Exception:  # noqa: BLE001 - infra; retry next tick
+            try:
+                self.c.worker_end(f"wend-{agent}", agent, actor=ARCH)
+            except Rejection:
+                pass
+            return []
+        self.intents.record(f"scope-{t.id}", kind="scope", ticket=t.id,
+                            session=agent, cmd=[], cwd=str(self.c.f.repo),
+                            env={"model": m, "worker": agent})
+        return [t.id]
 
     def _plan(self) -> list[str]:
         """Adaptive planning: launch the SAME temporary planner agent bootstrap

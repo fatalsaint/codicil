@@ -50,6 +50,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                           "stale": True, "scope_digest": True},
     "ticket.submit":    {"worker": True, "lease_epoch": True, "commit": True,
                          "evidence": True, "contract_digest": True},
+    "ticket.scoped":    {"by": True, "contract_digest": True,
+                         "guidance": False},
     "verdict.record":   {"reviewer": True, "decision": True, "findings": False,
                          "review_of": True, "contract_digest": True,
                          "evidence_digest": False, "model": False, "family": False,

@@ -107,6 +107,9 @@ independent_of = ["implementer", "reviewer"]
 [roles.integrator]
 models = ["app"]             # temporary acceptance reviewer at gates
 
+[roles.architect]            # optional: opportunistic ticket scoping
+models = ["app"]
+
 [integration]
 branch = "main"
 gates = ["python -m pytest -q"]   # run in the tentative merged tree
@@ -160,6 +163,17 @@ state drives recovery: an agent that settles without submitting gets one
 correction request after `idle_grace_secs` and is fenced after
 `correction_grace_secs`; an exited agent is fenced on the next tick. A missing
 submission is a protocol failure, never an engineering rejection.
+
+An optional architect stage closes the gap between the booter's generic
+tickets and the implementer's guesses. When `[roles.architect]` names models,
+a tick that would otherwise idle a slot launches one short-lived architect
+session for exactly one proposed ticket: it explores the checkout read-only
+and records an implementation plan (what to read, the change steps, risks,
+how to verify each acceptance criterion) with `codic ticket scope`. The plan
+travels with the ticket as advice - the implementer prompt carries it, the
+contract still wins. Scoping runs strictly last, never gates a claim, and a
+ticket whose scoping keeps failing simply proceeds on its contract; unset the
+role and the stage disappears.
 
 If you only have one model family, set `strict_family_separation = false`;
 independence is still enforced by agent identity (an agent never reviews or
@@ -243,7 +257,8 @@ launchers.
 #### `[roles.<name>]`
 
 Recognized roles: `implementer`, `reviewer`, `approver`, `integrator`
-(temporary acceptance reviewer). The planner reuses the `planner`/`architect`/
+(temporary acceptance reviewer), `architect` (optional; opportunistic ticket
+scoping, described under step 2). The planner reuses the `planner`/`architect`/
 `implementer` model configuration.
 
 | Key | Type | Default | Meaning |
@@ -489,7 +504,7 @@ codic law apply            # record the current law revision
 | `codic start\|pause\|resume\|drain\|stop` | fleet admission |
 | `codic status` / `codic board` / `codic events` | observe |
 | `codic agents` / `codic watch <name>` | live agents and pane output |
-| `codic ticket add\|show\|amend\|priority\|prioritize\|profile` | author and adjust work |
+| `codic ticket add\|show\|amend\|priority\|prioritize\|profile\|scope` | author and adjust work |
 | `codic claim` / `codic submit` / `codic attempt-fail` | manual worker protocol |
 | `codic verdict` / `codic approve` / `codic accept` | independent review, approval, gate decision |
 | `codic resolve show\|claim\|submit\|escalate` | integration-conflict recovery protocol |
