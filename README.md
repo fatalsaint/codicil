@@ -511,6 +511,7 @@ codic law apply            # record the current law revision
 | `codic agents` / `codic watch <name>` | live agents and pane output |
 | `codic ticket add\|show\|amend\|priority\|prioritize\|profile\|scope` | author and adjust work |
 | `codic claim` / `codic submit` / `codic attempt-fail` | manual worker protocol |
+| `codic launch clear <id>` / `codic attempts clear <id>` | re-enable dispatch for a launch-blocked (#140) or attempt-looped (#158) ticket |
 | `codic verdict` / `codic approve` / `codic accept` | independent review, approval, gate decision |
 | `codic resolve show\|claim\|submit\|escalate` | integration-conflict recovery protocol |
 | `codic requeue\|hold\|resume\|cancel` | maintainer lifecycle |

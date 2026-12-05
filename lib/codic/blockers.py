@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 
+from . import attloop as attloop_mod
 from . import laws, model, objectives, planning
 from .fs import sha256_bytes
 
@@ -86,7 +87,8 @@ def operational(state, *, capacity, policy, laws_list, objectives_declared) -> l
 
 
 def compute(state, *, capacity, policy, laws_list, objectives_declared,
-            worker_orphans=None, launch_failures=None, merge_infra=None) -> list[dict]:
+            worker_orphans=None, launch_failures=None, merge_infra=None,
+            attempt_loop=None) -> list[dict]:
     """Actionable human decisions only, deduplicated by stable id."""
     out: list[dict] = []
     report = objectives.report(state, objectives_declared)
@@ -138,6 +140,30 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                                    "counter",
                           "command": f"codic launch clear {t.id}"}],
                 seed={"at": lf.get("at", "")}))
+        al = (attempt_loop or {}).get(t.id)
+        if al and int(al.get("count") or 0) >= attloop_mod.LOOP_LIMIT \
+                and t.status == "proposed":
+            # Issue #158: repeated non-substantive attempt failures on an
+            # unchanged contract (protocol loops, correctly-refused
+            # unsatisfiable acceptance) stop being quota burn: dispatch is
+            # paused and the repeated reason becomes a human decision.
+            out.append(_condition(
+                "attempt_loop", f"ticket {t.id}", "high",
+                f"{int(al['count'])} consecutive attempt failures on the "
+                f"same contract; dispatch paused; last reason: "
+                f"{al.get('reason', '')}",
+                tickets=[t.id],
+                evidence={"consecutive": int(al["count"]),
+                          "contract_digest": al.get("digest", ""),
+                          "last_reason": al.get("reason", ""),
+                          "at": al.get("at", "")},
+                actions=[{"label": "amend the contract (a new digest "
+                                   "re-opens attempts)",
+                          "command": f"codic ticket amend {t.id} "
+                                     f"--question \"...\""},
+                         {"label": "or clear the counter to retry unchanged",
+                          "command": f"codic attempts clear {t.id}"}],
+                seed={"at": al.get("at", "")}))
         integ = t.integration or {}
         if (t.status == "integration_conflict"
                 and int(integ.get("attempts") or 0) > model.RECOVER_CAP):
