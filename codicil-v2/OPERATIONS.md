@@ -4,6 +4,14 @@ A runbook for running a Codicil fleet. Codicil is a single-writer, file-first,
 database-free control plane: the event journal under `.codic/state/events` is
 the only truth; `BOARD.md` and `state/tickets` are regenerated projections.
 
+Sequence numbers in the journal are allocated above `state/events/.highwater`,
+a durable marker of the highest number ever handed out — not merely above the
+files that survive. Anything outside Codicil (a snapshot tool, a stray git
+operation on the state directory) that deletes event files therefore leaves a
+gap that `codic doctor` reports as `journal unrecoverable` and every replay
+refuses, instead of re-issuing a deleted number to a different event (#163).
+Never run git or cleanup tools inside `.codic/state`.
+
 ## Layout
 
 ```

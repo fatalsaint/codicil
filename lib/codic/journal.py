@@ -20,6 +20,9 @@ class JournalError(Exception):
 
 
 class Journal:
+    # side marker recording the highest sequence ever handed out (#163)
+    _HW = ".highwater"
+
     def __init__(self, events_dir: Path):
         self.dir = Path(events_dir)
 
@@ -27,7 +30,23 @@ class Journal:
         return self.dir / f"{seq:010d}.json"
 
     def next_seq(self) -> int:
-        return self._last_seq() + 1
+        # #163: numbers are allocated above every sequence the journal has
+        # ever handed out, not merely above the files that survive today.
+        # An external writer that removes event files - a state-directory
+        # snapshot doing `git clean` was the observed cause - then leaves a
+        # gap that `read` refuses loudly, instead of handing a deleted
+        # number to a different event and silently aliasing two histories.
+        return max(self._last_seq(), self._highwater()) + 1
+
+    def _highwater(self) -> int:
+        try:
+            return int((self.dir / self._HW).read_text().strip())
+        except (OSError, ValueError):
+            return 0
+
+    def _bump(self, seq: int) -> None:
+        if seq > self._highwater():
+            fs.atomic_write(self.dir / self._HW, f"{seq}\n")
 
     def _last_seq(self) -> int:
         seqs = [int(p.stem) for p in self.dir.glob("*.json") if p.stem.isdigit()]
@@ -37,7 +56,9 @@ class Journal:
         """Durably commit an event. Returns False if its seq already exists
         (a committed event is never overwritten)."""
         data = (json.dumps(ev.to_dict(), sort_keys=True) + "\n").encode()
-        return fs.durable_append(self._path(ev.seq), data)
+        committed = fs.durable_append(self._path(ev.seq), data)
+        self._bump(ev.seq)     # the number is spent either way
+        return committed
 
     def read(self) -> list[Event]:
         files = sorted(p for p in self.dir.glob("*.json") if p.stem.isdigit())
