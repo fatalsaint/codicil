@@ -103,11 +103,20 @@ def reservation_conflict(state, patterns, exclude=None):
     """Return (ticket_id, [(requested, held_pattern), ...]) if any requested
     pattern overlaps the effective write scope (declared files + granted
     reservations) of an open ticket other than `exclude`. Pending-integration
-    work (review/merge states) keeps ownership; done/cancelled releases."""
+    work (review/merge states) keeps ownership; done/cancelled releases.
+
+    #175: a QUARANTINED ticket is fenced - its worker is dead, it cannot
+    progress until a maintainer resolves it - so it must not silently hold
+    live work hostage either: quarantined scope is dormant here. A merely
+    held ticket still reserves (a hold is a pause, not a death), but the
+    holder's state is surfaced via holder_note so a conflict names why the
+    holder cannot move."""
     for t in state.tickets.values():
         if exclude is not None and t.id == str(exclude):
             continue
         if t.status in ("done", "cancelled"):
+            continue
+        if getattr(t, "quarantined", False):
             continue
         held = model.effective_scope(t)
         hits = [(p, h) for p in patterns or [] for h in held
@@ -115,3 +124,16 @@ def reservation_conflict(state, patterns, exclude=None):
         if hits:
             return t.id, hits
     return None
+
+
+def holder_note(state, tid) -> str:
+    """Why a conflict holder cannot progress right now, if that is the case
+    (#175): a zombie holder with no hint was the whole debugging cost."""
+    t = state.tickets.get(str(tid))
+    if t is None:
+        return ""
+    if getattr(t, "quarantined", False):
+        return " [quarantined: fenced and cannot progress - resolve or cancel it to free its scope]"
+    if t.held:
+        return " [held: it cannot progress while held - release the hold or cancel it to free its scope]"
+    return ""

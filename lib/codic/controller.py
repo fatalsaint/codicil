@@ -591,7 +591,8 @@ class Controller:
                 oid, pairs = hit
                 detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])
                 raise Rejection(f"scope conflict: {detail} held by ticket "
-                                f"{oid}; that assignment keeps ownership. "
+                                f"{oid}{planning.holder_note(state, oid)}; "
+                                "that assignment keeps ownership. "
                                 "Continue work outside the conflict or ask "
                                 "the maintainer to resequence")
             cur = [str(x) for x in t.res_paths]
@@ -1333,7 +1334,8 @@ class Controller:
     def amend_ticket(self, op_id, tid, *, question=None, acceptance=None,
                      files=None, deps=None, priority=None, actor,
                      resources=None, kind=None, workload=None,
-                     workload_timeout=None, profile=None) -> Outcome:
+                     workload_timeout=None, profile=None,
+                     replace_files=False) -> Outcome:
         """Amend a ticket contract. A maintainer may always amend; any other
         actor needs standing in-scope amendment authority (policy.toml), else
         the amendment is refused as an out-of-authority decision. The new
@@ -1342,7 +1344,12 @@ class Controller:
         ticket returns to proposed if it had advanced). A priority-only
         amendment is routed through set_priority and a profile-only amendment
         through set_profile, so neither fences active work or invalidates a
-        verdict."""
+        verdict.
+
+        #175: `files` ADDS to the declared scope by default. An amendment
+        naming new paths silently dropping every previously listed file made
+        a strictly-worse contract that then fenced the very edit the next
+        rejection demanded. Replacing the list is explicit: replace_files."""
         if (question is None and acceptance is None and files is None
                 and deps is None and resources is None and kind is None
                 and workload is None and workload_timeout is None):
@@ -1362,8 +1369,19 @@ class Controller:
             if str(t.contract.get("kind", "")) == "acceptance":
                 raise Rejection("acceptance gates are immutable; amend the objective "
                                 "acceptance criteria and let a new gate be created")
-            new_files = (list(files) if files is not None
-                         else list(t.contract.get("files", [])))
+            if files is None:
+                new_files = list(t.contract.get("files", []))
+            elif replace_files:
+                new_files = list(files)
+            else:
+                # union: prior scope is never lost by naming new paths;
+                # an already-covered pattern is not duplicated
+                new_files = list(t.contract.get("files", []))
+                for p in files:
+                    p = str(p)
+                    if not any(planning.patterns_overlap(p, h)
+                               for h in new_files):
+                        new_files.append(p)
             if actor.get("role") != "maintainer":
                 ok, why = self.policy.authorize_amend(new_files)
                 if not ok:
@@ -1475,8 +1493,17 @@ class Controller:
                     raise Rejection(f"proposal amends {t.id} which is {t.status}")
                 if str(t.contract.get("kind", "")) == "acceptance":
                     raise Rejection("acceptance gates are immutable")
-                new_files = (list(m["files"]) if m.get("files") is not None
-                             else list(t.contract.get("files", [])))
+                if m.get("files") is None:
+                    new_files = list(t.contract.get("files", []))
+                else:
+                    # #175: same union rule as `ticket amend` - a partial
+                    # amendment never silently drops the prior scope
+                    new_files = list(t.contract.get("files", []))
+                    for p in m["files"]:
+                        p = str(p)
+                        if not any(planning.patterns_overlap(p, h)
+                                   for h in new_files):
+                            new_files.append(p)
                 dep_ids = ([str(d) for d in m["deps"]] if m.get("deps") is not None
                            else list(t.deps))
                 eligibility.check_deps(state, dep_ids)
