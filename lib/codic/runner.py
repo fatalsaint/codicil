@@ -146,6 +146,27 @@ def implementation_base(t, target: str) -> str:
     return target
 
 
+def read_scope_retries(f) -> dict:
+    """Consecutive scope-launch failures per ticket, bound to the contract
+    digest (#169, mirroring #158): digest change or `codic attempts clear`
+    re-arms. Operational state, never journal truth."""
+    try:
+        return json.loads((Path(f.state) / "lifecycle"
+                           / "scope_retries.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def clear_scope_retries(f, tid: str) -> bool:
+    notes = read_scope_retries(f)
+    had = str(tid) in notes
+    if had:
+        notes.pop(str(tid))
+        fs.atomic_write(Path(f.state) / "lifecycle" / "scope_retries.json",
+                        json.dumps(notes, sort_keys=True))
+    return had
+
+
 def read_corrections(f) -> dict:
     """Attempts that already spent their one protocol-correction turn (#159),
     keyed `ticket|e<lease_epoch>`. Operational state like orphans: bounded by
@@ -706,15 +727,26 @@ sys.exit(0 if ok else 1)
         removed before the controller commits."""
         real = self.c.capacity.agent_model(model)
         if real:
+            # #169 root cause: pin the agent the launcher declares
+            # ([coding_agents.<kind>] default_agent, "build" if unset).
+            # Without a project-level default_agent, an operator's GLOBAL
+            # opencode config wins - a custom default (e.g. an "orchestrator"
+            # whose frontmatter model the fleet never provisioned) started
+            # every interactive session, which died within seconds.
+            kind = self.c.capacity.agent_kind(model)
+            agent = str(self.c.capacity.coding_agent(kind).get(
+                "default_agent") or "build")
             name, _, variant = real.partition("#")
-            cfg: dict = {"model": name}
+            entry: dict = {"model": name}
             if variant:
                 # The interactive OpenCode TUI ignores the `#variant` suffix
                 # on the top-level model string for some models and silently
                 # records the model default (Sol#high ran medium). The
                 # agent-scoped entry is what the TUI honors; keep the plain
                 # model at top level so headless paths are unaffected.
-                cfg["agent"] = {"build": {"model": name, "variant": variant}}
+                entry["variant"] = variant
+            cfg: dict = {"model": name, "agent": {agent: entry},
+                         "default_agent": agent}
             (Path(cwd) / "opencode.json").write_text(json.dumps(cfg))
 
     def _schedule_native(self) -> list[str]:
@@ -1291,6 +1323,15 @@ sys.exit(0 if ok else 1)
             if st == "gone" and not (t.quarantined or t.held) \
                     and str(t.contract.get("kind", "")) not in (
                         "validation", "acceptance"):
+                # #159: this attempt's corrective session owns its outcome.
+                # When the retired worker's pointer vanishes, the sweep must
+                # not finalize over a live correction - that burned the very
+                # attempt the corrective turn was working on (sampler e2e).
+                rec = read_corrections(self.c.f).get(key) or {}
+                corr_sess = str(rec.get("agent") or "")
+                if corr_sess and (corr_sess in by_sess
+                                  or self.agents.live(corr_sess)):
+                    continue
                 acts.append(f"orphan-finalize:{t.id}")
                 clone = str(worktree.path_for(self.c.f.repo, t.id,
                                               t.lease_epoch))
@@ -1401,6 +1442,27 @@ sys.exit(0 if ok else 1)
         any evidence change opens a fresh key."""
         return int(self._guards_read().get(self._guard_key(kind, t), 0)) >= self.GUARD_CAP
 
+    def _scope_blocked(self, t) -> bool:
+        # #169: GUARD_CAP consecutive launch failures on THIS contract stop
+        # the retries; the ticket proceeds on its generic contract until an
+        # amendment (new digest) or `codic attempts clear` re-arms scoping.
+        rec = read_scope_retries(self.c.f).get(str(t.id)) or {}
+        return (str(rec.get("digest", "")) == contracts.digest(t.contract)
+                and int(rec.get("count", 0)) >= self.GUARD_CAP)
+
+    def _scope_retry_bump(self, t) -> int:
+        notes = read_scope_retries(self.c.f)
+        d = contracts.digest(t.contract)
+        rec = notes.get(str(t.id)) or {}
+        n = int(rec.get("count", 0)) + 1 if str(rec.get("digest", "")) == d \
+            else 1
+        notes[str(t.id)] = {"digest": d, "count": min(n, self.GUARD_CAP),
+                            "at": _fmt(_parse(now_utc()))}
+        fs.atomic_write(Path(self.c.f.state) / "lifecycle"
+                        / "scope_retries.json",
+                        json.dumps(notes, sort_keys=True))
+        return n
+
     def _guard_bump(self, kind: str, t) -> None:
         guards = self._guards_read()
         key = self._guard_key(kind, t)
@@ -1415,7 +1477,8 @@ sys.exit(0 if ok else 1)
         except Exception:  # noqa: BLE001
             pass
         clone = str(intent.get("cwd") or "")
-        if "/.codic/state/reviews/" in clone or "/.codic/state/recoveries/" in clone:
+        if ("/.codic/state/reviews/" in clone
+                or "/.codic/state/recoveries/" in clone):
             from . import worktree
             try:
                 worktree.cleanup(clone)
@@ -1538,13 +1601,16 @@ sys.exit(0 if ok else 1)
                 capture_output=True, text=True, timeout=20).stdout.strip()
         except Exception:  # noqa: BLE001 - unknown is not the shape
             return False
-        # The run log is never content: finalize collects it, deletes it and
-        # attaches it to the submission. The incident was exactly this - a
-        # worker that treated the ticket as an evidence-only repair (#128
-        # prompt, #159 mechanism): only `.codic-evidence.md` changed.
+        # The run log and the generated agent config are never content:
+        # finalize deletes both before committing. The incident was exactly
+        # this - a worker that treated the ticket as an evidence-only repair
+        # (#128 prompt, #159 mechanism): only `.codic-evidence.md` changed.
+        # `opencode.json` too (observed in the sampler e2e: every native
+        # clone carries it, so the shape never matched without this).
         changed = {ln[3:].split(" -> ")[-1] for ln in dirty.splitlines()
                    if len(ln) > 3}
-        return not (changed - {".codic-evidence.md"}) and ahead == "0"
+        return (not (changed - {".codic-evidence.md", "opencode.json"})
+                and ahead == "0")
 
     def _correct_no_submit(self, name: str, intent: dict, t) -> bool:
         """Dispatch the one bounded protocol-correction turn for an attempt
@@ -1565,7 +1631,7 @@ sys.exit(0 if ok else 1)
         except (TypeError, ValueError):
             return False
         if remaining.total_seconds() < 120:
-            return False                    # no room for a useful turn
+            return False
         clone = str(intent.get("cwd") or "")
         if not clone or not Path(clone).exists():
             return False
@@ -1589,7 +1655,9 @@ sys.exit(0 if ok else 1)
                 t.id, t.projection(), self._laws_text(),
                 attempt_fail_cmd=self._submission_command(
                     "worker", t, name=worker, epoch=t.lease_epoch)))
-        except Exception:  # noqa: BLE001 - fall through to fencing
+        except Exception as e:  # noqa: BLE001 - fence, but never silently
+            print(f"corrective turn could not start for {name}'s attempt: "
+                  f"{e!r}", file=sys.stderr)
             return False
         state = self.c.state()
         for k in list(notes):
@@ -2447,7 +2515,8 @@ sys.exit(0 if ok else 1)
                  and t.scoped_digest != contracts.digest(t.contract)
                  and str(t.contract.get("kind", "")) not in
                  ("acceptance", "validation")
-                 and not self._stage_guarded("scope", t)]
+                 and not self._stage_guarded("scope", t)
+                 and not self._scope_blocked(t)]
         if not cands:
             return []
         t = eligibility.priority_order(state, cands)[0]
@@ -2464,25 +2533,52 @@ sys.exit(0 if ok else 1)
                                 resources=[], actor=ARCH)
         except Rejection:
             return []
-        from . import agent_worker
+        from . import agent_worker, worktree
+        # #169 (root cause): launch in a FRESH isolated clone, the way claimed
+        # workers and reviewers get it. The operator checkout is an opencode
+        # project already pinned to whatever model it first used, and any
+        # shared directory makes the TUI reuse a previous agent's session -
+        # so a scope session started there ran the wrong model, or none. The
+        # clone also keeps the architect off the user's working tree.
+        # Failures are journalled, printed, and guard-bumped: a dead
+        # architect must never look like an idle tick, and retries are
+        # bounded (GUARD_CAP), not forever.
+        scope_tag = f"scope-{_slug(t.id)}"
         try:
-            self.agents.start(agent, cap.agent_kind(m), str(self.c.f.repo),
+            worktree.cleanup(worktree.review_path(self.c.f.repo, scope_tag))
+            scope_dir = worktree.checkout_at(self.c.f.repo, scope_tag,
+                                             self._head())
+            self._write_agent_model(scope_dir, m)
+            self.agents.start(agent, cap.agent_kind(m), str(scope_dir),
                               args=agent_worker.native_agent_args(cap, m),
                               label=_tab_label(t, "architect"))
             self.agents.prompt(agent, agent_worker.architect_scope_prompt(
                 t.id, t.projection(), self._laws_text(),
                 scope_cmd=self._submission_command("scope", t, name=agent,
-                                                   epoch=t.lease_epoch)))
-            if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
-                self.agents.press_enter(agent)
-        except Exception:  # noqa: BLE001 - infra; retry next tick
+                                                   epoch=t.lease_epoch),
+                checkout=str(scope_dir)))
+        except Exception as e:  # noqa: BLE001 - infra, but never silent
+            print(f"scope launch failed for ticket {t.id} ({agent}): {e!r}",
+                  file=sys.stderr)
+            count = self._scope_retry_bump(t)
+            try:
+                self.c.scope_launch_failed(
+                    f"slf-{agent}-{count}", t.id, session=agent,
+                    model=m, reason=repr(e), actor=ARCH)
+            except Exception:  # noqa: BLE001 - journal best-effort
+                pass
             try:
                 self.c.worker_end(f"wend-{agent}", agent, actor=ARCH)
             except Rejection:
                 pass
             return []
+        try:
+            if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
+                self.agents.press_enter(agent)
+        except Exception:  # noqa: BLE001 - enter is a convenience, not a launch
+            pass
         self.intents.record(f"scope-{t.id}", kind="scope", ticket=t.id,
-                            session=agent, cmd=[], cwd=str(self.c.f.repo),
+                            session=agent, cmd=[], cwd=str(scope_dir),
                             env={"model": m, "worker": agent})
         return [t.id]
 

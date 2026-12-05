@@ -22,6 +22,7 @@ sys.path.insert(0, str(REPO / "lib"))
 
 from codic import contracts  # noqa: E402
 from codic.controller import Controller, Rejection, _fmt, _parse  # noqa: E402
+from codic.journal import Journal  # noqa: E402
 from codic.fs import now_utc  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic.runner import Runner  # noqa: E402
@@ -131,10 +132,24 @@ class FakeBackend:
 
 
 def rig(tmp, cap=CAP, **statuses):
-    f = Codic(tmp / ".codic")
+    # production layout: .codic lives INSIDE the checkout, so f.repo is
+    # the clone the scope stage (issue #169) copies from
+    repo = tmp / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    f = Codic(repo / ".codic")
     f.ensure()
     f.capacity_path.write_text(cap)
     c = Controller(f)
+    # the scope stage checks the architect into a fresh clone (issue #169),
+    # so the rig's checkout must be a real repository
+    import subprocess
+    (repo / "seed.txt").write_text("seed\n")
+    for cmd in (["init", "-q"], ["-c", "user.email=t@t", "-c", "user.name=t",
+                                 "add", "-A"],
+                ["-c", "user.email=t@t", "-c", "user.name=t", "commit",
+                 "-q", "-m", "seed"]):
+        subprocess.run(["git", "-C", str(repo), *cmd], check=True,
+                       capture_output=True)
     agents = FakeAgents(**statuses)
     r = Runner(c, FakeBackend(agents), cwd=str(tmp / "repo"),
                bin_path=str(REPO / "bin" / "codic"))
@@ -265,6 +280,87 @@ def _dispatched(tmp):
     return f, c, r, ag
 
 
+def t_scope_launch_failure_surfaces(tmp):
+    # #169: a swallowed launch exception made dead architects identical to
+    # idle ticks. The failure must be journalled and printed, and retries
+    # bounded on this contract.
+    f, c, r, ag = rig(tmp)
+    add(c)
+
+    class Broken(FakeAgents):
+        def start(self, name, kind, cwd, args=None, label=""):
+            raise RuntimeError("pane exploded")
+
+    r.agents = ag = Broken()
+    for _ in range(4):
+        assert r._scope_tickets() == []
+    evs = [e for e in Journal(f.events_dir).read()
+           if e.type == "scope.launch_failed"]
+    assert len(evs) == 3, [e.type for e in evs]      # bounded, then silent
+    assert evs[0].payload["reason"] == "RuntimeError('pane exploded')"
+    t = c.state().get("A")
+    assert t.status == "proposed"                    # scoping never a gate
+    assert t.scope_fail["reason"] == "RuntimeError('pane exploded')"
+    assert t.projection()["scope_fail"]["session"] == "arch-a"
+
+
+def t_scope_retry_rearms_on_amend(tmp):
+    f, c, r, ag = rig(tmp)
+    add(c)
+
+    class Broken(FakeAgents):
+        def start(self, name, kind, cwd, args=None, label=""):
+            raise RuntimeError("pane exploded")
+
+    r.agents = Broken()
+    for _ in range(3):
+        r._scope_tickets()
+    assert r._scope_tickets() == []                  # blocked on this digest
+    contract = dict(c.state().get("A").contract)
+    contract["acceptance"] = "true, verified differently"
+    c.amend_ticket("am-A", "A", acceptance=contract["acceptance"],
+                   actor=MAINT)
+    assert not r._scope_blocked(c.state().get("A"))
+    r.agents = rig_agents = FakeAgents()             # launch works again
+    assert r._scope_tickets() == ["A"]
+
+
+def t_attempts_clear_rearms_scoping(tmp):
+    from codic.runner import clear_scope_retries
+    f, c, r, ag = rig(tmp)
+    add(c)
+
+    class Broken(FakeAgents):
+        def start(self, name, kind, cwd, args=None, label=""):
+            raise RuntimeError("pane exploded")
+
+    r.agents = Broken()
+    for _ in range(3):
+        r._scope_tickets()
+    assert r._scope_blocked(c.state().get("A"))
+    assert clear_scope_retries(f, "A")
+    assert not r._scope_blocked(c.state().get("A"))
+
+
+def t_scope_session_gets_generated_config_and_checkout(tmp):
+    # #169 root cause: the scope session starts in a FRESH CLONE - its own
+    # opencode project, never the operator checkout (which carries a stale
+    # first-use pin) - and its prompt names that absolute checkout.
+    f, c, r, ag = rig(tmp)
+    add(c)
+    assert r._scope_tickets() == ["A"]
+    name, kind, cwd, label = ag.started[0]
+    assert cwd.endswith("/state/reviews/scope-a"), cwd
+    assert (Path(cwd) / ".git").exists(), "not an independent clone"
+    prompt = ag.prompts[0][1]
+    assert str(cwd) in prompt
+    intent = r.intents.by_session()[name]
+    assert intent["cwd"] == cwd
+    # a re-dispatch gets a NEW clone, not the retired one's residue
+    r._retire_agent(name, intent)
+    assert not Path(cwd).exists()
+
+
 def t_scoped_retires_without_nudge(tmp):
     f, c, r, ag = _dispatched(tmp)
     t = c.state().get("A")
@@ -334,6 +430,11 @@ if __name__ == "__main__":
         ("claimed ticket is never scoped", t_claimed_ticket_is_never_scoped),
         ("controller scope rules", t_controller_scope_rules),
         ("mechanical tickets are not scoped", t_mechanical_tickets_are_not_scoped),
+        ("scope launch failure surfaces", t_scope_launch_failure_surfaces),
+        ("scope retry re-arms on amend", t_scope_retry_rearms_on_amend),
+        ("attempts clear re-arms scoping", t_attempts_clear_rearms_scoping),
+        ("scope session gets config dir and checkout path",
+         t_scope_session_gets_generated_config_and_checkout),
         ("scoped retires without nudge", t_scoped_retires_without_nudge),
         ("idle without scope corrects then fences",
          t_idle_without_scope_gets_correction_then_fences),

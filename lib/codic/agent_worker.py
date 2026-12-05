@@ -99,24 +99,32 @@ def _agent_argv(cap: Capacity, model: str, prompt: str) -> list[str]:
     flag = str(launcher.get("model_flag", "") or "")
     if flag:
         argv += [flag, real]
+    # #169: pin the declared agent after the model. The model flag alone can
+    # still be overridden by a global default_agent whose frontmatter names
+    # another (often unprovisioned) model; --agent forces the build agent
+    # this config carries.
+    dflt = str(launcher.get("default_agent", "") or "")
+    if dflt:
+        argv += ["--agent", dflt]
     argv += [str(a) for a in launcher.get("extra_args", []) or []]
     argv.append(prompt)
     return argv
 
 
 def native_agent_args(cap: Capacity, model: str) -> list[str]:
-    """Arguments for an interactive Herdr agent when the agent takes its model
-    on the command line (e.g. omp). Empty for agents that only read a project
-    config file (e.g. the opencode TUI)."""
+    """Arguments for an interactive Herdr agent. The model goes on the
+    command line only when the launcher takes it there (cli_model, e.g.
+    omp); agents that read a project config file (the opencode TUI) get no
+    model argument. `extra_args` applies to every launcher either way -
+    dropping them for config-file agents lost flags like --auto (#169)."""
     kind = cap.agent_kind(model)
     spec = cap.coding_agent(kind)
     real = cap.agent_model(model)
-    if not real or not spec.get("cli_model"):
-        return []
     args: list[str] = []
-    flag = str(spec.get("model_flag", "") or "")
-    if flag:
-        args += [flag, real]
+    if real and spec.get("cli_model"):
+        flag = str(spec.get("model_flag", "") or "")
+        if flag:
+            args += [flag, real]
     args += [str(a) for a in spec.get("extra_args", []) or []]
     return args
 
@@ -632,10 +640,16 @@ def corrective_prompt(tid: str, t: dict, laws: str,
         "stop:\n" + attempt_fail_cmd)
 
 
-def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str) -> str:
-    """One ticket, one short architect run, then the session ends (#162)."""
+def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str,
+                           checkout: str = "") -> str:
+    """One ticket, one short architect run, then the session ends (#162).
+    The session starts in a scratch directory carrying only its agent
+    configuration (#169); `checkout` names the absolute path to explore."""
     files = ", ".join(t.get("files", [])) or "(none declared)"
     deps = ", ".join(str(d) for d in (t.get("deps") or [])) or "(nothing)"
+    where = (f"\nThe project checkout to explore is `{checkout}` (your "
+             "working directory holds only your agent configuration; use "
+             "the absolute path everywhere).\n" if checkout else "")
     return (
         f"{_skill('architect')}\n\n"
         f"{laws}\n\n"
@@ -643,9 +657,10 @@ def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str) -> str:
         f"Question: {t.get('question', '')}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Declared write scope: {files}\n"
-        f"Depends on: {deps}\n\n"
+        f"Depends on: {deps}\n"
+        f"{where}\n"
         "# Task\n"
-        "You operate strictly READ-ONLY in this checkout: do not create, edit "
+        "You operate strictly READ-ONLY in the checkout: do not create, edit "
         "or delete any file, do not run git write commands, and do not run "
         "any `codic` mutation except the single scope command below. Explore "
         "the codebase and write the implementation plan the next engineer "

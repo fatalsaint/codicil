@@ -46,7 +46,17 @@ implementation plan for one proposed ticket (`codic ticket scope`). The plan
 is advice attached to the ticket — the implementer prompt carries it, the
 contract still wins — bound to the contract digest, so an amendment re-opens
 the ticket for scoping. It never blocks claiming, never touches verdicts, and
-is skipped entirely when no architect models are configured.
+is skipped entirely when no architect models are configured. A scope session
+starts in a fresh isolated clone of the repository (`.codic/state/reviews/`,
+removed when the session retires) — the operator checkout is an agent project
+pinned to whatever it first used, and a shared directory makes an interactive
+TUI inherit that stale session — and its clone config pins the launcher's
+declared `default_agent` alongside the role model, so an operator-level
+global default can never hijack the launch (#169). A launch failure is
+journalled as `scope.launch_failed` (visible in `codic status`) and printed -
+a dead architect must never look like an idle tick - and three consecutive
+failures on the same contract pause scoping for that ticket until an
+amendment or `codic attempts clear` re-arms it.
 
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
@@ -116,7 +126,10 @@ A submission carrying a stale epoch or the wrong commit is refused.
 
 Each tick the runner reads Herdr's own lifecycle for every owned session —
 `working`, `idle`, `blocked` (awaiting approval input), `done`, `gone` — and
-reconciles it against the submission state:
+reconciles it against the submission state. A prompt is only sent once the
+pane reports `interactive_ready`: a prompt typed while the TUI is still
+loading is lost, which is what made agents settle idle seconds after launch
+with no task (#169):
 
 - `working` resets the idle window; long tool runs are never interrupted.
 - `blocked`/`unknown` are never auto-answered and never nudged.
