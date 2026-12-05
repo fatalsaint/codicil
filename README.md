@@ -120,6 +120,7 @@ herdr_session = "myproject"  # a dedicated session, not your default pane
 workspace = "codic"
 idle_grace_secs = 120        # settled agent without a submission gets one
 correction_grace_secs = 120  # correction, then the attempt is fenced
+# lease_ttl_secs = 3600      # raise for multi-hour gate sequences (#161)
 
 [coding_agent]
 default = "opencode"
@@ -307,6 +308,7 @@ journal-backed; validation windows drain, execute, restore and verify.
 | `workspace` | string | `codic` | Workspace the backend creates panes in. |
 | `idle_grace_secs` | int | `120` | Idle time (no valid submission) before one bounded correction request. Long tool runs (`working`) reset the window. |
 | `correction_grace_secs` | int | `120` | Additional time after the correction before the attempt is fenced (protocol failure: repair/requeue, never a reject verdict). Lease expiry remains the last-resort fallback. |
+| `lease_ttl_secs` | int | `3600` | Attempt lease length. The runner renews it every third of the TTL while a session is proven alive (`ticket.heartbeat` events, windowed and deduplicated), so long gate sequences keep their lease; headless workers renew from their own thread. Expiry is reserved for dead harnesses. |
 
 #### `[coding_agent]` / `[coding_agents.<kind>]`
 

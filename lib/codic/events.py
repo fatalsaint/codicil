@@ -58,6 +58,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                          "escalation": False},
     "model.degraded":   {"session": True, "model": True, "requested": True,
                          "effective": True},
+    "work.orphaned":    {"lease_epoch": True, "commit": True, "cwd": False,
+                         "reason": False},
     "ticket.approve":   {"approver": True, "decision": True, "findings": False,
                          "review_of": True, "contract_digest": True,
                          "evidence_digest": False, "model": False, "family": False,

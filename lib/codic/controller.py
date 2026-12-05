@@ -61,11 +61,17 @@ class Outcome:
 
 
 class Controller:
-    def __init__(self, f: Codic, lease_ttl_secs: int = 3600):
+    def __init__(self, f: Codic, lease_ttl_secs: int | None = None):
         self.f = f
         self.journal = Journal(f.events_dir)
-        self.lease_ttl = lease_ttl_secs
         self.capacity = capacity_mod.Capacity.load(f.capacity_path)
+        # #161: specialist gates are legitimately multi-hour work; the
+        # operator raises [harness].lease_ttl_secs instead of inheriting a
+        # constructor default.
+        if lease_ttl_secs is None:
+            lease_ttl_secs = int(self.capacity.harness.get(
+                "lease_ttl_secs") or 3600)
+        self.lease_ttl = lease_ttl_secs
         self.policy = policy_mod.Policy.load(f.policy_path)
 
     # -- read-only ---------------------------------------------------------
@@ -455,6 +461,23 @@ class Controller:
                        "effective": str(effective)}
             return payload, {"ticket": str(tid), "degraded": str(effective)}
         return self._transact(op_id, "model.degraded", str(tid), actor, build)
+
+    def work_orphaned(self, op_id, tid, *, lease_epoch, commit, cwd, reason,
+                      actor) -> Outcome:
+        """Record committed work that no submission will ever reference
+        (#161): the lease expired under a running session, the agent
+        finished and committed, and submit is fenced out. This is an
+        observation, not a transition - it makes the hour of work
+        observable instead of leaving only a fresh claim behind."""
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            payload = {"lease_epoch": int(lease_epoch),
+                       "commit": str(commit), "cwd": str(cwd or ""),
+                       "reason": str(reason or "")[:400]}
+            return payload, {"ticket": str(tid), "orphaned": str(commit)}
+        return self._transact(op_id, "work.orphaned", str(tid), actor, build)
 
     def attempt_fail(self, op_id, tid, *, worker, lease_epoch, reason, actor,
                      substantive=False) -> Outcome:

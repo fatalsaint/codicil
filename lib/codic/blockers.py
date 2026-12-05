@@ -164,6 +164,25 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                          {"label": "or clear the counter to retry unchanged",
                           "command": f"codic attempts clear {t.id}"}],
                 seed={"at": al.get("at", "")}))
+        orph = t.orphaned
+        if orph and t.status != "done" and str(orph.get("commit", "")) != t.commit:
+            # Issue #161: a lease expired under a live session; the agent
+            # finished and committed, but submit is fenced out. The work
+            # exists; only a human can decide whether to keep it.
+            out.append(_condition(
+                "work_orphaned", f"ticket {t.id}", "high",
+                f"unsubmitted commit {str(orph.get('commit', ''))[:12]} from "
+                f"lost attempt e{orph.get('lease_epoch')} "
+                f"({orph.get('cwd', '')}): {orph.get('reason', '')}",
+                tickets=[t.id],
+                evidence={"commit": str(orph.get("commit", "")),
+                          "lease_epoch": orph.get("lease_epoch"),
+                          "cwd": orph.get("cwd", ""),
+                          "reason": orph.get("reason", "")},
+                actions=[{"label": "review the commit, then cherry-pick it "
+                                   "or requeue the ticket",
+                          "command": f"codic ticket show {t.id}"}],
+                seed={"commit": str(orph.get("commit", ""))}))
         integ = t.integration or {}
         if (t.status == "integration_conflict"
                 and int(integ.get("attempts") or 0) > model.RECOVER_CAP):
