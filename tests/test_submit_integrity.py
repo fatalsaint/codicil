@@ -224,7 +224,7 @@ class BoomAgents:
         self.started: list[str] = []
         self.ok = False
 
-    def start(self, name, kind, cwd, args=None):
+    def start(self, name, kind, cwd, args=None, label=""):
         if not self.ok:
             raise RuntimeError("'origin/deadbeef' is not a commit and a "
                                "branch 'codic/T24-e26' cannot be created from it")

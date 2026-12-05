@@ -344,7 +344,7 @@ class FakeAgents:
     def live(self, name):
         return False
 
-    def start(self, name, kind, cwd, args=None):
+    def start(self, name, kind, cwd, args=None, label=""):
         self.started.append((name, str(cwd)))
         return True
 

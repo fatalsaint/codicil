@@ -129,9 +129,11 @@ class Agents:
     def __init__(self):
         self.started: dict[str, str] = {}
         self.prompts: dict[str, str] = {}
+        self.labels: dict[str, str] = {}
 
-    def start(self, name, kind, cwd, args=None):
+    def start(self, name, kind, cwd, args=None, label=""):
         self.started[name] = cwd
+        self.labels[name] = label
 
     def prompt(self, name, text):
         self.prompts[name] = text
@@ -220,6 +222,8 @@ def t_native_resolver_roundtrip(tmp):
     t = c.state().get("T24")
     assert t.integration["resolver"] == name
     assert t.attempts == 1 and t.repairs == 0
+    # the tab says what the pane is doing (#feature: labelled herdr tabs)
+    assert agents.labels.get(name) == "T24 resolve: tT24", agents.labels
     # the prompt carries both revisions and the submit/escalate commands
     p = agents.prompts.get(name, "")
     assert "resolve submit" in p and "resolve escalate" in p, p[:200]
