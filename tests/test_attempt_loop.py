@@ -97,10 +97,19 @@ def t_two_does_not_block(tmp):
     assert attloop.blocked(attloop.read(f), "A") is None
 
 
-def t_substantive_not_counted(tmp):
+def t_substantive_chains_too(tmp):
+    # #169: "agent produced no changes" is recorded substantive by finalize,
+    # so excluding substantive failures from the chain let a broken launch
+    # path fail the same empty attempt forever (escalation caps after one
+    # hop and stops bounding anything). Every attempt failure chains; only a
+    # productive submission (or a digest change) resets it.
     f, c, r = rig(tmp)
-    fail(c, n=0, substantive=True)
-    assert "A" not in attloop.read(f)
+    for i in range(3):
+        fail(c, n=i, substantive=True, reason="agent produced no changes")
+    note = attloop.read(f)["A"]
+    assert note["count"] == 3, note
+    assert attloop.blocked(attloop.read(f), "A"), \
+        "empty-work failures must bound the loop as well"
 
 
 def t_amend_resets_chain(tmp):
@@ -184,7 +193,7 @@ if __name__ == "__main__":
     for name, fn in [
         ("chain counts and blocks", t_chain_counts_blocked),
         ("two does not block", t_two_does_not_block),
-        ("substantive not counted", t_substantive_not_counted),
+        ("substantive chains too", t_substantive_chains_too),
         ("amend resets chain", t_amend_resets_chain),
         ("submit breaks chain", t_submit_breaks_chain),
         ("dedup retry not counted", t_dedup_retry_not_counted),

@@ -203,8 +203,10 @@ def t_native_agent_args(tmp):
         def agent_model(self, m):
             return "opencode-go/deepseek-v4.1-flash#low"
 
-    assert native_agent_args(OpencodeCap(), "impl") == [], \
-        "opencode must not receive a TUI --model argument"
+    # #169: extra_args belong to the launcher, not the model flag - the
+    # opencode TUI lost its --auto when args were gated on cli_model.
+    assert native_agent_args(OpencodeCap(), "impl") == ["--auto"], \
+        "opencode must not receive a TUI --model argument, but keeps flags"
 
 
 def t_write_agent_model_config(tmp):
@@ -221,6 +223,10 @@ def t_write_agent_model_config(tmp):
                     "luna": "openai/gpt-5.2-luna#max",
                     "plain": "anthropic/claude-x",
                     "none": None}[m]
+        def agent_kind(self, m):
+            return "opencode"
+        def coding_agent(self, k):
+            return {"default_agent": "ship"}
 
     class C:
         capacity = Cap()
@@ -237,11 +243,17 @@ def t_write_agent_model_config(tmp):
 
     sol = emit("sol")
     assert sol["model"] == "openai/gpt-6.1-sol", sol
-    assert sol["agent"]["build"] == {"model": "openai/gpt-6.1-sol",
-                                     "variant": "high"}, sol
-    assert emit("luna")["agent"]["build"]["variant"] == "max"
+    assert sol["agent"]["ship"] == {"model": "openai/gpt-6.1-sol",
+                                    "variant": "high"}, sol
+    # #169 root cause: an operator-level default_agent (e.g. an unprovisioned
+    # "orchestrator") silently overrode every session; the clone config pins
+    # the launcher's declared agent unconditionally.
+    assert sol["default_agent"] == "ship", sol
+    assert emit("luna")["agent"]["ship"]["variant"] == "max"
     plain = emit("plain")
-    assert plain["model"] == "anthropic/claude-x" and "agent" not in plain
+    assert plain["model"] == "anthropic/claude-x"
+    assert plain["agent"]["ship"] == {"model": "anthropic/claude-x"}, plain
+    assert plain["default_agent"] == "ship"
     assert emit("none") is None, "no bound agent model: no config file"
 
 

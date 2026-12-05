@@ -408,7 +408,8 @@ class Controller:
                              "commit": commit, "evidence_digest": digest}
         out = self._transact(op_id, "ticket.submit", str(tid), actor, build)
         if not out.deduped:
-            attloop.clear(self.f, str(tid))   # #158: the loop is broken
+            # a productive attempt ends any #158 chain on this ticket
+            attloop.clear(self.f, str(tid))
         return out
 
     def ticket_scope(self, op_id, tid, *, by, guidance=None, contract=None,
@@ -462,6 +463,23 @@ class Controller:
             return payload, {"ticket": str(tid), "degraded": str(effective)}
         return self._transact(op_id, "model.degraded", str(tid), actor, build)
 
+    def scope_launch_failed(self, op_id, tid, *, session, model, reason,
+                            actor) -> Outcome:
+        """Journal that an architect scope session could not be started
+        (#169). Scoping is enrichment, so the ticket proceeds regardless -
+        but the exception must not die in a `return []`: without this event
+        a launch that fails every tick is indistinguishable from an idle
+        board."""
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            payload = {"session": str(session), "model": str(model),
+                       "reason": str(reason)[:400]}
+            return payload, {"ticket": str(tid), "session": str(session)}
+        return self._transact(op_id, "scope.launch_failed", str(tid), actor,
+                              build)
+
     def work_orphaned(self, op_id, tid, *, lease_epoch, commit, cwd, reason,
                       actor) -> Outcome:
         """Record committed work that no submission will ever reference
@@ -501,10 +519,15 @@ class Controller:
                 result["profile_escalated"] = payload["escalation"]
             return payload, result
         out = self._transact(op_id, "attempt.fail", str(tid), actor, build)
-        if not out.deduped and not substantive:
-            # #158: chain non-substantive failures per contract digest; the
-            # runner stops dispatching and a decision names the reason once
-            # the same unchanged contract has failed LOOP_LIMIT times.
+        if not out.deduped:
+            # #158/#169: chain every attempt failure per contract digest.
+            # The original bound counted only non-substantive failures, but
+            # the interactive no-work outcome ("agent produced no changes")
+            # is recorded substantive by finalize - a ticket whose launch
+            # path is broken then failed the same empty attempt forever:
+            # escalation caps after one hop and stops protecting anything.
+            # A productive submission clears the chain, so ordinary
+            # reject-repair cycles are unaffected.
             t = self.state().get(str(tid))
             if t is not None:
                 attloop.bump(self.f, str(tid), contracts.digest(t.contract),

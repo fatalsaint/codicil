@@ -136,9 +136,9 @@ def rig(tmp, ttl=None):
     return f, c, r, agents, str(clone), base
 
 
-def claim(c):
-    return int(c.claim("cl-A", "A", worker="w-a", actor=IMPL)
-               .result["lease_epoch"])
+def claim(c, session=None):
+    return int(c.claim("cl-A", "A", worker="w-a", actor=IMPL,
+                       session=session).result["lease_epoch"])
 
 
 def intent(r, cwd, base, epoch, session="w-a", env_extra=None):
@@ -265,15 +265,35 @@ def t_work_in_tree_is_not_the_shape(tmp):
 def t_evidence_only_change_is_the_shape(tmp):
     # The observed incident (#159): the worker wrote only
     # .codic-evidence.md and stopped. Finalize deletes that file pre-commit,
-    # so it must read as the no-work shape, not as work in progress.
+    # so it must read as the no-work shape, not as work in progress. Same
+    # for the generated opencode.json every native clone carries (sampler
+    # e2e: its presence silently disabled the whole corrective path).
     f, c, r, ag, clone, base = rig(tmp)
     epoch = claim(c)
     intent(r, clone, base, epoch)
     (Path(clone) / ".codic-evidence.md").write_text("gates green, done\n")
+    (Path(clone) / "opencode.json").write_text('{"model": "x"}\n')
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
     assert "corr-a-e1" in ag.started, ag.started
     assert not [e for e in events(f) if e.type == "attempt.fail"]
+
+
+def t_live_correction_survives_orphan_sweep(tmp):
+    # The sampler e2e defect: after the corrective turn is dispatched, the
+    # retired worker session is gone and its intent pointer is removed -
+    # the pointerless orphan sweep used to finalize over the correction and
+    # burn the attempt in the same tick.
+    f, c, r, ag, clone, base = rig(tmp)
+    epoch = claim(c, session="w-a")
+    intent(r, clone, base, epoch)
+    ag.statuses["w-a"] = "idle"
+    settle_old(r, "w-a")
+    r._finalize_agents()                       # dispatch + sweep, one call
+    assert "corr-a-e1" in ag.started
+    assert not [e for e in events(f) if e.type == "attempt.fail"]
+    assert c.state().get("A").status == "implementing"
+    assert read_corrections(f)
 
 
 def t_new_attempt_may_be_corrected_again(tmp):
@@ -322,6 +342,8 @@ if __name__ == "__main__":
         ("no turn when lease nearly gone", t_no_turn_when_lease_nearly_gone),
         ("work in tree is not the shape", t_work_in_tree_is_not_the_shape),
         ("evidence-only change is the shape", t_evidence_only_change_is_the_shape),
+        ("live correction survives orphan sweep",
+         t_live_correction_survives_orphan_sweep),
         ("new attempt may be corrected again", t_new_attempt_may_be_corrected_again),
         ("corrections prune with attempts", t_corrections_prune_with_attempts),
     ]:

@@ -448,9 +448,12 @@ def cmd_attempts(f: Codic, a) -> int:
     """`codic attempts clear <id>`: re-enable dispatch for a ticket paused
     by consecutive non-substantive attempt failures (#158). Amending the
     contract already re-opens attempts (a new digest restarts the chain);
-    use this when retrying the unchanged contract is now reasonable."""
+    use this when retrying the unchanged contract is now reasonable. Also
+    re-arms architect scoping paused by repeated launch failures (#169)."""
+    from .runner import clear_scope_retries
     cleared = attloop.clear(f, a.id)
-    print(json.dumps({"cleared": cleared, "ok": True, "ticket": a.id},
+    scoped = clear_scope_retries(f, a.id)
+    print(json.dumps({"cleared": cleared or scoped, "ok": True, "ticket": a.id},
                      sort_keys=True))
     return 0
 
@@ -518,6 +521,7 @@ def cmd_status(f: Codic, a) -> int:
          "profile_effective": model.effective_profile(
              t, c.capacity.profile_default),
          "model_degraded": dict(t.degraded) or None,
+         "scope_fail": dict(t.scope_fail) or None,
          "escalations": t.escalations}
         for t in ordered
     ]

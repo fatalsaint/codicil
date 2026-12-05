@@ -58,6 +58,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                          "escalation": False},
     "model.degraded":   {"session": True, "model": True, "requested": True,
                          "effective": True},
+    "scope.launch_failed": {"session": True, "model": True, "reason": True},
     "work.orphaned":    {"lease_epoch": True, "commit": True, "cwd": False,
                          "reason": False},
     "ticket.approve":   {"approver": True, "decision": True, "findings": False,

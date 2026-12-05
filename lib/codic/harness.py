@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
@@ -147,9 +148,21 @@ class HerdrAgents:
         self._json(argv, timeout=120)
         return pane
 
-    def prompt(self, name: str, text: str) -> None:
-        """Submit a prompt without waiting; the runner polls lifecycle."""
+    def prompt(self, name: str, text: str, wait_ready: float = 90.0) -> None:
+        """Submit a prompt without waiting for the answer; the runner polls
+        lifecycle. Wait first for the pane's TUI to report
+        `interactive_ready`: a prompt typed while the interface is still
+        loading lands on a spinner and is lost (observed repeatedly -
+        sessions settling idle seconds after launch with no task, the same
+        startup race behind the fleet's dead architect sessions, #169).
+        A vanished agent breaks out and the send fails naturally."""
         validate_name(name)
+        deadline = time.time() + wait_ready
+        while time.time() < deadline:
+            a = self.get(name)
+            if a is None or a.get("interactive_ready"):
+                break
+            time.sleep(1.0)
         self._json(["agent", "prompt", name, text], timeout=60)
 
     def press_enter(self, name: str) -> None:

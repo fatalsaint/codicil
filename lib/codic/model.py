@@ -73,6 +73,7 @@ class Ticket:
     guidance: str = ""         # evidence digest of the implementation plan
     impl_worker: str | None = None
     degraded: dict = field(default_factory=dict)
+    scope_fail: dict = field(default_factory=dict)
     orphaned: dict = field(default_factory=dict)
     review: dict = field(default_factory=dict)   # accepted review binding
     merge_commit: str | None = None
@@ -126,6 +127,7 @@ class Ticket:
             "impl_family": self.impl_family, "review": dict(self.review),
             "impl_model": self.impl_model, "impl_worker": self.impl_worker,
             "model_degraded": dict(self.degraded),
+            "scope_fail": dict(self.scope_fail),
             "orphaned_commit": dict(self.orphaned),
             "scoped": self.scoped_digest, "guidance": self.guidance,
             "merge_commit": self.merge_commit,
@@ -368,11 +370,17 @@ def apply(state: State, ev: Event) -> State:
         t.scoped_digest = str(p["contract_digest"])
         if p.get("guidance"):
             t.guidance = str(p["guidance"])
+        t.scope_fail = {}     # a fresh success ends the failure narrative
         t.updated_at = at
     elif ev.type == "model.degraded":
         t = state.tickets[str(ev.ticket)]
         t.degraded = {"session": p["session"], "model": p["model"],
                       "requested": p["requested"], "effective": p["effective"]}
+        t.updated_at = at
+    elif ev.type == "scope.launch_failed":
+        t = state.tickets[str(ev.ticket)]
+        t.scope_fail = {"session": p["session"], "model": p["model"],
+                        "reason": p["reason"]}
         t.updated_at = at
     elif ev.type == "work.orphaned":
         t = state.tickets[str(ev.ticket)]
