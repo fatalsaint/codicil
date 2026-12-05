@@ -118,6 +118,13 @@ reconciles it against the submission state:
   still has not landed within `correction_grace_secs`, the attempt is fenced.
 - `gone` (unexpected process exit) is fenced on the next tick, not at the
   lease deadline. The lease deadline remains the last-resort fallback.
+- An attempt that ends with **nothing at all** - a settled or exited
+  worker whose tree holds no changes and no commit ahead of the checkout -
+  gets one corrective protocol turn on the same lease before it is burned
+  (#159): a fresh session in the same tree, prompted to end only with
+  finished work or an explicit `attempt-fail`. One turn per attempt
+  (ticket, lease epoch); a second silence fails the attempt with a reason
+  that distinguishes it from a crash.
 
 Fencing is a **protocol failure, not an engineering verdict**: the implementer
 stage requeues via a non-substantive `attempt.fail` (no profile escalation);

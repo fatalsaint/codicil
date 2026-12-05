@@ -146,6 +146,23 @@ def implementation_base(t, target: str) -> str:
     return target
 
 
+def read_corrections(f) -> dict:
+    """Attempts that already spent their one protocol-correction turn (#159),
+    keyed `ticket|e<lease_epoch>`. Operational state like orphans: bounded by
+    construction, pruned as attempts resolve, never journal truth."""
+    try:
+        return json.loads((Path(f.state) / "lifecycle"
+                           / "corrections.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_corrections(f, notes: dict) -> None:
+    d = Path(f.state) / "lifecycle"
+    d.mkdir(parents=True, exist_ok=True)
+    fs.atomic_write(d / "corrections.json", json.dumps(notes, sort_keys=True))
+
+
 def read_orphans(f) -> dict:
     """Runner notes for `implementing` tickets whose worker session lost its
     intent pointer (crash recovery, refused transition after intent removal).
@@ -1166,6 +1183,12 @@ sys.exit(0 if ok else 1)
                 # clone once the turn has settled for the grace period; the
                 # transition lands as `submit` or a substantive `attempt-fail`.
                 if idle_age >= grace:
+                    if (t is not None and self._no_work_shape(intent, t)
+                            and self._correct_no_submit(name, intent, t)):
+                        # #159: "ended, produced nothing" gets its one
+                        # corrective turn before the attempt is burned.
+                        acts.append(name)
+                        continue
                     try:
                         agent_worker.finalize_implement(
                             self.c.f.root, self.c.f.repo, self.bin, tid, epoch,
@@ -1467,9 +1490,17 @@ sys.exit(0 if ok else 1)
                     and t.status == "implementing":
                 worker = str(env.get("worker") or t.leased_to
                              or f"w-{_slug(tid)}")
+                if kind == "worker" and env.get("correct") != "1" \
+                        and not sha and self._correct_no_submit(
+                            name, intent, t):
+                    # #159: a clean exit with nothing to show for it is the
+                    # one shape worth asking about again, on this lease.
+                    return
+                why_r = (why + " (after a corrective turn)"
+                         if env.get("correct") == "1" else why)
                 self.c.attempt_fail(f"af-{tid}-{t.lease_epoch}", tid,
                                     worker=worker, lease_epoch=t.lease_epoch,
-                                    reason=f"protocol failure: {why}",
+                                    reason=f"protocol failure: {why_r}",
                                     actor=CONT)
             elif kind != "worker":
                 actor = {"review": REV, "approve": APP}.get(kind, INTEG)
@@ -1487,6 +1518,97 @@ sys.exit(0 if ok else 1)
                 landed = False
         if landed:
             self._retire_agent(name, intent)
+
+    def _no_work_shape(self, intent: dict, t) -> bool:
+        """#159's exact shape: the turn settled with no changes in the tree
+        and no commit ahead of the checkout - finalize would fail the
+        attempt with "agent produced no changes". The incident's sessions
+        ended believing they were done; burning the attempt blind repeats
+        the miss, so it gets one corrective turn first."""
+        cwd = str(intent.get("cwd") or "")
+        base = str((intent.get("env") or {}).get("base") or "")
+        if not cwd or not base or t is None:
+            return False
+        try:
+            dirty = subprocess.run(
+                ["git", "-C", cwd, "status", "--porcelain"],
+                capture_output=True, text=True, timeout=20).stdout
+            ahead = subprocess.run(
+                ["git", "-C", cwd, "rev-list", "--count", f"{base}..HEAD"],
+                capture_output=True, text=True, timeout=20).stdout.strip()
+        except Exception:  # noqa: BLE001 - unknown is not the shape
+            return False
+        # The run log is never content: finalize collects it, deletes it and
+        # attaches it to the submission. The incident was exactly this - a
+        # worker that treated the ticket as an evidence-only repair (#128
+        # prompt, #159 mechanism): only `.codic-evidence.md` changed.
+        changed = {ln[3:].split(" -> ")[-1] for ln in dirty.splitlines()
+                   if len(ln) > 3}
+        return not (changed - {".codic-evidence.md"}) and ahead == "0"
+
+    def _correct_no_submit(self, name: str, intent: dict, t) -> bool:
+        """Dispatch the one bounded protocol-correction turn for an attempt
+        (#159), on its still-live lease, in its own tree. The corrective
+        session is an ordinary worker intent - finalize, nudge, renewal and
+        fencing apply to it unchanged - marked `correct` so a second
+        silence fails the attempt with a distinguishing reason instead of
+        looping. At most one turn per (ticket, lease epoch): the mark is
+        written before dispatch, so a crash cannot re-ask forever."""
+        if self.execution != "real" or self.agents is None or t is None:
+            return False
+        key = f"{t.id}|e{t.lease_epoch}"
+        notes = read_corrections(self.c.f)
+        if notes.get(key):
+            return False
+        try:
+            remaining = _parse(t.lease_deadline) - _parse(now_utc())
+        except (TypeError, ValueError):
+            return False
+        if remaining.total_seconds() < 120:
+            return False                    # no room for a useful turn
+        clone = str(intent.get("cwd") or "")
+        if not clone or not Path(clone).exists():
+            return False
+        cap = self.c.capacity
+        env = intent.get("env") or {}
+        model = str(env.get("model") or "") or (cap.select_model(
+            "implementer", usage_from(self.c.state()), set(),
+            ledger=self.c.state().resource_ledger) or "")
+        if not model:
+            return False
+        worker = str(env.get("worker") or t.leased_to or f"w-{_slug(t.id)}")
+        corr = f"corr-{_slug(t.id)}-e{t.lease_epoch}"[:32]
+        from . import agent_worker
+        try:
+            if self.agents.live(corr):
+                return False
+            self.agents.start(corr, cap.agent_kind(model), clone,
+                              args=agent_worker.native_agent_args(cap, model),
+                              label=_tab_label(t, "correct"))
+            self.agents.prompt(corr, agent_worker.corrective_prompt(
+                t.id, t.projection(), self._laws_text(),
+                attempt_fail_cmd=self._submission_command(
+                    "worker", t, name=worker, epoch=t.lease_epoch)))
+        except Exception:  # noqa: BLE001 - fall through to fencing
+            return False
+        state = self.c.state()
+        for k in list(notes):
+            tt = state.get(k.split("|", 1)[0])
+            if tt is None or tt.status != "implementing" \
+                    or k.split("|", 1)[1] != f"e{tt.lease_epoch}":
+                notes.pop(k)                # resolved or superseded
+        notes[key] = {"agent": corr, "was": name, "model": model,
+                      "at": _fmt(_parse(now_utc()))}
+        write_corrections(self.c.f, notes)
+        self.intents.record(f"correct-{t.id}-{t.lease_epoch}",
+                            kind="worker", ticket=t.id, session=corr,
+                            cmd=[], cwd=clone,
+                            env={"model": model, "worker": worker,
+                                 "base": str(env.get("base") or ""),
+                                 "correct": "1"},
+                            lease_epoch=t.lease_epoch)
+        self._retire_agent(name, intent)    # drops the dead pointer
+        return True
 
     def _verdict_blocked(self, kind: str, t, model_id: str) -> str:
         """'' when the session's recorded actor model can still produce a
