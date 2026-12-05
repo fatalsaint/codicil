@@ -330,7 +330,12 @@ def apply(state: State, ev: Event) -> State:
                                    or f"window {t.id}")
         if t.session:
             state.reservations[t.session] = {
-                "role": t.role, "model": t.model, "provider": t.provider,
+                # #173: the slot is counted against the pool the claim was
+                # ADMITTED to (the implement stage), not the ticket's role;
+                # admission and accounting must agree or the limit is
+                # enforced against one pool and spent from another.
+                "role": p.get("charge_role") or t.role,
+                "model": t.model, "provider": t.provider,
                 "resources": list(t.resources), "ticket": t.id,
                 "kind": p.get("kind", "implement")}
             resources.reserve(state.resource_ledger, t.resources, t.session, t.id)

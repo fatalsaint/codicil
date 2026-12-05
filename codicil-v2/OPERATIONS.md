@@ -83,7 +83,15 @@ codic ticket amend 1 --accept "new scope" # invalidates bound verdicts
 
 Run the fleet: `codic run --max-workers 3 --interval 1.0`. The runner is a
 foreground loop, not a daemon; stop it any time. Restart reconciles from the
-journal and never double-launches or leaks capacity.
+journal and never double-launches or leaks capacity. Reconciliation releases
+assessment slots (review/approve/acceptance) and implementation slots whose
+ownership has ended (dead session, no intent matching the live lease epoch;
+issue #173), and expires `implementing` tickets even when a crashed path
+cleared their lease deadline, so no ticket can sit unclaimable forever.
+A dispatch refusal is never silent: each tick that rejects work prints
+`blocked [<phase>]: ticket <id>: <reason>` (and `dispatch unblocked` when
+the phase moves again); the same map rides the tick report as `blocked`,
+describing the current tick only.
 
 ### Write reservations
 
@@ -284,6 +292,12 @@ omitted stage keeps the role's own model list unchanged. A profile can only
 narrow role configuration: unknown profile names, unknown stage keys or
 models that are not configured fail closed at load and at assignment.
 
+- Concurrency limits charge the stage that is executed, not the ticket's
+  label: a claim is always the implement stage, so implementing a
+  review-typed ticket (contract kind `review`, role `reviewer`) consumes
+  the implementer pool, never the single reviewer slot the genuine review
+  dispatch needs (issue #173). The ticket role still bounds eligibility:
+  profiles, model selection and stage separation stay keyed on it.
 - Tickets declare a profile at creation (`codic ticket add --profile deep`).
   The planner assigns one per ticket from technical complexity, correctness
   risk and required expertise, defaulting to `standard`.

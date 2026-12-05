@@ -281,7 +281,11 @@ class Controller:
                 if not ok:
                     raise Rejection(f"resource: {why}")
             if self.capacity.enabled and (not is_window or is_acceptance):
-                ok, why = self.capacity.admit(t.role, sel_model, res, usage)
+                # #173: concurrency is charged by the stage being executed
+                # (a claim is always the implement stage), while eligibility
+                # above stays keyed on the ticket's role.
+                ok, why = self.capacity.admit(capacity_mod.stage_charge(t.role),
+                                              sel_model, res, usage)
                 if not ok:
                     raise Rejection(f"capacity: {why}")
             # authority laws are enforced mechanically, separate from policy:
@@ -367,6 +371,8 @@ class Controller:
                        "provider": provider, "resources": res, "session": session,
                        "family": family,
                        "kind": "window" if is_window else "implement",
+                       "charge_role": (capacity_mod.stage_charge(t.role)
+                                       if self.capacity.enabled else t.role),
                        "cap_locks": cap_locks,
                        "drains": drains,
                        "drain_reason": (f"window {tid}" if is_window else ""),

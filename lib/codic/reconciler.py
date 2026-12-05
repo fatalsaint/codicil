@@ -235,7 +235,12 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                        for n in live)
         if has_live:
             continue
-        if t.lease_deadline and _parse(t.lease_deadline) <= now_dt:
+        if not t.lease_deadline or _parse(t.lease_deadline) <= now_dt:
+            # #173: a ticket left `implementing` with an EMPTY deadline (an
+            # earlier finalize/attempt path cleared the lease) matched
+            # neither the expired branch nor has_live - it requeued as
+            # "pending" forever, unclaimable and unreclaimable. With no
+            # live worker owning this epoch, the lease is over: expire it.
             try:
                 out = c.lease_expire(f"lease-expire-{t.id}-{t.lease_epoch}", t.id,
                                      lease_epoch=t.lease_epoch, actor=ACTOR)
@@ -246,15 +251,38 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
         else:
             report["pending"].append(t.id)
 
-    # 3. release slots held by review/approval/integrator workers that are no
-    #    longer live. These have no ticket lease, so reconciliation is what
-    #    prevents a finished or crashed assessment from leaking capacity.
+    # 3. release slots held by assessment workers - and by implementation
+    #    workers whose ownership has ended - that are no longer live. These
+    #    have no ticket lease protecting them forever, so reconciliation is
+    #    what prevents a finished or crashed worker from leaking capacity.
+    #    #173: implement reservations used to be missed entirely; one left
+    #    by a refused finalize (rc 1, pane gone, lease released) survived
+    #    restarts and `codic attempts clear`. An implement slot is only
+    #    swept when its claim no longer owns the ticket (ticket gone, not
+    #    implementing, or the ticket's assignment moved to a different
+    #    session); a live lease on this session keeps the slot until step 2
+    #    expires it, so a worker that is starting or waiting on pre-exec is
+    #    never cut off.
     for session, r in list(state.reservations.items()):
-        if r.get("kind") in ("review", "approve", "acceptance") and session not in live:
-            try:
-                c.worker_end(f"wend-{session}", session, actor=ACTOR)
-            except Rejection:
-                pass
+        kind = r.get("kind")
+        if kind not in ("review", "approve", "acceptance", "implement"):
+            continue
+        if session in live:
+            continue
+        if kind == "implement":
+            # Ownership, not guessing: the ticket's current assignment is the
+            # proof. A live lease on THIS session keeps the slot (step 2
+            # bounds it, and a worker merely starting or holding pre-exec is
+            # never cut off); a slot whose ticket moved on - reassigned
+            # session, or no longer implementing - is a ghost and must go.
+            t = state.get(str(r.get("ticket") or ""))
+            if (t is not None and t.status == "implementing"
+                    and t.session == session):
+                continue
+        try:
+            c.worker_end(f"wend-{session}", session, actor=ACTOR)
+        except Rejection:
+            pass
 
     # 4. reconcile resource hook phases against the supervisor's actual result
     #    and the independent recovery deadline. A hook that reported success

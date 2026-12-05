@@ -66,6 +66,20 @@ class Usage:
     resources: dict = field(default_factory=dict)   # resource -> count held
 
 
+ASSESSMENT_ROLES = ("reviewer", "approver")
+
+
+def stage_charge(role: str) -> str:
+    """Which concurrency pool an implement-stage (claim) worker is charged to.
+
+    Issue #173: a ticket's role describes WHO may do the work (eligibility,
+    model profiles); the claim itself always runs the IMPLEMENT stage. A
+    review-typed ticket implemented through a claim must not consume the
+    reviewer pool - one such claim under [roles.reviewer] limit = 1 froze
+    every genuine review dispatch and every later claim on that ticket."""
+    return "implementer" if role in ASSESSMENT_ROLES else role
+
+
 def usage_from(state) -> Usage:
     """Derive current concurrency usage and held resources from the durable
     reservation ledger (active worker slots), never from an in-memory counter.
