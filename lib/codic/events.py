@@ -56,6 +56,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                          "review_of": True, "contract_digest": True,
                          "evidence_digest": False, "model": False, "family": False,
                          "escalation": False},
+    "model.degraded":   {"session": True, "model": True, "requested": True,
+                         "effective": True},
     "ticket.approve":   {"approver": True, "decision": True, "findings": False,
                          "review_of": True, "contract_digest": True,
                          "evidence_digest": False, "model": False, "family": False,

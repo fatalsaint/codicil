@@ -436,6 +436,22 @@ class Controller:
                              "guidance": payload.get("guidance", "")}
         return self._transact(op_id, "ticket.scoped", str(tid), actor, build)
 
+    def model_degraded(self, op_id, tid, *, session, model, requested,
+                       effective, actor) -> Outcome:
+        """Journal that an agent session is verifiably running a different
+        model variant than the ticket's route configures (#160). This is an
+        observation, not a transition: it never changes ticket state, it
+        makes silent degradation visible in status and agents."""
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            payload = {"session": str(session), "model": str(model),
+                       "requested": str(requested),
+                       "effective": str(effective)}
+            return payload, {"ticket": str(tid), "degraded": str(effective)}
+        return self._transact(op_id, "model.degraded", str(tid), actor, build)
+
     def attempt_fail(self, op_id, tid, *, worker, lease_epoch, reason, actor,
                      substantive=False) -> Outcome:
         """Record a failed implementation attempt. `substantive=True` marks a

@@ -72,6 +72,7 @@ class Ticket:
     scoped_digest: str = ""    # contract digest the architect scoped
     guidance: str = ""         # evidence digest of the implementation plan
     impl_worker: str | None = None
+    degraded: dict = field(default_factory=dict)
     review: dict = field(default_factory=dict)   # accepted review binding
     merge_commit: str | None = None
     lease_deadline: str = ""
@@ -123,6 +124,7 @@ class Ticket:
             "resources": list(self.resources),
             "impl_family": self.impl_family, "review": dict(self.review),
             "impl_model": self.impl_model, "impl_worker": self.impl_worker,
+            "model_degraded": dict(self.degraded),
             "scoped": self.scoped_digest, "guidance": self.guidance,
             "merge_commit": self.merge_commit,
             "quarantined": self.quarantined, "gate_ok": self.gate_ok,
@@ -364,6 +366,11 @@ def apply(state: State, ev: Event) -> State:
         t.scoped_digest = str(p["contract_digest"])
         if p.get("guidance"):
             t.guidance = str(p["guidance"])
+        t.updated_at = at
+    elif ev.type == "model.degraded":
+        t = state.tickets[str(ev.ticket)]
+        t.degraded = {"session": p["session"], "model": p["model"],
+                      "requested": p["requested"], "effective": p["effective"]}
         t.updated_at = at
     elif ev.type == "verdict.record":
         t = state.tickets[str(ev.ticket)]
