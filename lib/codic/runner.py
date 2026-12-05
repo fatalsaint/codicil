@@ -797,16 +797,25 @@ sys.exit(0 if ok else 1)
                 continue
             if self._stage_guarded("review", t):
                 continue
-            differ = ({cap.family(t.model)}
-                      if (cap.enabled and t.model and cap.strict_family_separation)
-                      else set())
+            # The reviewer must be independent of the IMPLEMENTER: that is
+            # recorded on the ticket as impl_family/impl_model at claim. The
+            # ticket's `model` field is the reviewer claim (empty before the
+            # verdict); keying the exclusion on it dispatched same-family
+            # reviewers whose every verdict the controller then refused (#152).
+            differ = set()
+            if (cap.enabled and cap.strict_family_separation
+                    and str(t.contract.get("kind", "")) != "validation"):
+                if t.impl_family:
+                    differ.add(t.impl_family)
+                if t.impl_model:
+                    differ.add(cap.family(t.impl_model))
             model = cap.select_model(
                 "reviewer", usage_from(state), differ,
                 ledger=state.resource_ledger,
                 restrict=eligibility.profile_models(cap, t, "reviewer"),
             ) if cap.enabled else None
             if cap.enabled and model is None:
-                continue
+                continue   # hold: no independent reviewer capacity
             try:
                 self.c.worker_start(f"wstart-{agent}", agent, role="reviewer",
                                     ticket=t.id, kind="review", model=model,
@@ -1061,6 +1070,20 @@ sys.exit(0 if ok else 1)
                 continue
             cmd = self._submission_command(kind, t, name=name, epoch=epoch,
                                            env=env)
+            if kind in ("review", "approve"):
+                # The intent pinned its model at launch time; capacity,
+                # profiles and the ticket's own independence targets can
+                # change under it. A recorded model the controller will
+                # mechanically refuse is not retryable - retire now (this
+                # tick re-dispatches below with a fresh selection) rather
+                # than nudging the agent toward a doomed command. #152
+                blocked = self._verdict_blocked(kind, t,
+                                                str(env.get("model") or ""))
+                if blocked:
+                    self._protocol_fail(name, intent, t,
+                                        f"recorded model cannot verdict: {blocked}")
+                    acts.append(name)
+                    continue
             nudged_at = lc.get("nudged_at", "")
             if not nudged_at:
                 if idle_age >= grace and cmd:
@@ -1292,6 +1315,38 @@ sys.exit(0 if ok else 1)
         if landed:
             self._retire_agent(name, intent)
 
+    def _verdict_blocked(self, kind: str, t, model_id: str) -> str:
+        """'' when the session's recorded actor model can still produce a
+        valid verdict for this ticket; otherwise why the controller would
+        refuse it. A verdict that is mechanically impossible must never be
+        re-prompted - the same command fails identically forever. The agent
+        is retired as a protocol failure instead, and the stage re-dispatches
+        with a fresh eligibility-aware selection (#152)."""
+        cap = self.c.capacity
+        if not cap.enabled or t is None or not model_id:
+            return ""
+        if str(t.contract.get("kind", "")) == "validation":
+            return ""
+        if not cap.model_usable(model_id):
+            return f"model {model_id!r} is no longer available"
+        restricted = eligibility.profile_models(
+            cap, t, "reviewer" if kind == "review" else "approver")
+        if restricted is not None and model_id not in restricted:
+            return f"model {model_id!r} is outside the ticket's execution profile"
+        if cap.pairing(model_id, t.impl_model) == "prohibited":
+            return f"the configured pairing prohibits {model_id!r} here"
+        if kind == "approve" and cap.pairing(model_id,
+                                             (t.review or {}).get("model")) == "prohibited":
+            return f"the configured pairing prohibits {model_id!r} against this review"
+        if cap.strict_family_separation:
+            fam = cap.family(model_id)
+            if fam and t.impl_family and fam == t.impl_family:
+                return (f"model {model_id!r} shares the implementer family "
+                        f"{fam!r}")
+            if kind == "approve" and fam and (t.review or {}).get("family") == fam:
+                return f"model {model_id!r} shares the reviewer family {fam!r}"
+        return ""
+
     def _submission_command(self, kind: str, t, *, name: str, epoch: int,
                             env: dict | None = None) -> str:
         """The exact controller-issued submission command embedded in agent
@@ -1454,9 +1509,15 @@ sys.exit(0 if ok else 1)
             session = f"r-{_slug(t.id)}-{_slug(c8)}"
             if self.backend.live(session):
                 continue
-            differ = ({cap.family(t.model)}
-                      if (cap.enabled and t.model and cap.strict_family_separation)
-                      else set())
+            # Independence is from the implementer (impl_family/impl_model),
+            # never from the reviewer-claim field - see the native path. #152
+            differ = set()
+            if (cap.enabled and cap.strict_family_separation
+                    and str(t.contract.get("kind", "")) != "validation"):
+                if t.impl_family:
+                    differ.add(t.impl_family)
+                if t.impl_model:
+                    differ.add(cap.family(t.impl_model))
             model = cap.select_model(
                 "reviewer", usage_from(state), differ,
                 ledger=state.resource_ledger,

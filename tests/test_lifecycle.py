@@ -86,6 +86,13 @@ class FakeAgents:
         self.calls: list[tuple[str, str]] = []
         self.prompts: list[tuple[str, str]] = []
         self.stopped: list[str] = []
+        self.started: list[tuple[str, str, str, str]] = []
+
+    def start(self, name, kind, cwd, args=None, label=""):
+        self.calls.append(("start", name))
+        self.started.append((name, kind, str(cwd), label))
+        self.statuses[name] = "working"
+        return f"%{len(self.started)}"
 
     def status(self, name):
         self.calls.append(("status", name))
@@ -98,9 +105,13 @@ class FakeAgents:
         self.calls.append(("prompt", name))
         self.prompts.append((name, text))
 
+    def press_enter(self, name):
+        self.calls.append(("enter", name))
+
     def stop(self, name):
         self.calls.append(("stop", name))
         self.stopped.append(name)
+        self.statuses[name] = "gone"
 
 
 class FakeBackend:
@@ -122,10 +133,10 @@ class FakeBackend:
         self.agents.stop(name)
 
 
-def rig(tmp, **statuses):
+def rig(tmp, cap=CAP, **statuses):
     f = Codic(tmp / ".codic")
     f.ensure()
-    f.capacity_path.write_text(CAP)
+    f.capacity_path.write_text(cap)
     c = Controller(f)
     agents = FakeAgents(**statuses)
     r = Runner(c, FakeBackend(agents), cwd=str(tmp / "repo"),
@@ -528,6 +539,78 @@ def t_planner_edits_are_reverted(tmp):
         "the revert must not touch files the planner did not change"
 
 
+# Implementer-family model offered FIRST to the reviewer role: a dispatch
+# that excludes only `t.model` (empty at review_ready) picks it and every
+# verdict then dies on the independence guard (#152).
+CAP_FAMILY = CAP.replace(
+    '[models.front]',
+    '[models.stale]\nfamily = "c"\nprovider = "p"\ncost = "free"\n[models.front]'
+).replace('models = ["revm"]', 'models = ["stale", "revm"]')
+# No reviewer model outside the implementer's family exists.
+CAP_NOINDEP = CAP.replace('models = ["revm"]', 'models = ["cheap"]')
+
+
+def _review_ready_impl(tmp, cap, model="cheap", **statuses):
+    """Ticket A submitted for review by implementer model `model`, so the
+    ticket carries a real impl_family."""
+    f, c, r, ag = rig(tmp, cap=cap, **statuses)
+    add(c, "A")
+    out = c.claim("cl-A", "A", worker="w-A", actor=IMPL, model_id=model)
+    c.submit("su-A", "A", worker="w-A",
+             lease_epoch=out.result["lease_epoch"], commit="c1",
+             evidence="e1", actor=IMPL)
+    return f, c, r, ag, out.result["lease_epoch"]
+
+
+def t_review_dispatch_excludes_implementer_family(tmp):
+    f, c, r, ag, _ep = _review_ready_impl(tmp, CAP_FAMILY)
+    assert c.state().get("A").impl_family == "c"
+    r._dispatch_reviews()
+    assert ag.started, "reviewer was not dispatched"
+    name = ag.started[0][0]
+    it = r.intents.by_session()[name]
+    assert it["env"]["model"] == "revm", (
+        f"same-family reviewer dispatched: {it['env']['model']}")
+    # The dispatched reviewer can actually verdict: accept lands, which is
+    # the controller agreeing the model is independent (not just argv).
+    c.verdict("vd-A", "A", decision="accept", reviewer=name, review_of="c1",
+              model_id="revm", findings=["ok"], actor=REV)
+    assert c.state().get("A").status == "approval_ready"
+
+
+def t_review_holds_without_independent_capacity(tmp):
+    f, c, r, ag, _ep = _review_ready_impl(tmp, CAP_NOINDEP)
+    r._dispatch_reviews()
+    assert ag.started == [], "dispatched a reviewer that could never verdict"
+    assert c.state().get("A").status == "review_ready"
+
+
+def t_pinned_doomed_model_fences_not_nudges(tmp):
+    # A review intent left over from before a capacity change pins the
+    # implementer's own family. The verdict is mechanically impossible;
+    # nudging the same command forever was the #152 incident.
+    f, c, r, ag, ep = _review_ready_impl(
+        tmp, CAP_FAMILY, **{"rev-a-c1": "idle"})
+    c.worker_start("wstart-rev-a-c1", "rev-a-c1", role="reviewer", ticket="A",
+                   kind="review", model="stale", resources=[], actor=REV)
+    r.intents.record("review-A-old", kind="review", ticket="A",
+                     session="rev-a-c1", cmd=[], cwd=str(tmp / "reviews"),
+                     env={"model": "stale", "commit": "c1"}, lease_epoch=ep)
+    r._lc_write("rev-a-c1", {"idle_since": past()})
+    acts = r._finalize_agents()
+    assert "rev-a-c1" in acts
+    assert ag.prompts == [], "agent was nudged to re-run a doomed command"
+    assert "rev-a-c1" in ag.stopped
+    r._dispatch_reviews()
+    it = r.intents.by_session()["rev-a-c1"]
+    assert it["env"]["model"] == "revm", (
+        f"re-dispatch trusted the pinned model: {it['env']['model']}")
+    assert not any(e.startswith("verdict") for e in events(f))
+    # one bounded protocol failure on this evidence
+    guards = r._guards_read()
+    assert [v for k, v in guards.items() if k.startswith("review:A:")] == [1], guards
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("idle without submission nudges once", t_idle_without_submission_nudges_once),
@@ -547,6 +630,12 @@ if __name__ == "__main__":
         ("stale submission is refused", t_stale_submission_is_refused),
         ("misplaced marker is inert", t_misplaced_marker_is_inert),
         ("planner edits are reverted", t_planner_edits_are_reverted),
+        ("review dispatch excludes implementer family",
+         t_review_dispatch_excludes_implementer_family),
+        ("review holds without independent capacity",
+         t_review_holds_without_independent_capacity),
+        ("pinned doomed model fences not nudges",
+         t_pinned_doomed_model_fences_not_nudges),
     ]:
         check(name, fn)
     print()
