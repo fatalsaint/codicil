@@ -396,8 +396,17 @@ does not publish anything. For each `merge_ready` ticket the controller:
 [integration]
 branch = "main"
 gates = ["python -m pytest -q", "python -m app --smoke"]
+submission_gates = ["python -m ruff check", "python -m mypy"]
 timeout_secs = 300
 ```
+
+`submission_gates` is the fast, deterministic subset (lints, format checks)
+the harness re-runs on the committed tree at submission, attesting the
+result and the exact commit into the evidence. A worker's own run log is
+written while it works and can silently describe a pre-edit tree; an
+attested gate that fails stops the submission before review, approval and
+an integration cycle are spent on it (#148). Expensive gates stay at
+integration.
 
 Gates are project commands, not language-specific. They run with the isolated
 checkout as the working directory and a per-command timeout. A conflict or

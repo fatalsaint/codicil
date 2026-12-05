@@ -170,6 +170,51 @@ def t_failed_fetch_submits_nothing(tmp):
                in str(e.payload) for e in evs), [e.type for e in evs]
 
 
+# -- (e) submission gates attest the exact commit (#148) -----------------------
+
+def t_submission_gate_failure_blocks_submit(tmp):
+    # run.md claims the lint passed; the submitted tree says otherwise. The
+    # harness must catch that before any reviewer, approver or integration
+    # cycle is spent on it.
+    f, c = rig(tmp)
+    epoch = add_claim(c)
+    clone = worktree.ensure(f.repo, "T24", epoch, "main")
+    (clone / "src/a.py").parent.mkdir(parents=True, exist_ok=True)
+    (clone / "src/a.py").write_text("work\n")
+    (clone / ".codic-evidence.md").write_text("$ ./lint\nexit: 0\n")
+    rc = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
+                            "T24", epoch, "w-T24", "cheap", str(clone),
+                            sub_gates=["test ! -f src/a.py"], gate_timeout=30)
+    assert rc == 0, rc
+    t = c.state().get("T24")
+    assert t.status == "proposed", t.status
+    assert not t.commit, f"gated tree must not be recorded: {t.commit}"
+    evs = Journal(f.events_dir).read()
+    fails = [e for e in evs if e.type == "attempt.fail"]
+    assert fails and "submission gate failed" in str(fails[-1].payload), fails
+    assert fails[-1].payload.get("substantive") is True, \
+        "a failing gate is work product, not infra"
+
+
+def t_submission_gate_attestation(tmp):
+    f, c = rig(tmp)
+    epoch = add_claim(c)
+    clone = worktree.ensure(f.repo, "T24", epoch, "main")
+    (clone / "src/a.py").parent.mkdir(parents=True, exist_ok=True)
+    (clone / "src/a.py").write_text("work\n")
+    rc = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
+                            "T24", epoch, "w-T24", "cheap", str(clone),
+                            sub_gates=["test -f src/a.py", "true"],
+                            gate_timeout=30)
+    assert rc == 0, rc
+    t = c.state().get("T24")
+    assert t.status == "review_ready", t.status
+    text = (f.evidence_dir / t.evidence).read_text()
+    assert "# submission gates" in text, text
+    assert t.commit in text, "attestation must name the exact commit"
+    assert text.count("exit: 0") == 2, text
+
+
 # -- (c)+(d) the loop breaks, visibly ------------------------------------------
 
 class BoomAgents:
@@ -265,6 +310,8 @@ if __name__ == "__main__":
         ("failed fetch submits nothing", t_failed_fetch_submits_nothing),
         ("launch loop blocks and clears", test_launch_loop_blocks_and_clears),
         ("successful launch clears counter", test_successful_launch_clears_counter),
+        ("submission gate failure blocks submit (#148)", t_submission_gate_failure_blocks_submit),
+        ("submission gate attestation names the commit (#148)", t_submission_gate_attestation),
     ]:
         check(name, fn)
     print()
