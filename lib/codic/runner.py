@@ -791,6 +791,8 @@ sys.exit(0 if ok else 1)
         candidates = [t for t in state.tickets.values()
                       if t.status == "review_ready" and t.commit and not t.held]
         for t in eligibility.priority_order(state, candidates):
+            if self._replay_if_exhausted("review", t):
+                continue
             c8 = t.commit[:8]
             agent = f"rev-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
             if self.agents.live(agent):
@@ -872,6 +874,8 @@ sys.exit(0 if ok else 1)
         candidates = [t for t in state.tickets.values()
                       if t.status == "approval_ready" and t.commit and not t.held]
         for t in eligibility.priority_order(state, candidates):
+            if self._replay_if_exhausted("approve", t):
+                continue
             c8 = t.commit[:8]
             agent = f"appr-{_slug(t.id)}-{_slug(c8)[:6]}"[:32]
             if self.agents.live(agent):
@@ -1347,6 +1351,81 @@ sys.exit(0 if ok else 1)
                 return f"model {model_id!r} shares the reviewer family {fam!r}"
         return ""
 
+    def _decided_index(self, kind: str) -> dict:
+        """(ticket, commit, evidence digest) -> the journalled review or
+        approval decision for that exact revision."""
+        from .journal import Journal
+        etype = "verdict.record" if kind == "review" else "ticket.approve"
+        idx: dict = {}
+        try:
+            for ev in Journal(self.c.f.events_dir).read():
+                if ev.type == etype:
+                    p = ev.payload or {}
+                    idx[(str(ev.ticket), str(p.get("review_of", "")),
+                         str(p.get("evidence_digest", "")))] = p
+        except Exception:  # noqa: BLE001 - unreadable journal: no replay
+            return {}
+        return idx
+
+    def _replay_if_exhausted(self, kind: str, t) -> bool:
+        """True when this revision's decision is already journalled, in which
+        case the dispatcher must launch nothing. The submission op id is keyed
+        on (ticket, commit, evidence) - correct idempotency (#132/#133) - so
+        an agent dispatched for an already-decided revision can only ever
+        answer duplicate-operation, forever: the nudge loop spins and the
+        stage guard burns (#154). The journal is the truth about an identical
+        revision: nothing changed, so the decision replays under a distinct
+        `*-replay-*` op id, and any doomed session plus its launch intent are
+        retired so a restart cannot resurrect them. Reachable only for state
+        that predates the submit-side refusal of identical resubmissions."""
+        if t.commit not in model.rejected_revisions(t):
+            return False   # cheap marker gate: only rejected revisions stall
+        p = self._decided_index(kind).get((t.id, t.commit, t.evidence or ""))
+        if p is None:
+            return False
+        actor = REV if kind == "review" else APP
+        for n, it in list(self.intents.by_session().items()):
+            if str(it.get("ticket") or "") == t.id and it.get("kind") == kind:
+                try:
+                    self.c.worker_end(f"wend-{n}", n, actor=actor)
+                except Rejection:
+                    pass
+                if self.agents is not None:
+                    self._retire_agent(n, it)
+                else:
+                    try:
+                        self.backend.terminate(n)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    op = str(it.get("op_id") or "")
+                    if op:
+                        try:
+                            self.intents.remove(op)
+                        except Exception:  # noqa: BLE001
+                            pass
+        ev12 = re.sub(r"[^A-Za-z0-9]", "", str(t.evidence or ""))[:12]
+        stem = "verdict" if kind == "review" else "approve"
+        op = f"{stem}-replay-{t.id}-{t.commit[:8]}-{ev12}"
+        try:
+            if kind == "review":
+                self.c.verdict(op, t.id, reviewer=str(p.get("reviewer") or ""),
+                               decision=str(p.get("decision") or ""),
+                               findings=list(p.get("findings") or []),
+                               review_of=t.commit, model_id=p.get("model"),
+                               family=p.get("family") or None, actor=actor)
+            else:
+                self.c.approve(op, t.id, approver=str(p.get("approver") or ""),
+                               decision=str(p.get("decision") or ""),
+                               findings=list(p.get("findings") or []),
+                               review_of=t.commit, model_id=p.get("model"),
+                               family=p.get("family") or None, actor=actor)
+        except Rejection:
+            # The recorded decision cannot replay under current capacity or
+            # independence: hold (never dispatch the doomed agent anyway)
+            # and leave the revision to the maintainer.
+            pass
+        return True
+
     def _submission_command(self, kind: str, t, *, name: str, epoch: int,
                             env: dict | None = None) -> str:
         """The exact controller-issued submission command embedded in agent
@@ -1505,6 +1584,8 @@ sys.exit(0 if ok else 1)
         candidates = [t for t in state.tickets.values()
                       if t.status == "review_ready" and t.commit and not t.held]
         for t in eligibility.priority_order(state, candidates):
+            if self._replay_if_exhausted("review", t):
+                continue
             c8 = t.commit[:8]
             session = f"r-{_slug(t.id)}-{_slug(c8)}"
             if self.backend.live(session):
@@ -1554,6 +1635,8 @@ sys.exit(0 if ok else 1)
         candidates = [t for t in state.tickets.values()
                       if t.status == "approval_ready" and t.commit and not t.held]
         for t in eligibility.priority_order(state, candidates):
+            if self._replay_if_exhausted("approve", t):
+                continue
             c8 = t.commit[:8]
             session = f"a-{_slug(t.id)}-{_slug(c8)}"
             if self.backend.live(session):
