@@ -302,6 +302,57 @@ def test_successful_launch_clears_counter(tmp):
     assert "T24" not in read_launch_failures(f), "success resets the streak"
 
 
+# -- (g) gate parity: the worker must meet the integration list (#156) --------
+
+def t_submission_gates_default_to_parity(tmp):
+    from codic.capacity import Capacity
+    p = tmp / "cap.toml"
+    p.write_text('[integration]\nbranch = "main"\n'
+                 'gates = ["./scripts/nx fmt -- --check", "./scripts/nx clippy"]\n')
+    c1 = Capacity.load(p)
+    assert c1.integration_submission_gates == c1.integration_gates == \
+        ["./scripts/nx fmt -- --check", "./scripts/nx clippy"], \
+        c1.integration_submission_gates
+    p.write_text('[integration]\ngates = ["slow-a", "slow-b"]\n'
+                 'submission_gates = ["slow-a"]\n')
+    c2 = Capacity.load(p)
+    assert c2.integration_submission_gates == ["slow-a"]
+    assert c2.integration_gates == ["slow-a", "slow-b"]
+
+
+def t_implement_prompt_carries_gate_obligation(tmp):
+    from codic.agent_worker import implement_prompt
+    t = {"title": "x", "role": "implementer", "files": ["a.py"],
+         "acceptance": "true"}
+    text = implement_prompt("T1", t, "",
+                            gates=["./scripts/nx fmt -- --check",
+                                   "./scripts/nx clippy"])
+    assert "Required pre-submit commands" in text, text[-400:]
+    assert "./scripts/nx fmt -- --check" in text
+    assert "./scripts/nx clippy" in text
+    # no gates configured: no obligation noise
+    assert "Required pre-submit" not in implement_prompt("T1", t, "")
+
+
+def t_merge_fail_reason_carries_excerpt(tmp):
+    from codic.merge import GitMergeBackend
+    gb = GitMergeBackend(tmp / "refs")
+    ev: list[str] = []
+    prog = tmp / "noisy.py"
+    prog.write_text("import sys\n"
+                    "for i in range(60): sys.stderr.write(f'error: line {i}\\n')\n"
+                    "sys.exit(101)\n")
+    ok, _results, reason = gb._run_gates(
+        tmp, [f"{sys.executable} {prog}"], 30, ev)
+    assert not ok
+    assert "exit 101" in reason and "error: line 0" in reason, reason[:200]
+    assert "error: line 59" not in reason, "excerpt must be bounded"
+    assert len(reason.splitlines()) <= 41, reason[:200]
+    # silent failures still name the gate
+    ok2, _r2, reason2 = gb._run_gates(tmp, ["false"], 30, ev)
+    assert not ok2 and "exit 1" in reason2 and "\n" not in reason2.strip()
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("fetch HEAD verified", t_fetch_head_verified),
@@ -312,6 +363,12 @@ if __name__ == "__main__":
         ("successful launch clears counter", test_successful_launch_clears_counter),
         ("submission gate failure blocks submit (#148)", t_submission_gate_failure_blocks_submit),
         ("submission gate attestation names the commit (#148)", t_submission_gate_attestation),
+        ("submission gates default to integration parity (#156)",
+         t_submission_gates_default_to_parity),
+        ("implement prompt carries gate obligation (#156)",
+         t_implement_prompt_carries_gate_obligation),
+        ("merge failure reason carries a bounded excerpt (#156)",
+         t_merge_fail_reason_carries_excerpt),
     ]:
         check(name, fn)
     print()

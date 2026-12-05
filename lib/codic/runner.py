@@ -758,6 +758,7 @@ sys.exit(0 if ok else 1)
                                   label=_tab_label(t, "implement"))
                 self.agents.prompt(agent, agent_worker.implement_prompt(
                     t.id, t.projection(), self._laws_text(),
+                    gates=list(cap.integration_gates),
                     attempt_fail_cmd=self._submission_command(
                         "worker", t, name=f"w-{slug}", epoch=epoch),
                     scope_cmd=(f"{sys.executable} {self.bin} --codic "

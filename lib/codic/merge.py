@@ -128,8 +128,15 @@ class GitMergeBackend(MergeBackend):
             if err:
                 evidence += ["stderr:", err[-8000:]]
             if rc != 0:
+                # The bare "gate failed (exit N)" line made the repair
+                # context useless: the worker had to rediscover which
+                # lint denied where (#156). Carry a bounded excerpt; the
+                # full output is already in the evidence file.
+                lines = (err or out or "").splitlines()[:40]
+                exc = "\n".join(lines)[:4000]
                 return False, gate_results, (
-                    f"integration gate failed: {gate} (exit {rc})")
+                    f"integration gate failed: {gate} (exit {rc})"
+                    + (f":\n{exc}" if exc else ""))
         return True, gate_results, ""
 
     def integrate_verified(self, ticket: str, commit: str, target: str, *,

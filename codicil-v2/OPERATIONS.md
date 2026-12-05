@@ -406,7 +406,12 @@ result and the exact commit into the evidence. A worker's own run log is
 written while it works and can silently describe a pre-edit tree; an
 attested gate that fails stops the submission before review, approval and
 an integration cycle are spent on it (#148). Expensive gates stay at
-integration.
+integration. With `submission_gates` unset the pre-submit check runs the
+whole `gates` list: a gate can never be first executed after review and
+approval were already spent (#156). Name a fast subset here when some
+integration gates are slow (test suites, GPU builds). Every implementer
+and repair prompt also lists the `gates` commands as a pre-submit
+obligation, so the worker runs them itself first.
 
 Gates are project commands, not language-specific. They run with the isolated
 checkout as the working directory and a per-command timeout. A conflict or

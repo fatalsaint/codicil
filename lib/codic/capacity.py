@@ -141,7 +141,12 @@ class Capacity:
         if isinstance(gates, str):
             gates = [gates]
         cap.integration_gates = [str(g) for g in gates]
-        sgate = integ.get("submission_gates", [])
+        # Parity by default (#156): with no explicit list the pre-submit
+        # check runs the SAME gates as integration, so a gate can never be
+        # first executed after review and approval were spent. A project
+        # with slow integration gates (test suites, GPU builds) names its
+        # fast deterministic subset here to keep finalize cheap.
+        sgate = integ.get("submission_gates", gates)
         if isinstance(sgate, str):
             sgate = [sgate]
         cap.integration_submission_gates = [str(g) for g in sgate]
