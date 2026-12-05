@@ -252,7 +252,7 @@ def t_held_ticket_does_not_advance(tmp):
         def live(self, name):
             return name in self.started
 
-        def start(self, name, kind, cwd, args=None):
+        def start(self, name, kind, cwd, args=None, label=""):
             self.started.append(name)
 
         def prompt(self, name, text):

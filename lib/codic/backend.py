@@ -257,16 +257,18 @@ class HerdrBackend(Backend):
         self._ws_id = ws
         return ws
 
-    def _new_pane(self, cwd: str, env: dict | None) -> str:
+    def _new_pane(self, cwd: str, env: dict | None, label: str = "") -> str:
         """Create a tab in the dedicated workspace and return its root pane id.
         --no-focus keeps the operator's view where it was; --cwd/--env bind the
-        pane to the project and the Codicil context."""
+        pane to the project and the Codicil context; --label names the tab so
+        the strip says what it runs instead of a bare number."""
         ws = self._ensure_workspace(cwd)
         envargs: list[str] = []
         for k, v in (env or {}).items():
             envargs += ["--env", f"{k}={v}"]
+        lab = ["--label", label[:60]] if label else []
         r = self._json(["tab", "create", "--workspace", ws, "--cwd", cwd,
-                        "--no-focus", *envargs])
+                        "--no-focus", *lab, *envargs])
         pane = self._result(r).get("root_pane", {}).get("pane_id")
         if not pane:
             raise BackendError("herdr tab create returned no root pane")
@@ -276,7 +278,7 @@ class HerdrBackend(Backend):
         validate_name(name)
         if self.live(name):
             raise BackendError(f"herdr session {name!r} is already live")
-        pane = self._new_pane(cwd, env)
+        pane = self._new_pane(cwd, env, label=name)
         line = " ".join(shlex.quote(x) for x in cmd)
         cp = self._run(["pane", "run", pane, line], timeout=60)
         if cp.returncode != 0:

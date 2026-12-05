@@ -587,7 +587,10 @@ imported tickets.
 
 `[harness] backend = "mock" | "herdr"`. Mock runs workers as real subprocesses
 (the deterministic tests). Herdr runs each worker as a real process in an
-explicit pane inside a dedicated Codicil workspace, never the focused pane:
+explicit pane inside a dedicated Codicil workspace, never the focused pane.
+Every tab is labelled with what it runs - `T41 implement: <title>`,
+`T41 review @d0722630`, `gate-m1-1 acceptance: …`, `T41 resolve: <title>` - so the tab
+strip is the operator's live board and never a row of bare numbers:
 
 ```toml
 [harness]

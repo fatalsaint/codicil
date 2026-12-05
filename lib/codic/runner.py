@@ -110,6 +110,19 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _tab_label(t, activity: str, note: str = "") -> str:
+    """What a herdr tab strip says about its pane: ticket, activity, and
+    either the review commit or the ticket title. Tabs are a narrow strip,
+    so the label is bounded; herdr caps what it renders anyway."""
+    title = re.sub(r"\s+", " ", str(getattr(t, "title", "") or "")).strip()
+    s = f"{t.id} {activity}"
+    if note:
+        s += f" {note}"
+    elif title:
+        s += f": {title}"
+    return s[:58]
+
+
 def _slug(tid: str) -> str:
     """A Herdr-safe name fragment for a ticket id (names are [a-z][a-z0-9_-]*).
     Numeric ids are unchanged, so existing behaviour is preserved."""
@@ -462,7 +475,8 @@ sys.exit(0 if ok else 1)
                 clone = str(env.get("clone") or "")
                 self._write_agent_model(clone, model)
                 self.agents.start(agent, kind, clone,
-                                  args=agent_worker.native_agent_args(self.c.capacity, model))
+                                  args=agent_worker.native_agent_args(self.c.capacity, model),
+                                  label=_tab_label(t, "acceptance"))
                 self.agents.prompt(agent, agent_worker.acceptance_prompt(
                     t.id, t.projection(), spec_text, evidence, t.gate_ok,
                     self._laws_text(),
@@ -740,7 +754,8 @@ sys.exit(0 if ok else 1)
                 kind = cap.agent_kind(launcher_model)
                 self.agents.start(agent, kind, str(clone),
                                   args=agent_worker.native_agent_args(cap,
-                                                                      launcher_model))
+                                                                      launcher_model),
+                                  label=_tab_label(t, "implement"))
                 self.agents.prompt(agent, agent_worker.implement_prompt(
                     t.id, t.projection(), self._laws_text(),
                     attempt_fail_cmd=self._submission_command(
@@ -812,7 +827,9 @@ sys.exit(0 if ok else 1)
                                    capture_output=True, text=True).stdout)
             try:
                 self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
-                                  args=agent_worker.native_agent_args(cap, model))
+                                  args=agent_worker.native_agent_args(cap, model),
+                                  label=_tab_label(t, "review",
+                                                   note=f"@{t.commit[:8]}"))
                 prompt_fn = (agent_worker.resolution_review_prompt
                              if (t.integration or {}).get("resolved")
                              else agent_worker.review_prompt)
@@ -886,7 +903,9 @@ sys.exit(0 if ok else 1)
                                    capture_output=True, text=True).stdout)
             try:
                 self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
-                                  args=agent_worker.native_agent_args(cap, model))
+                                  args=agent_worker.native_agent_args(cap, model),
+                                  label=_tab_label(t, "approve",
+                                                   note=f"@{t.commit[:8]}"))
                 self.agents.prompt(agent, agent_worker.approve_prompt(
                     t.id, t.projection(), t.commit, diff, self._laws_text(),
                     evidence=self._evidence_text(t),
@@ -1826,7 +1845,8 @@ sys.exit(0 if ok else 1)
                 continue
             try:
                 self.agents.start(agent, cap.agent_kind(m), str(recdir),
-                                  args=agent_worker.native_agent_args(cap, m))
+                                  args=agent_worker.native_agent_args(cap, m),
+                                  label=_tab_label(t, "resolve"))
                 self.agents.prompt(agent, agent_worker.recover_prompt(
                     t.id, t.projection(), self._laws_text(), conflicts,
                     base_head, impl,

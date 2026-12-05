@@ -126,12 +126,17 @@ class HerdrAgents:
         before any reconciliation so a sweep is never unscoped."""
         return self._ensure_workspace(cwd)
 
-    def start(self, name: str, kind: str, cwd: str, args: list[str] | None = None) -> str:
+    def start(self, name: str, kind: str, cwd: str, args: list[str] | None = None,
+              label: str = "") -> str:
         """Create a tab (no focus) in the dedicated workspace and start a named
-        agent in its pane. Returns the pane id."""
+        agent in its pane. Returns the pane id. The tab label says what the
+        pane is doing (ticket + role + title); tabs without one are only ever
+        numbered strips, which the operator cannot read."""
         validate_name(name)
         ws = self._ensure_workspace(cwd)
-        r = self._json(["tab", "create", "--workspace", ws, "--cwd", cwd, "--no-focus"])
+        argv = ["tab", "create", "--workspace", ws, "--cwd", cwd, "--no-focus"]
+        argv += ["--label", (label or name)[:60]]
+        r = self._json(argv)
         pane = self._res(r).get("root_pane", {}).get("pane_id")
         if not pane:
             raise HarnessError("herdr tab create returned no root pane")
