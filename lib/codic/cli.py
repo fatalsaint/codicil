@@ -73,6 +73,17 @@ def cmd_ticket_add(f: Codic, a) -> int:
                               profile=getattr(a, "profile", None)))
 
 
+def cmd_ticket_scope(f: Codic, a) -> int:
+    c = Controller(f)
+    g = getattr(a, "guidance", "") or ""
+    if getattr(a, "guidance_file", ""):
+        g = Path(a.guidance_file).read_text(errors="replace")
+    return _emit(c.ticket_scope(_op(a), a.id, by=a.by,
+                                guidance=(g or None),
+                                contract=(getattr(a, "contract", "") or None),
+                                actor={"role": "architect", "id": str(a.by)}))
+
+
 def cmd_ticket_amend(f: Codic, a) -> int:
     c = Controller(f)
     q, acc, files, deps, prio = a.question, a.accept, a.file, a.blocked_by, a.priority
@@ -1191,6 +1202,14 @@ def build_parser() -> argparse.ArgumentParser:
     tpr.add_argument("id"); tpr.add_argument("level")
     tpr.set_defaults(fn=cmd_ticket_prioritize)
     ts = t.add_parser("show"); ts.add_argument("id"); ts.set_defaults(fn=cmd_ticket_show)
+    tsc = t.add_parser("scope"); mut(tsc)
+    tsc.add_argument("id")
+    tsc.add_argument("--by", required=True, help="architect session name")
+    tsc.add_argument("--guidance", default="", help="implementation plan text")
+    tsc.add_argument("--guidance-file", dest="guidance_file", default="")
+    tsc.add_argument("--contract", default="",
+                     help="contract digest prefix the plan was written against")
+    tsc.set_defaults(fn=cmd_ticket_scope)
     tm = t.add_parser("move"); tm.add_argument("id"); tm.add_argument("state")
     tm.set_defaults(fn=cmd_ticket_move)
 

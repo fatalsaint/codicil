@@ -31,6 +31,15 @@ preserves the accepted work instead. Free-form status edits are refused; use
 the validated transitions. Every mutation takes an `--op-id`; reusing an
 op-id retries the same intent without double-applying.
 
+With `[roles.architect]` configured, the runner also runs an opportunistic
+scoping stage: whenever a tick would otherwise idle a slot, a short-lived
+architect session explores the checkout read-only and records an
+implementation plan for one proposed ticket (`codic ticket scope`). The plan
+is advice attached to the ticket — the implementer prompt carries it, the
+contract still wins — bound to the contract digest, so an amendment re-opens
+the ticket for scoping. It never blocks claiming, never touches verdicts, and
+is skipped entirely when no architect models are configured.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship
@@ -45,6 +54,9 @@ codic resolve escalate 1 --integrator i1 --reason "contract defect"
 codic requeue|hold|resume|cancel 1 --reason ...
 codic ticket priority 1 high              # class name or integer
 codic ticket prioritize 1 urgent          # equivalent
+codic ticket scope 1 --by arch-1 --guidance-file plan.md --contract 3f2a81c04d55
+                                          # recorded by an architect run; the
+                                          # runner dispatches those itself
 codic ticket profile 1 deep               # execution profile (capability tier)
 codic ticket amend 1 --priority high      # prospective; active work is not preempted
 codic ticket amend 1 --profile deep       # prospective; supersedes escalation

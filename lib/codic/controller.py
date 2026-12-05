@@ -401,6 +401,41 @@ class Controller:
                              "commit": commit, "evidence_digest": digest}
         return self._transact(op_id, "ticket.submit", str(tid), actor, build)
 
+    def ticket_scope(self, op_id, tid, *, by, guidance=None, contract=None,
+                     actor) -> Outcome:
+        """Record an architect scoping run on an UNCLAIMED proposed ticket
+        (#feature: architect stage). The contract itself is untouched - the
+        architect answers HOW, not WHAT - so nothing is invalidated; the
+        binding is the contract digest the scope was written against, so a
+        later amendment re-opens the ticket for scoping. Guidance is stored
+        as evidence and reaches the implementer as an advisory plan."""
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            if t.status != "proposed":
+                raise Rejection(f"{tid} is {t.status}; scoping applies only to "
+                                f"unclaimed proposed work")
+            if t.leased_to:
+                raise Rejection(f"{tid} is leased to {t.leased_to}; scoping "
+                                f"waits for the claim to end")
+            if str(t.contract.get("kind", "")) in ("acceptance", "validation"):
+                raise Rejection(f"{tid} is a {t.contract.get('kind')} ticket; "
+                                f"it is mechanical, not scoped")
+            d = contracts.digest(t.contract)
+            if contract and not d.startswith(str(contract)):
+                raise Rejection(f"contract changed under the architect: asked "
+                                f"{contract!r}, current is {d[:12]}; scope "
+                                f"against the current revision")
+            payload = {"by": str(by), "contract_digest": d}
+            if guidance is not None and str(guidance).strip():
+                payload["guidance"] = evstore.store(
+                    self.f.evidence_dir,
+                    str(guidance).strip()[:20000] + "\n")
+            return payload, {"ticket": str(tid), "scoped": d[:12],
+                             "guidance": payload.get("guidance", "")}
+        return self._transact(op_id, "ticket.scoped", str(tid), actor, build)
+
     def attempt_fail(self, op_id, tid, *, worker, lease_epoch, reason, actor,
                      substantive=False) -> Outcome:
         """Record a failed implementation attempt. `substantive=True` marks a

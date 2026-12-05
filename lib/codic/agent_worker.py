@@ -578,9 +578,46 @@ def gates_obligation(gates) -> str:
             + "".join(f"  - {g}\n" for g in gates))
 
 
+def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str) -> str:
+    """One ticket, one short architect run, then the session ends (#162)."""
+    files = ", ".join(t.get("files", [])) or "(none declared)"
+    deps = ", ".join(str(d) for d in (t.get("deps") or [])) or "(nothing)"
+    return (
+        f"{_skill('architect')}\n\n"
+        f"{laws}\n\n"
+        f"# Ticket to scope: {tid}: {t.get('title', tid)}\n"
+        f"Question: {t.get('question', '')}\n"
+        f"Acceptance: {t.get('acceptance', '')}\n"
+        f"Declared write scope: {files}\n"
+        f"Depends on: {deps}\n\n"
+        "# Task\n"
+        "You operate strictly READ-ONLY in this checkout: do not create, edit "
+        "or delete any file, do not run git write commands, and do not run "
+        "any `codic` mutation except the single scope command below. Explore "
+        "the codebase and write the implementation plan the next engineer "
+        "needs: which files and functions to read first, the concrete change "
+        "steps, the interfaces and invariants to respect, the risks, and "
+        "exactly how to verify each acceptance criterion. Do not rewrite the "
+        "contract; if you believe it is defective (unsatisfiable, wrong "
+        "scope, wrong split), say so at the TOP of the plan and recommend "
+        "the fix - the plan stays advice.\n\n"
+        "When your plan is ready, record it by running exactly this command, "
+        "replacing only the guidance text with your plan (readable prose, "
+        f"under ~2000 words), then stop:\n{scope_cmd}\n\n"
+        "If the ticket truly needs no plan beyond its own text, run the same "
+        "command with the guidance text set to: no refinements needed")
+
+
 def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
-                     scope_cmd: str = "", gates=None) -> str:
-    tail = gates_obligation(gates)
+                     scope_cmd: str = "", gates=None, guidance: str = "") -> str:
+    tail = ""
+    if guidance.strip():
+        tail += ("\n\n# Implementation plan (advisory, written by the project "
+                 "architect for this contract)\n" + guidance.strip()[:12000]
+                 + "\nThis plan is advice, not the contract: if it conflicts "
+                   "with the question, acceptance or write scope above, the "
+                   "contract wins.")
+    tail += gates_obligation(gates)
     tail += ("\n\nWhen you have finished, stop and leave the working tree as it "
              "is: the controller commits and submits this clone itself. Do not "
              "push, merge, or write outside this directory.")
