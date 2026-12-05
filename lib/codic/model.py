@@ -605,6 +605,11 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
         t.repairs += 1
+        # #169: this counter also bounds attempts (max_attempts law), so
+        # infrastructure losses must increment it. What must NOT follow is
+        # the rework narrative in the implementer prompt: the prompt now
+        # renders only after an ENGINEERING rejection (see
+        # agent_worker._build_impl_prompt), never from a quarantine note.
         t.lease_epoch += 1
         t.leased_to = None
         t.lease_deadline = ""

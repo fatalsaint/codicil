@@ -25,7 +25,7 @@ sys.path.insert(0, str(REPO / "lib"))
 from codic.controller import Controller  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner, read_corrections  # noqa: E402
+from codic.runner import Runner, read_corrections, write_corrections  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -279,6 +279,63 @@ def t_evidence_only_change_is_the_shape(tmp):
     assert not [e for e in events(f) if e.type == "attempt.fail"]
 
 
+def t_rework_section_only_after_engineering_rejection(tmp):
+    # #169: infra losses used to count as repairs, so a never-reviewed
+    # ticket got "# Repair (attempt 56) - the reviewed implementation is
+    # checked out; fix the findings" with a quarantine note as the finding.
+    # The model correctly found nothing to fix and settled empty, forever.
+    import os
+    os.environ["CODIC_ROOT"] = str(tmp / ".codic")
+    from codic.agent_worker import implement_prompt
+    base = {"title": "x", "role": "implementer", "files": ["a.py"]}
+    infra = dict(base, repairs=55, findings=[
+        {"quarantine": "stale worker session corr-t2-e1; lease superseded",
+         "at": "2026-12-05T15:17:09Z"}])
+    assert "# Repair (attempt" not in implement_prompt("T1", infra, "")
+    eng = dict(base, repairs=1,
+               findings=["missing tests for the flag",
+                         {"rejected_commit": "abc123"}])
+    p = implement_prompt("T1", eng, "")
+    assert "# Repair (attempt 2)" in p, p
+    assert "missing tests for the flag" in p and "was rejected" in p
+
+
+def t_never_worked_names_prompt_not_accepted(tmp):
+    # The #169 sampler shape: the prompt was typed into a loading TUI (or an
+    # update dialog), the session never engaged, the tree stays empty. With
+    # the corrective re-prompt unavailable, the failure must name THAT,
+    # not the misleading "agent produced no changes".
+    f, c, r, ag, clone, base = rig(tmp)
+    epoch = claim(c)
+    intent(r, clone, base, epoch)
+    notes = read_corrections(f)
+    notes[f"A|e{epoch}"] = {"agent": "corr-a-e1", "was": "w-a",
+                            "at": "2020-01-01T00:00:00Z", "model": "cheap"}
+    write_corrections(f, notes)                      # turn already spent
+    ag.statuses["w-a"] = "idle"
+    settle_old(r, "w-a")
+    r._finalize_agents()
+    fails = [e for e in events(f) if e.type == "attempt.fail"]
+    assert len(fails) == 1, fails
+    assert "prompt not accepted" in fails[0].payload["reason"], \
+        fails[0].payload["reason"]
+
+
+def t_done_then_empty_is_the_correction_shape(tmp):
+    # A completed turn proves acceptance: idle-after-done with an empty
+    # tree stays #159's corrective shape, never "prompt not accepted".
+    f, c, r, ag, clone, base = rig(tmp)
+    epoch = claim(c)
+    intent(r, clone, base, epoch)
+    ag.statuses["w-a"] = "done"
+    r._finalize_agents()                             # first tick: stamp+window
+    assert r._lc_read("w-a").get("worked") == 1, r._lc_read("w-a")
+    settle_old(r, "w-a")
+    r._finalize_agents()
+    assert "corr-a-e1" in ag.started, ag.started
+    assert not [e for e in events(f) if e.type == "attempt.fail"]
+
+
 def t_live_correction_survives_orphan_sweep(tmp):
     # The sampler e2e defect: after the corrective turn is dispatched, the
     # retired worker session is gone and its intent pointer is removed -
@@ -342,6 +399,12 @@ if __name__ == "__main__":
         ("no turn when lease nearly gone", t_no_turn_when_lease_nearly_gone),
         ("work in tree is not the shape", t_work_in_tree_is_not_the_shape),
         ("evidence-only change is the shape", t_evidence_only_change_is_the_shape),
+        ("rework section only after engineering rejection",
+         t_rework_section_only_after_engineering_rejection),
+        ("never-worked names prompt not accepted",
+         t_never_worked_names_prompt_not_accepted),
+        ("done then empty is the correction shape",
+         t_done_then_empty_is_the_correction_shape),
         ("live correction survives orphan sweep",
          t_live_correction_survives_orphan_sweep),
         ("new attempt may be corrected again", t_new_attempt_may_be_corrected_again),

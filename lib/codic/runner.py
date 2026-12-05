@@ -1193,21 +1193,34 @@ sys.exit(0 if ok else 1)
                 continue
             if st == "working":
                 # Long-running tool execution: activity resets the window.
-                if self._lc_read(name):
-                    self._lc_clear(name)
+                # The FACT that the agent took a turn is kept permanently -
+                # a session that was never working never accepted its
+                # prompt (#169 sampler e2e: text lost to a loading TUI or
+                # a dialog, then "no changes" told nothing).
+                lc = self._lc_read(name)
+                if lc.get("idle_since") or not lc.get("worked"):
+                    self._lc_write(name, {"worked": 1})
                 continue
             if st in ("blocked", "unknown"):
                 # Awaiting an approval dialog, or unclassifiable: never
                 # auto-answered, never nudged mid-thought. The lease
-                # deadline remains the fallback.
-                if self._lc_read(name):
-                    self._lc_clear(name)
+                # deadline remains the fallback. A blocked dialog still
+                # proves the agent engaged with something.
+                lc = self._lc_read(name)
+                if lc.get("idle_since") or not lc.get("worked"):
+                    self._lc_write(name, {"worked": 1})
                 continue
             # idle / done: the turn has settled. Start or read the window.
             lc = self._lc_read(name)
+            if st == "done" and not lc.get("worked"):
+                # A completed turn proves the prompt was accepted (some
+                # TUIs finish between two polls and never show `working`).
+                lc["worked"] = 1
+                self._lc_write(name, lc)
             idle_since = lc.get("idle_since", "")
             if not idle_since:
-                self._lc_write(name, {"idle_since": _fmt(now)})
+                lc["idle_since"] = _fmt(now)
+                self._lc_write(name, lc)
                 continue
             idle_age = (now - _parse(idle_since)).total_seconds()
             if kind == "worker":
@@ -1215,6 +1228,22 @@ sys.exit(0 if ok else 1)
                 # clone once the turn has settled for the grace period; the
                 # transition lands as `submit` or a substantive `attempt-fail`.
                 if idle_age >= grace:
+                    if (t is not None and self._no_work_shape(intent, t)
+                            and not lc.get("worked")
+                            and not env.get("correct")):
+                        # Idle since launch with an empty tree: the task was
+                        # never taken (prompt lost to a loading TUI or an
+                        # update dialog). A corrective re-prompt may still
+                        # land; name the real shape either way (#169).
+                        if self._correct_no_submit(name, intent, t):
+                            acts.append(name)
+                            continue
+                        self._protocol_fail(
+                            name, intent, t,
+                            "prompt not accepted: session idle since "
+                            "launch, no working turn ever observed")
+                        acts.append(name)
+                        continue
                     if (t is not None and self._no_work_shape(intent, t)
                             and self._correct_no_submit(name, intent, t)):
                         # #159: "ended, produced nothing" gets its one
