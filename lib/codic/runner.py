@@ -34,7 +34,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, worktree
+from . import attloop, blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, worktree
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -589,6 +589,8 @@ sys.exit(0 if ok else 1)
             return []
         cap = self.c.capacity
         ready = eligibility.claimable(state)
+        al = attloop.read(self.c.f)
+        ready = [t for t in ready if not attloop.blocked(al, t.id)]
         if not cap.enabled:
             implementing = sum(1 for r in state.reservations.values()
                                if r.get("kind") == "implement")
@@ -706,8 +708,14 @@ sys.exit(0 if ok else 1)
         cap = self.c.capacity
         launched: list[str] = []
         failures = read_launch_failures(self.c.f)
+        al = attloop.read(self.c.f)
         from .model import LAUNCH_LIMIT   # `model` is reassigned per ticket below
         for t in eligibility.claimable(state):
+            if attloop.blocked(al, t.id):
+                # #158: repeated non-substantive failures on this exact
+                # contract; claims stay paused until amend (new digest) or
+                # `codic attempts clear`, with a decision naming the reason.
+                continue
             if int((failures.get(t.id) or {}).get("count") or 0) >= LAUNCH_LIMIT:
                 # The environment cannot start an agent for this ticket;
                 # further claims would only burn attempts. The blocker names
@@ -2164,7 +2172,8 @@ sys.exit(0 if ok else 1)
         human = blockers.compute(
             state, capacity=self.c.capacity, policy=self.c.policy,
             laws_list=laws.load(self.c.f.laws_dir),
-            objectives_declared=declared)
+            objectives_declared=declared,
+            attempt_loop=attloop.read(self.c.f))
         opened = blockers.sync(self.c, human, actor=CONT)
         # Notify every open decision not yet delivered, not only those opened in
         # this tick: the decision may predate a restart or the notification

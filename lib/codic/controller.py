@@ -26,6 +26,7 @@ from pathlib import Path
 from . import capacity as capacity_mod
 from . import budgets, contracts, costing, eligibility, laws, model, planning, policy as policy_mod, projections
 from . import resources as res_mod
+from . import attloop
 from . import evidence as evstore
 from . import objectives as obj_mod
 from .capacity import usage_from
@@ -399,7 +400,10 @@ class Controller:
                        "contract_digest": t.pinned_contract}
             return payload, {"ticket": str(tid), "status": "review_ready",
                              "commit": commit, "evidence_digest": digest}
-        return self._transact(op_id, "ticket.submit", str(tid), actor, build)
+        out = self._transact(op_id, "ticket.submit", str(tid), actor, build)
+        if not out.deduped:
+            attloop.clear(self.f, str(tid))   # #158: the loop is broken
+        return out
 
     def ticket_scope(self, op_id, tid, *, by, guidance=None, contract=None,
                      actor) -> Outcome:
@@ -473,7 +477,16 @@ class Controller:
             if "escalation" in payload:
                 result["profile_escalated"] = payload["escalation"]
             return payload, result
-        return self._transact(op_id, "attempt.fail", str(tid), actor, build)
+        out = self._transact(op_id, "attempt.fail", str(tid), actor, build)
+        if not out.deduped and not substantive:
+            # #158: chain non-substantive failures per contract digest; the
+            # runner stops dispatching and a decision names the reason once
+            # the same unchanged contract has failed LOOP_LIMIT times.
+            t = self.state().get(str(tid))
+            if t is not None:
+                attloop.bump(self.f, str(tid), contracts.digest(t.contract),
+                             str(reason), now_utc())
+        return out
 
     # -- dynamic write-scope reservations (SPEC 6, issue #138) -------------
     def scope_request(self, op_id, tid, *, worker, lease_epoch, add=None,

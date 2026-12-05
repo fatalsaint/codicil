@@ -24,8 +24,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import (__version__, contracts, eligibility, laws, model, projections,
-               resources as res_mod)
+from . import (__version__, attloop, contracts, eligibility, laws, model,
+               projections, resources as res_mod)
 from .controller import Controller, Outcome, Rejection
 from .journal import Journal, JournalError
 from .paths import Codic
@@ -444,6 +444,17 @@ def cmd_launch(f: Codic, a) -> int:
     return 0
 
 
+def cmd_attempts(f: Codic, a) -> int:
+    """`codic attempts clear <id>`: re-enable dispatch for a ticket paused
+    by consecutive non-substantive attempt failures (#158). Amending the
+    contract already re-opens attempts (a new digest restarts the chain);
+    use this when retrying the unchanged contract is now reasonable."""
+    cleared = attloop.clear(f, a.id)
+    print(json.dumps({"cleared": cleared, "ok": True, "ticket": a.id},
+                     sort_keys=True))
+    return 0
+
+
 def cmd_resume(f: Codic, a) -> int:
     # `codic resume` (no id) resumes the fleet; `codic resume <id>` the ticket.
     if not getattr(a, "id", None):
@@ -485,12 +496,15 @@ def cmd_status(f: Codic, a) -> int:
     from .runner import read_launch_failures, read_orphans
     orph = read_orphans(f)
     lfail = read_launch_failures(f)
+    alnotes = attloop.read(f)
     tickets = [
         {"id": t.id, "status": t.status,
          "orphaned": (t.status == "implementing"
                       and f"{t.id}|e{t.lease_epoch}" in orph),
          "launch_blocked": (int((lfail.get(t.id) or {}).get("count") or 0)
                             >= model.LAUNCH_LIMIT),
+         "attempt_loop": int((alnotes.get(t.id) or {}).get("count") or 0)
+                         or None,
          "integration": (dict(t.integration) if t.integration else None),
          "reservations": list(t.res_paths),
          "declared": t.priority,
@@ -631,7 +645,8 @@ def cmd_blockers(f: Codic, a) -> int:
                            objectives_declared=obj_mod.load(f.objectives_path),
                            worker_orphans=read_orphans(f),
                            launch_failures=read_launch_failures(f),
-                           merge_infra=read_merge_infra(f))
+                           merge_infra=read_merge_infra(f),
+                           attempt_loop=attloop.read(f))
     print(json.dumps(out, sort_keys=True))
     return 1 if out else 0
 
@@ -858,7 +873,8 @@ def _human_decisions(c: Controller) -> list[dict]:
         objectives_declared=obj_mod.load(c.f.objectives_path),
         worker_orphans=read_orphans(c.f),
         launch_failures=read_launch_failures(c.f),
-        merge_infra=read_merge_infra(c.f))
+        merge_infra=read_merge_infra(c.f),
+        attempt_loop=attloop.read(c.f))
 
 
 def cmd_decisions(f: Codic, a) -> int:
@@ -1270,6 +1286,9 @@ def build_parser() -> argparse.ArgumentParser:
     ln = sub.add_parser("launch")
     ln.add_argument("action", choices=["clear"])
     ln.add_argument("id"); ln.set_defaults(fn=cmd_launch)
+    atm = sub.add_parser("attempts")
+    atm.add_argument("action", choices=["clear"])
+    atm.add_argument("id"); atm.set_defaults(fn=cmd_attempts)
 
     hb = sub.add_parser("heartbeat"); mut(hb)
     hb.add_argument("id"); hb.add_argument("--worker", required=True)

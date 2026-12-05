@@ -159,6 +159,19 @@ decision in `codic blockers`/`codic decisions` (`"launch_blocked": true` in
 clear <id>` re-enables claims after the environment is fixed; a successful
 launch resets the streak on its own.
 
+**Repeated attempt failures pause dispatch, visibly.** An attempt failure
+recorded as non-substantive returns the ticket to `proposed` with the
+contract untouched — so the next tick would relaunch the identical prompt
+into the identical failure (a protocol loop, or a worker correctly refusing
+an unsatisfiable acceptance criterion). Three consecutive non-substantive
+failures on the same contract digest stop the ticket's dispatch and open an
+`attempt_loop` high decision naming the last repeated reason
+(`"attempt_loop": <count>` in `codic status`). Amending the contract
+restarts the chain — a new digest is a different question; a successful
+submit clears it; `codic attempts clear <id>` re-enables an unchanged
+contract when the operator knows the retry is now reasonable. Substantive
+failures are unaffected: they follow the existing bounded escalation.
+
 **Route variants are verified, not trusted.** A model route may name an
 explicit reasoning variant (`openai/gpt-6.1-sol#high`), and some interactive
 agents silently ignore it and run at the model default. When
