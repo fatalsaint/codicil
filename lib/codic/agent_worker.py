@@ -149,17 +149,28 @@ def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
     files = ", ".join(t.get("files", [])) or "(none declared)"
     repairs = int(t.get("repairs", 0) or 0)
     rework = ""
-    if repairs:
-        findings = t.get("findings") or []
+    # The rework section asserts a reviewed implementation is checked out
+    # and its findings must be fixed - true only after an ENGINEERING
+    # rejection. Infrastructure notes (quarantine, window failures) and
+    # plain attempt losses never belong here (#169: with repairs counted
+    # per loss, every prompt became this lie).
+    _eng_keys = ("rejected_commit", "acceptance_rejected",
+                 "integration_defect", "integration_failure", "merge_failure")
+    findings = [x for x in (t.get("findings") or [])
+                if (isinstance(x, dict)
+                    and any(k in x for k in _eng_keys))
+                or (isinstance(x, str) and x)]
+    if findings:
         rejected = ""
         lines = []
         for x in findings:
-            if isinstance(x, dict) and x.get("rejected_commit"):
-                rejected = str(x["rejected_commit"])
-            elif isinstance(x, dict):
-                lines.extend(f"- {k}: {v}" for k, v in x.items())
-            elif x:
+            if isinstance(x, str):
                 lines.append(f"- {x}")
+                continue
+            if x.get("rejected_commit"):
+                rejected = str(x["rejected_commit"])
+            lines.extend(f"- {k}: {v}" for k, v in x.items()
+                         if k != "rejected_commit")
         rej = f" The previous attempt at commit {rejected} was rejected." if rejected else ""
         rework = ("\n# Repair (attempt {n}){rej}\n"
                   "The reviewed implementation is checked out in this clone; "

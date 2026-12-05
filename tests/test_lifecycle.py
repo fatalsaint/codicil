@@ -370,7 +370,8 @@ def t_working_tool_run_is_untouched(tmp):
     acts = r._finalize_agents()
     assert acts == []
     assert ag.prompts == [] and ag.stopped == []
-    assert r._lc_read("rev-a-123456") == {}, "activity resets the window"
+    assert r._lc_read("rev-a-123456") == {"worked": 1}, \
+        "activity resets the window and records engagement (#169)"
 
 
 def t_blocked_is_not_completion(tmp):
