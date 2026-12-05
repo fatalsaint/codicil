@@ -313,6 +313,10 @@ acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
 resources = []                  # optional contested resources, e.g. ["gpu"]
 role = "integrator"
 max_attempts = 3
+# acceptance_timeout = 7200     # seconds per command; default: [integration]
+                                # timeout_secs. The effective bound is recorded
+                                # in the gate evidence, so a killed command is
+                                # self-explanatory (#144).
 
 [[objective]]
 id = "project"
