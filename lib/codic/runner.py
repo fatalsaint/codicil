@@ -1003,7 +1003,10 @@ sys.exit(0 if ok else 1)
                             self.c.f.root, self.c.f.repo, self.bin, tid, epoch,
                             str(env.get("worker") or f"w-{_slug(tid)}"),
                             str(env.get("model", "")), str(intent.get("cwd") or ""),
-                            base=self.target)
+                            base=self.target,
+                            sub_gates=list(
+                                self.c.capacity.integration_submission_gates),
+                            gate_timeout=self.c.capacity.integration_timeout)
                     except Exception as e:  # noqa: BLE001
                         self._protocol_fail(
                             name, intent, t, f"controller finalize failed: {e}")
@@ -1092,7 +1095,10 @@ sys.exit(0 if ok else 1)
                         self.c.f.root, self.c.f.repo, self.bin, t.id,
                         t.lease_epoch,
                         str(t.leased_to or f"w-{_slug(t.id)}"),
-                        str(t.model or ""), clone, base=self.target)
+                        str(t.model or ""), clone, base=self.target,
+                        sub_gates=list(
+                            self.c.capacity.integration_submission_gates),
+                        gate_timeout=self.c.capacity.integration_timeout)
                 except Exception as e:  # noqa: BLE001 - surfaced, retried next tick
                     rc, err = -1, str(e)
                 state = self.c.state()

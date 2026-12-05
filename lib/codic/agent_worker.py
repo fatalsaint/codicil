@@ -170,7 +170,10 @@ def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
         "\nWhile working, record every gate, suite or check you run in "
         "`.codic-evidence.md` in the clone root: the exact command, each "
         "result line, the exit status, the commit you tested and the "
-        "container identity where applicable. The harness appends this file "
+        "container identity where applicable. Results must describe the "
+        "FINAL state of the tree: if you edit after a check, re-run it "
+        "before finishing - stale results are a failed submission, not "
+        "evidence. The harness appends this file "
         "to your submission evidence under `# run.md` and removes it before "
         "committing; it never reaches the tree. If nothing ran, say so in "
         "the file.\n"
@@ -723,7 +726,8 @@ def finalize_resolution(root, repo, binp, tid, integrator, workdir, impl,
 
 
 def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
-                       base="main") -> int:
+                       base="main", sub_gates=None,
+                       gate_timeout: int = 300) -> int:
     """Build the implementer submission from the clone after the agent's turn
     has settled (Herdr lifecycle, never a marker file): commit it, enforce
     write scope, bring the commit into the repo, and submit. The resulting
@@ -772,12 +776,59 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
         return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",
                        str(epoch), "--reason", f"write-scope violation: {viol}",
                        "--substantive", op=f"af-{tid}-{epoch}").returncode
+    # Issue #148: run.md is written while the agent works; a result recorded
+    # before the last edit silently describes a different tree. The fast,
+    # deterministic gates a project names in [integration].submission_gates
+    # are re-run here by the harness, IN THIS WORKTREE, against exactly the
+    # commit being submitted, and the result is attested into the evidence
+    # with the sha. A failure is a work-product failure: it stops the
+    # submission before a reviewer, an approver and an integration cycle are
+    # spent on a tree that cannot pass the project's own lint.
     ev = f"model={model} commit={sha}"
     if run_md:
         # A reviewer must be able to verify the tested tip and what actually
         # ran from the evidence alone; `model=... commit=...` is not enough
         # when the contract has gate requirements (T24).
         ev += f"\n\n# run.md\n{run_md}"
+    for block in _submission_gates(clone, sub_gates or [], sha,
+                                   int(gate_timeout or 300)):
+        if isinstance(block, str):
+            ev += "\n\n" + block
+        else:   # (reason, excerpt): a gate failed - record no submission
+            return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker,
+                           "--epoch", str(epoch), "--substantive",
+                           "--reason",
+                           f"submission gate failed: {block[0]}\n{block[1]}"[:4000],
+                           op=f"af-gate-{tid}-{epoch}").returncode
     return _cli_at(root, binp, "submit", tid, "--worker", worker, "--epoch", str(epoch),
                    "--commit", sha, "--evidence", ev,
                    op=f"submit-{tid}-{epoch}").returncode
+
+
+def _submission_gates(clone: Path, gates: list[str], sha: str,
+                      timeout: int):
+    """Yield an evidence block per verified gate, or a (reason, excerpt)
+    tuple on the first failure. The worktree equals the committed sha:
+    run.md was collected before the commit and may be stale (#148)."""
+    if not gates:
+        return
+    lines = [f"# submission gates (harness-verified at {sha})"]
+    for cmd in gates:
+        try:
+            cp = subprocess.run(["bash", "-lc", cmd], cwd=str(clone),
+                                capture_output=True, text=True,
+                                timeout=timeout)
+            rc, out, err = cp.returncode, cp.stdout or "", cp.stderr or ""
+        except subprocess.TimeoutExpired:
+            rc, out, err = 124, "", f"timed out after {timeout}s"
+        except OSError as e:
+            rc, out, err = 127, "", f"cannot run: {e}"
+        lines.append(f"$ {cmd}")
+        lines.append(f"exit: {rc}")
+        if rc != 0:
+            tail = ((out[-2500:] + "\n" if out else "")
+                    + (err[-2500:] if err else ""))
+            yield (f"{cmd} (exit {rc}) on the submitted tree", tail)
+            return
+        lines.append("")
+    yield "\n".join(lines)

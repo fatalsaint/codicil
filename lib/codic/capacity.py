@@ -97,6 +97,7 @@ class Capacity:
     resources: dict = field(default_factory=dict)
     integration_branch: str = "main"
     integration_gates: list = field(default_factory=list)
+    integration_submission_gates: list = field(default_factory=list)
     integration_timeout: int = 300
     harness: dict = field(default_factory=dict)
     coding_agents: dict = field(default_factory=dict)
@@ -140,6 +141,10 @@ class Capacity:
         if isinstance(gates, str):
             gates = [gates]
         cap.integration_gates = [str(g) for g in gates]
+        sgate = integ.get("submission_gates", [])
+        if isinstance(sgate, str):
+            sgate = [sgate]
+        cap.integration_submission_gates = [str(g) for g in sgate]
         cap.integration_timeout = int(integ.get("timeout_secs", 300) or 300)
         if cap.integration_timeout < 1:
             raise CapacityError("integration.timeout_secs must be >= 1")
