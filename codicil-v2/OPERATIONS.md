@@ -414,7 +414,12 @@ bounded separately from repair; a fourth unresolved round raises a visible
 failure of the merge machinery itself is retried operationally and never
 recorded against the ticket. A HEAD change during verification discards
 the tentative result and the next pass re-evaluates against the new HEAD.
-Merge work is serialized per target branch. A restart after a publish but
+Merge work is serialized per target branch. Publishing never leaves a
+checked-out copy of the target behind: every registered worktree holding the
+target branch is examined under the merge lock — a clean checkout is advanced
+to the published merge, one with uncommitted tracked changes refuses the
+publish with a `checked_out_and_dirty` operational blocker (retried, never
+charged, never silent). A restart after a publish but
 before `done` reconciles from actual Git history and does not merge twice.
 
 ## Resources and validation windows
