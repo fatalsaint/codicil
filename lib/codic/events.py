@@ -32,6 +32,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                          "family": False, "resource_restore": False,
                          "cap_locks": False,
                          "kind": False, "drains": False, "drain_reason": False,
+                         "charge_role": False,
                          "workload": False, "workload_timeout": False},
     "budget.spend":     {"key": True, "usd": True, "tokens": True,
                          "report_usd": False, "report_tokens": False,

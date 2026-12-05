@@ -254,6 +254,13 @@ class Runner:
             # agent_worker prompt builders read these; bind them for in-process use.
             os.environ.setdefault("CODIC_ROOT", str(c.f.root))
             os.environ.setdefault("CODIC_BIN", str(self.bin))
+        # #173: latest dispatch rejection per phase. A dispatch loop that
+        # swallows a Rejection silently froze the fleet (zero progress, zero
+        # output); the blocker now rides the tick report and the run log.
+        self._blocked: dict[str, str] = {}
+
+    def _blocked_note(self, phase: str, tid, exc: Exception) -> None:
+        self._blocked[phase] = f"ticket {tid}: {exc}"
 
     def tick(self, *, now: str | None = None) -> dict:
         try:
@@ -263,17 +270,26 @@ class Runner:
         report = reconcile(self.c, self.backend, now=now, supervisor=self.sup)
         report["finalized"] = self._finalize_agents()
         report["acceptance"] = self._acceptance()
+        # A blocked note describes the CURRENT tick only: if the failure
+        # shape changes (capacity opens, then the launch itself breaks) a
+        # stale "capacity limit 0" note would mislead the operator. Each
+        # phase starts clean and re-names itself only if it is rejected now.
+        self._blocked.pop("implement", None)
         report["scheduled"] = self._schedule()
         report["acceptance_run"] = self._acceptance_execution()
         report["resources"] = self._resources()
         report["budgets"] = self._budgets()
+        self._blocked.pop("review", None)
         report["reviewed"] = self._dispatch_reviews()
+        self._blocked.pop("approve", None)
         report["approved"] = self._dispatch_approvals()
         report["merged"] = self._merge()
+        self._blocked.pop("recover", None)
         report["recovered"] = self._recover()
         report["scoped"] = self._scope_tickets()
         report["planned"] = self._plan()
         report["decisions"] = self._sync_decisions()
+        report["blocked"] = dict(self._blocked)
         return report
 
     def run(self, *, interval: float = 1.0, max_ticks: int = 0) -> None:
@@ -286,7 +302,15 @@ class Runner:
                 pass
         ticks = 0
         while True:
-            self.tick()
+            blocked = self.tick().get("blocked") or {}
+            if blocked != getattr(self, "_shown_blocked", {}):
+                # #173: log a blocker once when it appears (and once when the
+                # phase is clear again), never every tick.
+                self._shown_blocked = dict(blocked)
+                for ph, why in sorted(blocked.items()):
+                    print(f"blocked [{ph}]: {why}")
+                if not blocked:
+                    print("dispatch unblocked")
             ticks += 1
             if max_ticks and ticks >= max_ticks:
                 return
@@ -645,7 +669,8 @@ sys.exit(0 if ok else 1)
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
-            except Rejection:
+            except Rejection as exc:
+                self._blocked_note("implement", t.id, exc)
                 continue   # capacity/eligibility/law: try the next ticket
             if out.deduped:
                 continue
@@ -780,7 +805,8 @@ sys.exit(0 if ok else 1)
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
-            except Rejection:
+            except Rejection as exc:
+                self._blocked_note("implement", t.id, exc)
                 continue
             if out.deduped:
                 continue
@@ -895,13 +921,18 @@ sys.exit(0 if ok else 1)
                 restrict=eligibility.profile_models(cap, t, "reviewer"),
             ) if cap.enabled else None
             if cap.enabled and model is None:
+                self._blocked_note(
+                    "review", t.id,
+                    Rejection("no independent reviewer-capable model has "
+                              "capacity; holding the review"))
                 continue   # hold: no independent reviewer capacity
             try:
                 self.c.worker_start(f"wstart-{agent}", agent, role="reviewer",
                                     ticket=t.id, kind="review", model=model,
                                     resources=self._worker_resources("reviewer", model),
                                     actor=REV)
-            except Rejection:
+            except Rejection as exc:
+                self._blocked_note("review", t.id, exc)
                 continue
             clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
             cwd = clone if (clone / ".git").exists() else self.c.f.repo
@@ -973,13 +1004,18 @@ sys.exit(0 if ok else 1)
                 restrict=eligibility.profile_models(cap, t, "approver"),
             ) if cap.enabled else None
             if cap.enabled and model is None:
+                self._blocked_note(
+                    "approve", t.id,
+                    Rejection("no approver-capable model has capacity; "
+                              "holding the approval"))
                 continue
             try:
                 self.c.worker_start(f"wstart-{agent}", agent, role="approver",
                                     ticket=t.id, kind="approve", model=model,
                                     resources=self._worker_resources("approver", model),
                                     actor=APP)
-            except Rejection:
+            except Rejection as exc:
+                self._blocked_note("approve", t.id, exc)
                 continue
             clone = worktree.path_for(self.c.f.repo, t.id, t.lease_epoch)
             cwd = clone if (clone / ".git").exists() else self.c.f.repo
@@ -1999,13 +2035,18 @@ sys.exit(0 if ok else 1)
             ) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent reviewer capacity: hold
+                self._blocked_note(
+                    "review", t.id,
+                    Rejection("no independent reviewer-capable model has "
+                              "capacity; holding the review"))
                 continue
             try:
                 self.c.worker_start(f"wstart-{session}", session, role="reviewer",
                                     ticket=t.id, kind="review", model=model,
                                     resources=self._worker_resources("reviewer", model),
                                     actor=REV)
-            except Rejection:
+            except Rejection as exc:
+                self._blocked_note("review", t.id, exc)
                 continue
             env = self._env(t.id, ticket_extra={"CODIC_COMMIT": t.commit,
                                                 "CODIC_EPOCH": str(t.lease_epoch),
@@ -2048,13 +2089,18 @@ sys.exit(0 if ok else 1)
             ) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent approver capacity: hold
+                self._blocked_note(
+                    "approve", t.id,
+                    Rejection("no approver-capable model has capacity; "
+                              "holding the approval"))
                 continue
             try:
                 self.c.worker_start(f"wstart-{session}", session, role="approver",
                                     ticket=t.id, kind="approve", model=model,
                                     resources=self._worker_resources("approver", model),
                                     actor=APP)
-            except Rejection:
+            except Rejection as exc:
+                self._blocked_note("approve", t.id, exc)
                 continue
             env = self._env(t.id, ticket_extra={"CODIC_COMMIT": t.commit,
                                                 "CODIC_EPOCH": str(t.lease_epoch),
@@ -2336,13 +2382,18 @@ sys.exit(0 if ok else 1)
                 restrict=eligibility.profile_models(cap, t, role),
             ) if cap.enabled else None
             if cap.enabled and m is None:
+                self._blocked_note(
+                    "recover", t.id,
+                    Rejection(f"no eligible {role!r} model has capacity for "
+                              "integration recovery"))
                 continue    # no eligible integrator capacity: operational hold
             base_head = self._head()
             try:
                 out = self.c.recover_claim(
                     f"rc-{t.id}-{int(integ.get('resolve_epoch') or 0) + 1}",
                     t.id, integrator=agent, base=base_head, actor=INTEG)
-            except Rejection:
+            except Rejection as exc:
+                self._blocked_note("recover", t.id, exc)
                 continue
             epoch = int(out.result["resolve_epoch"])
             try:
@@ -2351,7 +2402,8 @@ sys.exit(0 if ok else 1)
                                     kind="recover", model=m,
                                     resources=self._worker_resources(role, m),
                                     actor=INTEG)
-            except Rejection:
+            except Rejection as exc:
+                self._blocked_note("recover", t.id, exc)
                 continue
             tag = f"{_slug(t.id)}-r{epoch}"
             try:
