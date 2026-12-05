@@ -382,6 +382,17 @@ class Controller:
             t = self._fence(state, tid, worker, lease_epoch)
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract")
+            # A rejected revision cannot be re-reviewed: the verdict op id is
+            # keyed on (ticket, commit, evidence) - the right idempotency key
+            # (#132/#133) - so it is SPENT for this revision, and a re-submitted
+            # byte-identical commit can only ever produce a duplicate operation
+            # (#154). Refuse at the door; new evidence cannot change a verdict
+            # about code, so an evidence-only change is refused too.
+            if commit and commit in model.rejected_revisions(t):
+                raise Rejection(
+                    f"{tid} resubmits already-rejected revision {commit[:8]}: "
+                    f"the recorded verdict stands and its submission op id is "
+                    f"spent. Change the work, or attempt-fail with the blocker.")
             digest = evstore.store(self.f.evidence_dir, evidence)
             payload = {"worker": worker, "lease_epoch": int(lease_epoch),
                        "commit": commit, "evidence": digest,

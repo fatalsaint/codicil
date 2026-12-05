@@ -185,6 +185,15 @@ def effective_profile(t: Ticket, default: str = "standard") -> str:
     return t.profile_active or t.profile or default
 
 
+def rejected_revisions(t: Ticket) -> set[str]:
+    """Commits that review or approval explicitly rejected for this ticket.
+    The reject reducers leave a `rejected_commit` marker with each decision;
+    the set is commit-only because a verdict is about the code - new evidence
+    cannot change it."""
+    return {str(f.get("rejected_commit")) for f in t.findings
+            if isinstance(f, dict) and f.get("rejected_commit")}
+
+
 def _apply_escalation(t: "Ticket", p: dict) -> None:
     """Apply the controller-computed escalation embedded in a substantive
     failure event (review reject, approval reject, substantive attempt
