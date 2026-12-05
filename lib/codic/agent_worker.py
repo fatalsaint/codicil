@@ -380,7 +380,8 @@ def run_worker() -> int:
         return _attempt_fail(tid, worker, epoch, f"worktree: {e}")
     base = worktree.head(wt)
 
-    prompt = _build_impl_prompt(tid, t, _laws_text())
+    prompt = _build_impl_prompt(tid, t, _laws_text()) \
+        + gates_obligation(cap.integration_gates)
     rc, out, err = _run_agent(cap, model, prompt, wt)
     if rc != 0:
         return _attempt_fail(tid, worker, epoch,
@@ -562,11 +563,27 @@ def _ticket_at(root, binp, tid: str) -> dict:
         return {}
 
 
+def gates_obligation(gates) -> str:
+    """Integration gates rendered as a pre-submit obligation (#156). The
+    worker's acceptance text and a project's gate list drift apart; the
+    first execution of clippy must not happen after review and approval
+    have already been spent."""
+    gates = [str(g) for g in (gates or []) if str(g).strip()]
+    if not gates:
+        return ""
+    return ("\n\nRequired pre-submit commands: integration runs exactly these "
+            "gates, and a gate failure costs a full independent review cycle "
+            "plus a repair attempt. Run every one in this checkout and make "
+            "it pass before you finish:\n"
+            + "".join(f"  - {g}\n" for g in gates))
+
+
 def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
-                     scope_cmd: str = "") -> str:
-    tail = ("\n\nWhen you have finished, stop and leave the working tree as it "
-            "is: the controller commits and submits this clone itself. Do not "
-            "push, merge, or write outside this directory.")
+                     scope_cmd: str = "", gates=None) -> str:
+    tail = gates_obligation(gates)
+    tail += ("\n\nWhen you have finished, stop and leave the working tree as it "
+             "is: the controller commits and submits this clone itself. Do not "
+             "push, merge, or write outside this directory.")
     if scope_cmd:
         tail += ("\nIf the correct implementation needs files outside the "
                  "declared write scope, request a write reservation first. It "

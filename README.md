@@ -276,7 +276,7 @@ journal-backed; validation windows drain, execute, restore and verify.
 |---|---|---|---|
 | `branch` | string | `main` | Merge target. |
 | `gates` | list of commands | `[]` | Run in the tentative merged tree (an isolated clone of the real target HEAD). |
-| `submission_gates` | list of commands | `[]` | Fast deterministic checks the harness re-runs on the committed tree at submission; the result and exact commit are attested into the evidence, and a failure fails the attempt instead of spending a review and integration cycle. |
+| `submission_gates` | list of commands | the `gates` list | Fast deterministic checks the harness re-runs on the committed tree at submission; the result and exact commit are attested into the evidence, and a failure fails the attempt instead of spending a review and integration cycle. Unset means full parity with integration; narrow it to a fast subset when some gates are slow (#156). |
 | `timeout_secs` | int | `300` | Bounded integration verification. |
 
 #### `[harness]`
