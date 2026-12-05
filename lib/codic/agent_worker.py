@@ -362,6 +362,26 @@ def _attempt_fail(tid: str, worker: str, epoch: str, reason: str,
     return _cli(*args, op=f"af-{tid}-{epoch}").returncode
 
 
+def _lease_keeper(tid: str, worker: str, epoch: str, cap: Capacity):
+    """#161: renew the lease while the agent session blocks. A live
+    worker's lease must not expire underneath its own work; renewal is
+    windowed (thirds of the TTL, floor 60s) so the journal records at most
+    three heartbeats per TTL and dedup absorbs restarts."""
+    import threading
+    import time
+    ttl = int(cap.harness.get("lease_ttl_secs") or 3600)
+    interval = max(60, ttl // 3)
+    stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(interval):
+            _cli("heartbeat", tid, "--worker", worker, "--epoch", epoch,
+                 op=f"hb-{tid}-{epoch}-{int(time.time()) // interval}")
+
+    threading.Thread(target=loop, daemon=True).start()
+    return stop
+
+
 # -- entry points ----------------------------------------------------------
 def run_worker() -> int:
     tid = os.environ["CODIC_TICKET"]
@@ -382,7 +402,11 @@ def run_worker() -> int:
 
     prompt = _build_impl_prompt(tid, t, _laws_text()) \
         + gates_obligation(cap.integration_gates)
-    rc, out, err = _run_agent(cap, model, prompt, wt)
+    keeper = _lease_keeper(tid, worker, epoch, cap)
+    try:
+        rc, out, err = _run_agent(cap, model, prompt, wt)
+    finally:
+        keeper.set()
     if rc != 0:
         return _attempt_fail(tid, worker, epoch,
                              f"agent exit {rc}: {(err or out).strip()[-400:]}")

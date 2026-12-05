@@ -505,6 +505,7 @@ def cmd_status(f: Codic, a) -> int:
                             >= model.LAUNCH_LIMIT),
          "attempt_loop": int((alnotes.get(t.id) or {}).get("count") or 0)
                          or None,
+         "orphaned_commit": dict(t.orphaned) or None,
          "integration": (dict(t.integration) if t.integration else None),
          "reservations": list(t.res_paths),
          "declared": t.priority,

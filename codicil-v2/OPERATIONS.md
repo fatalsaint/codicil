@@ -185,6 +185,18 @@ specialist work is visible instead of indistinguishable from a healthy run.
 The probe is best-effort by design: five unanswered or failing attempts drop
 it for that session, and no probe result ever blocks engineering.
 
+**A live worker's lease does not expire under it.** The lease is renewed
+automatically while a session is proven alive: the runner heartbeats the
+ticket (third-of-TTL windows, deduplicated into the journal), and headless
+workers renew from a thread around the agent call. `[harness].lease_ttl_secs`
+makes the window configurable for legitimately multi-hour gate sequences.
+If a lease is nevertheless lost mid-session and the agent's clone holds a
+commit that no submission references, the runner journals `work.orphaned`
+with the sha, worktree and lost epoch before retiring the intent - visible
+in `codic status` (`"orphaned_commit"`) and as a `work_orphaned` high
+decision. Completed work becomes an operator choice, never an invisible
+commit.
+
 ## Priority classes
 
 Priorities are optional named classes mapped to integers. Higher values run

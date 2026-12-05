@@ -774,8 +774,8 @@ sys.exit(0 if ok else 1)
                 # to the model chosen on first use, so a reused clone keeps a
                 # stale (often global) model even after opencode.json changes.
                 worktree.remove(self.c.f.repo, t.id, epoch)
-                clone = worktree.ensure(self.c.f.repo, t.id, epoch,
-                                        implementation_base(t, self.target))
+                base = implementation_base(t, self.target)
+                clone = worktree.ensure(self.c.f.repo, t.id, epoch, base)
                 self._write_agent_model(clone, launcher_model)
                 kind = cap.agent_kind(launcher_model)
                 self.agents.start(agent, kind, str(clone),
@@ -805,7 +805,8 @@ sys.exit(0 if ok else 1)
                 continue
             self.intents.record(f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
                                 session=agent, cmd=[], cwd=str(clone),
-                                env={"model": launcher_model, "commit": ""},
+                                env={"model": launcher_model, "commit": "",
+                                     "worker": f"w-{slug}", "base": base},
                                 lease_epoch=epoch)
             self._launch_ok(t.id)
             launched.append(t.id)
@@ -1093,6 +1094,14 @@ sys.exit(0 if ok else 1)
                 continue
             if (t is not None and kind in ("worker", "acceptance")
                     and epoch != t.lease_epoch):
+                # #161: the lease died under this session (expiry or amend)
+                # and the agent committed anyway. Record the sha before the
+                # intent - the only pointer to the clone - is gone.
+                sha = self._unsubmitted_commit(intent)
+                if sha:
+                    self._record_orphan(
+                        t, intent, sha,
+                        "lease superseded before submission")
                 self._retire_agent(name, intent)   # superseded attempt
                 acts.append(name)
                 continue
@@ -1103,6 +1112,23 @@ sys.exit(0 if ok else 1)
                 acts.append(name)
                 continue
             st = self.agents.status(name)
+            if (st != "gone" and kind in ("worker", "acceptance")
+                    and t is not None and t.status == "implementing"
+                    and epoch == t.lease_epoch):
+                # #161: a native session cannot heartbeat itself - the
+                # harness blocks on it for the whole attempt. Renew while
+                # the session is proven alive so a multi-hour gate sequence
+                # cannot lose its lease underneath completed work. The op
+                # id is windowed (thirds of the TTL), so the journal gets
+                # at most three heartbeat events per hour of work.
+                window = int(now.timestamp()
+                             // max(60, int(self.c.lease_ttl) // 3))
+                try:
+                    self.c.heartbeat(f"hb-{tid}-{epoch}-{window}", tid,
+                                     worker=str(env.get("worker") or ""),
+                                     lease_epoch=epoch, actor=CONT)
+                except Rejection:
+                    pass
             if st == "gone":
                 if t is not None and self._stage_guarded(kind, t):
                     # Already fenced and guarded: retire the dead intent, do
@@ -1384,6 +1410,32 @@ sys.exit(0 if ok else 1)
                 pass
         self._lc_clear(name)
 
+    def _unsubmitted_commit(self, intent: dict) -> str:
+        """A commit ahead of the attempt's base in the intent's clone (''
+        when there is none or git cannot answer): the work an agent left
+        behind that no submission references (#161)."""
+        cwd = str(intent.get("cwd") or "")
+        base = str((intent.get("env") or {}).get("base") or "")
+        if not cwd or not base:
+            return ""
+        try:
+            cp = subprocess.run(["git", "-C", cwd, "rev-list", "--max-count=1",
+                                 f"{base}..HEAD"], capture_output=True,
+                                text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        lines = (cp.stdout or "").strip().splitlines()
+        return lines[0] if cp.returncode == 0 and lines else ""
+
+    def _record_orphan(self, t, intent: dict, sha: str, why: str) -> None:
+        try:
+            self.c.work_orphaned(
+                f"orph-{t.id}-{intent.get('lease_epoch')}-{sha[:12]}", t.id,
+                lease_epoch=int(intent.get("lease_epoch") or 0), commit=sha,
+                cwd=str(intent.get("cwd") or ""), reason=why, actor=CONT)
+        except Rejection:
+            pass
+
     def _protocol_fail(self, name: str, intent: dict, t, why: str) -> None:
         """A session finished or died with no valid submission. This is a
         protocol failure: fence through the existing repair/requeue path. It
@@ -1403,6 +1455,13 @@ sys.exit(0 if ok else 1)
         if t is not None and kind != "worker":
             self._guard_bump(kind, t)
         landed = True
+        if t is not None and kind in ("worker", "acceptance"):
+            # #161: committed work that no submission will reference -
+            # whether the lease is still ours or already expired - is
+            # recorded by sha, never left as an invisible commit.
+            sha = self._unsubmitted_commit(intent)
+            if sha:
+                self._record_orphan(t, intent, sha, why)
         try:
             if kind in ("worker", "acceptance") and t is not None \
                     and t.status == "implementing":

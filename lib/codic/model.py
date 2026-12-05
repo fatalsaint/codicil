@@ -73,6 +73,7 @@ class Ticket:
     guidance: str = ""         # evidence digest of the implementation plan
     impl_worker: str | None = None
     degraded: dict = field(default_factory=dict)
+    orphaned: dict = field(default_factory=dict)
     review: dict = field(default_factory=dict)   # accepted review binding
     merge_commit: str | None = None
     lease_deadline: str = ""
@@ -125,6 +126,7 @@ class Ticket:
             "impl_family": self.impl_family, "review": dict(self.review),
             "impl_model": self.impl_model, "impl_worker": self.impl_worker,
             "model_degraded": dict(self.degraded),
+            "orphaned_commit": dict(self.orphaned),
             "scoped": self.scoped_digest, "guidance": self.guidance,
             "merge_commit": self.merge_commit,
             "quarantined": self.quarantined, "gate_ok": self.gate_ok,
@@ -371,6 +373,12 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         t.degraded = {"session": p["session"], "model": p["model"],
                       "requested": p["requested"], "effective": p["effective"]}
+        t.updated_at = at
+    elif ev.type == "work.orphaned":
+        t = state.tickets[str(ev.ticket)]
+        t.orphaned = {"lease_epoch": int(p["lease_epoch"]),
+                      "commit": str(p["commit"]), "cwd": str(p.get("cwd", "")),
+                      "reason": str(p.get("reason", ""))}
         t.updated_at = at
     elif ev.type == "verdict.record":
         t = state.tickets[str(ev.ticket)]
