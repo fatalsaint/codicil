@@ -159,6 +159,19 @@ decision in `codic blockers`/`codic decisions` (`"launch_blocked": true` in
 clear <id>` re-enables claims after the environment is fixed; a successful
 launch resets the streak on its own.
 
+**Route variants are verified, not trusted.** A model route may name an
+explicit reasoning variant (`openai/gpt-6.1-sol#high`), and some interactive
+agents silently ignore it and run at the model default. When
+`[coding_agents.<kind>].variant_probe` is configured, the runner asks the
+deployment what variant each live session actually recorded (placeholders
+`{name} {cwd} {repo} {model} {requested}`; empty or `unknown` answer until
+the first assistant message exists). One verdict per session; a mismatch
+journals `model.degraded` and marks the ticket and agent in
+`codic status` (`"model_degraded"`) and `codic agents`, so degraded
+specialist work is visible instead of indistinguishable from a healthy run.
+The probe is best-effort by design: five unanswered or failing attempts drop
+it for that session, and no probe result ever blocks engineering.
+
 ## Priority classes
 
 Priorities are optional named classes mapped to integers. Higher values run

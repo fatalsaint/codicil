@@ -153,6 +153,10 @@ Two launcher behaviors differ by agent:
   from the project (opencode).
 - `submit_enter = true` sends Enter after `agent prompt` (OMP does not start
   the turn from the newline in the prompt text; opencode does).
+- `variant_probe` verifies, instead of trusts, the `#variant` in a route: the
+  probe command answers with the variant the agent actually ran, and a
+  mismatch is journalled as `model.degraded` so a specialist session running
+  below its configured effort is visible, not silent.
 
 Completion is lifecycle-reconciled, never marker-polled. Each stage ends only
 when its journal transition lands: implementers commit nothing (the controller
@@ -317,6 +321,7 @@ journal-backed; validation windows drain, execute, restore and verify.
 | `herdr_kind` | string | `""` | Herdr agent kind tag for the pane (typing/lifecycle detection). |
 | `cli_model` | bool | `false` | Pass `model_flag <agent_model>` on the CLI (OMP, claude, codex). Otherwise Codicil writes a per-clone `opencode.json`. |
 | `submit_enter` | bool | `false` | Send an explicit Enter after `agent prompt` (OMP needs it; opencode does not). |
+| `variant_probe` | command template | unset | Verify the effective model variant of a live session (issue #160). Placeholders `{name} {cwd} {repo} {model} {requested}`; the command prints the variant the agent actually recorded, or nothing/`unknown` while no assistant message exists. One verdict per session; a mismatch journals `model.degraded`, surfaced in `codic status` and `codic agents`. Best-effort: five misses and the probe is dropped, engineering is never gated on instrumentation. |
 
 #### `[policy]`
 

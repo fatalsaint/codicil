@@ -168,6 +168,17 @@ def read_launch_failures(f) -> dict:
         return {}
 
 
+def read_variant_probes(f) -> dict:
+    """Per-session effective-variant probe notes (issue #160): a route named
+    `m#high` must be verified, not trusted - the agent records the variant it
+    actually ran. Operational state; the journal only ever sees the
+    `model.degraded` event."""
+    try:
+        return json.loads((Path(f.state) / "lifecycle" / "probes.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 def read_merge_infra(f) -> dict:
     """Per-ticket consecutive infrastructure failures during integration
     (issue #142 classification: infra is operational - retried, blocked
@@ -950,6 +961,87 @@ sys.exit(0 if ok else 1)
             launched.append(t.id)
         return launched
 
+    _PROBE_TRIES = 5
+
+    def _probe_variants(self) -> None:
+        """Verify the effective model variant of each live native session
+        (issue #160). `[coding_agents.<kind>].variant_probe` is a command
+        template - placeholders {name} {cwd} {repo} {model} {requested} -
+        that prints the variant the agent actually recorded for its session,
+        or nothing/`unknown` while no assistant message exists yet. One
+        verdict per session; a mismatch journals `model.degraded` so status
+        and agents show the run degraded. A missing probe, a broken template
+        or a probe that never answers is retried a bounded number of times
+        and dropped: the harness never blocks engineering on its own
+        instrumentation, and never guesses."""
+        cap = self.c.capacity
+        notes = read_variant_probes(self.c.f)
+        changed = False
+        for name, intent in list(self.intents.by_session().items()):
+            if intent.get("kind") not in ("worker", "review", "approve",
+                                          "acceptance", "recover", "scope"):
+                continue
+            note = notes.get(name) or {}
+            if note.get("done"):
+                continue
+            lm = str((intent.get("env") or {}).get("model") or "")
+            spec = cap.agent_model(lm) or ""
+            model_, _, variant = spec.partition("#")
+            if not variant:
+                notes[name] = {"done": True}
+                changed = True
+                continue
+            tmpl = str(cap.coding_agent(cap.agent_kind(lm)).get(
+                "variant_probe") or "")
+            if not tmpl:
+                notes[name] = {"done": True}
+                changed = True
+                continue
+            tries = int(note.get("tries") or 0)
+            if tries >= self._PROBE_TRIES:
+                notes[name] = {"done": True, "gave_up": True}
+                changed = True
+                continue
+            try:
+                cmd = tmpl.format(name=name, cwd=str(intent.get("cwd") or ""),
+                                  repo=str(self.c.f.repo), model=model_,
+                                  requested=variant)
+            except (KeyError, IndexError, ValueError):
+                notes[name] = {"done": True, "bad_template": True}
+                changed = True
+                continue
+            effective = ""
+            try:
+                cp = subprocess.run(cmd, shell=True, capture_output=True,
+                                    text=True, timeout=15)
+                lines = (cp.stdout or "").strip().splitlines()
+                if cp.returncode == 0 and lines:
+                    effective = lines[-1].strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if not effective or effective == "unknown":
+                if tries + 1 >= self._PROBE_TRIES:
+                    notes[name] = {"done": True, "gave_up": True}
+                else:
+                    notes[name] = {"tries": tries + 1}
+                changed = True
+                continue
+            notes[name] = {"done": True, "effective": effective}
+            changed = True
+            if effective != variant:
+                tid = str(intent.get("ticket") or "")
+                if tid:
+                    try:
+                        self.c.model_degraded(f"mdeg-{name}", tid,
+                                              session=name, model=spec,
+                                              requested=variant,
+                                              effective=effective, actor=CONT)
+                    except Rejection:
+                        pass
+        if changed:
+            fs.atomic_write(Path(self.c.f.state) / "lifecycle" /
+                            "probes.json", json.dumps(notes, sort_keys=True))
+
     def _finalize_agents(self) -> list[str]:
         """Reconcile owned agent sessions by lifecycle state, every tick.
 
@@ -967,6 +1059,7 @@ sys.exit(0 if ok else 1)
         lease expiry stays the last-resort fallback in the reconciler."""
         if self.execution != "real" or self.agents is None:
             return []
+        self._probe_variants()
         from . import agent_worker
         cap = self.c.capacity
         grace = int(cap.harness.get("idle_grace_secs", 120))

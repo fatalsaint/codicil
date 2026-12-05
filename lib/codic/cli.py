@@ -502,6 +502,7 @@ def cmd_status(f: Codic, a) -> int:
          "profile": t.profile or c.capacity.profile_default,
          "profile_effective": model.effective_profile(
              t, c.capacity.profile_default),
+         "model_degraded": dict(t.degraded) or None,
          "escalations": t.escalations}
         for t in ordered
     ]
@@ -922,6 +923,8 @@ def cmd_agents(f: Codic, a) -> int:
         print("agents: herdr not available", file=sys.stderr)
         return 2
     intents = Intents(f.intents_dir).by_session()
+    degraded = {t.degraded.get("session"): t.degraded
+                for t in c.state().tickets.values() if t.degraded}
     try:
         ws = h.workspace_id()
     except Exception:  # noqa: BLE001
@@ -938,6 +941,7 @@ def cmd_agents(f: Codic, a) -> int:
         it = intents.get(name, {})
         rows.append({"name": name, "role": it.get("kind"), "ticket": it.get("ticket"),
                      "model": (it.get("env") or {}).get("model"),
+                     "model_degraded": degraded.get(name),
                      "status": ag.get("agent_status"), "pane": ag.get("pane_id"),
                      "cwd": ag.get("cwd")})
     print(json.dumps(rows, sort_keys=True))
