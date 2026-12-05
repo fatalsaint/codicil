@@ -265,7 +265,8 @@ class Runner:
                     objective=obj.id, kind="acceptance",
                     gate_for=obj.id, scope_digest=cand["scope_digest"],
                     spec=self._spec_for(obj), commands=cand["commands"],
-                    attempt=cand["attempt"], acceptance_timeout=0)
+                    attempt=cand["attempt"],
+                    acceptance_timeout=obj.acceptance_timeout)
                 created.append(cand["id"])
             except Rejection:
                 continue    # e.g. no integrator role; blockers surface it
@@ -277,7 +278,9 @@ class Runner:
 plan = json.load(open(sys.argv[1]))
 lines = [f"# Acceptance evidence for {plan['ticket']}",
          f"objective: {plan['objective']}",
-         f"commit: {plan['commit'] or '(no git HEAD)'}", ""]
+         f"commit: {plan['commit'] or '(no git HEAD)'}",
+         f"timeout bound: {plan['timeout']}s "
+         "(a killed command means it exceeded this bound, not that it failed)", ""]
 ok = bool(plan["commands"])
 for cmd in plan["commands"]:
     lines.append(f"$ {cmd}")
@@ -324,7 +327,11 @@ sys.exit(0 if ok else 1)
             plan_path = adir / f"{slug}-e{epoch}.plan.json"
             script_path = adir / f"{slug}-e{epoch}.py"
             evidence_path = adir / f"{slug}-e{epoch}.md"
-            timeout = int(t.contract.get("acceptance_timeout") or 300)
+            # The acceptance gate must be able to finish the work its own
+            # integration gate is allowed to finish (#144). The contract may
+            # still pin a tighter bound explicitly.
+            timeout = int(t.contract.get("acceptance_timeout")
+                          or self.c.capacity.integration_timeout or 300)
             plan = {"ticket": t.id,
                     "objective": str(t.contract.get("gate_for", "")),
                     "commit": head,

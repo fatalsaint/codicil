@@ -260,6 +260,7 @@ def t_gates_scheduled_at_boundary_project_last(tmp):
             > st.get("gate-m1-1").created_seq), "project gate follows milestone acceptance"
     ev = (f.evidence_dir / gates[0].evidence).read_text()
     assert "# Acceptance evidence" in ev and "$ true" in ev, ev
+    assert "timeout bound" in ev, "gate evidence must name its effective bound (#144)"
 
 
 def t_rejection_proposes_corrective_then_reassesses(tmp):
@@ -357,7 +358,7 @@ def t_objective_config_roundtrip(tmp):
          "acceptance": ["true"], "role": "integrator"},
         {"id": "project", "title": "P", "kind": "project", "deps": ["m1"],
          "spec": "SPEC.md", "acceptance": ["python3 product.py"],
-         "role": "integrator", "max_attempts": 2},
+         "role": "integrator", "max_attempts": 2, "acceptance_timeout": 90},
     ]
     objs = obj_mod.from_plan(plan)
     text = obj_mod.render(objs)
@@ -367,12 +368,62 @@ def t_objective_config_roundtrip(tmp):
     loaded = obj_mod.load(f.objectives_path)
     assert [o.id for o in loaded] == ["m1", "project"]
     assert loaded[1].kind == "project" and loaded[1].max_attempts == 2
+    assert loaded[1].acceptance_timeout == 90, "bound must round-trip (#144)"
+    assert loaded[0].acceptance_timeout == 0
     assert loaded[1].deps == ["m1"] and loaded[0].acceptance == ["true"]
     try:
         obj_mod.from_plan([{"id": "project", "kind": "project"}])
         raise AssertionError("a project without acceptance commands must be refused")
     except obj_mod.ObjectiveError:
         pass
+
+
+# -- issue #144: the acceptance bound ----------------------------------------
+
+def t_acceptance_timeout_precedence(tmp):
+    f = project(tmp, MILESTONE)
+    c = Controller(f)
+    add(c, "T1")
+    full_cycle(c, "T1")
+    r = runner(f, control(tmp))
+    created = r._acceptance()
+    assert created == ["gate-m1-1"], created
+    gate = c.state().get("gate-m1-1")
+    assert gate.contract.get("acceptance_timeout") == 0
+    # default: the integration bound (CAP has none -> 300)
+    assert r._prepare_acceptance(gate, 1, 1, "s-1")
+    plan = json.loads((f.state / "acceptance" / "gate-m1-1-e1.plan.json").read_text())
+    assert plan["timeout"] == 300, plan
+    # capacity [integration].timeout_secs is the inherited bound
+    f.capacity_path.write_text(CAP + "\n[integration]\ntimeout_secs = 7\n")
+    r2 = runner(f, control(tmp))          # capacity is read at controller init
+    assert r2._prepare_acceptance(gate, 1, 1, "s-1")
+    plan = json.loads((f.state / "acceptance" / "gate-m1-1-e1.plan.json").read_text())
+    assert plan["timeout"] == 7, plan
+    # an explicit contract bound wins (the gate ticket the planner would pin)
+    c2 = Controller(f)
+    c2.add_ticket("gate-x", "gate-m1-2", title="g", role="integrator",
+                  question="Q?", acceptance="A?", files=[], deps=[],
+                  actor=MAINT, objective="m1", kind="acceptance",
+                  gate_for="m1", scope_digest="d", commands=["true"],
+                  acceptance_timeout=45)
+    gate2 = c2.state().get("gate-m1-2")
+    assert r._prepare_acceptance(gate2, 1, 1, "s-2")
+    plan = json.loads((f.state / "acceptance" / "gate-m1-2-e1.plan.json").read_text())
+    assert plan["timeout"] == 45, plan
+
+
+def t_objective_bound_reaches_gate_and_evidence(tmp):
+    milestone = MILESTONE.replace('role = "integrator"',
+                                  'role = "integrator"\nacceptance_timeout = 33')
+    f = project(tmp, milestone)
+    c = Controller(f)
+    add(c, "T1")
+    full_cycle(c, "T1")
+    r = runner(f, control(tmp))
+    assert r._acceptance() == ["gate-m1-1"]
+    gate = c.state().get("gate-m1-1")
+    assert gate.contract.get("acceptance_timeout") == 33, gate.contract
 
 
 def t_successes_do_not_consume_gate_allowance(tmp):
@@ -448,6 +499,8 @@ if __name__ == "__main__":
         ("scope change cancels stale acceptance", t_scope_change_cancels_stale_acceptance),
         ("objective acceptance config round-trips", t_objective_config_roundtrip),
         ("successes do not consume gate allowance", t_successes_do_not_consume_gate_allowance),
+        ("acceptance timeout precedence contract>capacity>default (#144)", t_acceptance_timeout_precedence),
+        ("objective bound reaches the gate contract (#144)", t_objective_bound_reaches_gate_and_evidence),
     ]:
         check(name, fn)
     if FAILURES:

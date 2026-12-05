@@ -50,6 +50,7 @@ class Objective:
     spec_digest: str = ""                            # content identity at load
     role: str = "integrator"                         # gate assessment role
     max_attempts: int = 3
+    acceptance_timeout: int = 0                      # 0 = the integration bound
 
 
 def _validate(o: Objective) -> None:
@@ -57,6 +58,8 @@ def _validate(o: Objective) -> None:
         raise ObjectiveError(f"objective {o.id}: kind must be milestone or project")
     if o.max_attempts < 1:
         raise ObjectiveError(f"objective {o.id}: max_attempts must be >= 1")
+    if o.acceptance_timeout < 0:
+        raise ObjectiveError(f"objective {o.id}: acceptance_timeout must be >= 0")
     if not all(isinstance(c, str) and c.strip() for c in o.acceptance):
         raise ObjectiveError(f"objective {o.id}: acceptance must be non-empty commands")
     if o.kind == "project" and not o.acceptance:
@@ -87,7 +90,8 @@ def load(path: Path) -> list[Objective]:
             deps=[str(d) for d in o.get("deps", [])],
             spec=str(o.get("spec", "")),
             role=str(o.get("role", "integrator")),
-            max_attempts=int(o.get("max_attempts", 3)))
+            max_attempts=int(o.get("max_attempts", 3)),
+            acceptance_timeout=int(o.get("acceptance_timeout", 0)))
         _validate(obj)
         if obj.spec:
             sp = Path(obj.spec)
@@ -355,7 +359,8 @@ def from_plan(raw: list[dict]) -> list[Objective]:
                         deps=[str(d) for d in o.get("deps", [])],
                         spec=str(o.get("spec", "")),
                         role=str(o.get("role", "integrator")),
-                        max_attempts=int(o.get("max_attempts", 3)))
+                        max_attempts=int(o.get("max_attempts", 3)),
+                        acceptance_timeout=int(o.get("acceptance_timeout", 0)))
         _validate(obj)
         out.append(obj)
     by_id = {o.id: o for o in out}
@@ -392,5 +397,7 @@ def render(objs: list[Objective]) -> str:
         if o.role:
             lines.append(f"role = {_toml_str(o.role)}")
         lines.append(f"max_attempts = {int(o.max_attempts)}")
+        if o.acceptance_timeout:
+            lines.append(f"acceptance_timeout = {int(o.acceptance_timeout)}")
         lines.append("")
     return "\n".join(lines)
