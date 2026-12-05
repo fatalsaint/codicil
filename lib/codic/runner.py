@@ -34,7 +34,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import attloop, blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, worktree
+from . import attloop, blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, planning, worktree
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -643,6 +643,36 @@ sys.exit(0 if ok else 1)
         return acts
 
     # -- schedule: claim + launch implementers ----------------------------
+    def _producer_divergence(self, t) -> tuple[str, list[str]] | None:
+        """#175 case 4: a repair ticket citing a producer commit (the
+        rejected commit whose findings it must fix) must have a contract
+        scope that covers what that commit actually touched. When it does
+        not, every attempt is doomed to a write-scope violation while doing
+        the correct repair - attempts burned on an illegal contract. Verify
+        against ground truth BEFORE dispatch (the scope analogue of
+        effective-variant verification); the divergence is a visible block,
+        not a spent attempt."""
+        producer = ""
+        for x in (t.findings or []):
+            if isinstance(x, dict) and x.get("rejected_commit"):
+                producer = str(x["rejected_commit"])
+        if not producer:
+            return None
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(self.c.f.repo), "show", "--name-only",
+                 "--format=", producer],
+                capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode != 0:
+            return None    # unknown/unreachable sha: not ours to judge
+        touched = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        scope = model.effective_scope(t)
+        missing = [f for f in touched
+                   if not any(planning.patterns_overlap(f, h) for h in scope)]
+        return (producer, missing) if missing else None
+
     def _schedule(self) -> list[str]:
         if self.execution == "real" and self.agents is not None:
             return self._schedule_native()
@@ -666,6 +696,13 @@ sys.exit(0 if ok else 1)
             session = (f"win-{slug}-a{attempt}" if is_window
                        else (f"gate-{slug}-a{attempt}" if is_acceptance
                              else f"w-{slug}-a{attempt}"))
+            div = self._producer_divergence(t)
+            if div:
+                self._blocked_note("implement", t.id, Rejection(
+                    f"contract scope diverges from producer commit "
+                    f"{div[0][:12]}: it touches {', '.join(div[1][:6])}; "
+                    "amend the file list before dispatch (#175)"))
+                continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
@@ -802,6 +839,13 @@ sys.exit(0 if ok else 1)
             session = (f"win-{slug}-a{attempt}" if is_window
                        else (f"gate-{slug}-a{attempt}" if is_acceptance
                              else f"impl-{slug}-a{attempt}"))[:32]
+            div = self._producer_divergence(t)
+            if div:
+                self._blocked_note("implement", t.id, Rejection(
+                    f"contract scope diverges from producer commit "
+                    f"{div[0][:12]}: it touches {', '.join(div[1][:6])}; "
+                    "amend the file list before dispatch (#175)"))
+                continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)

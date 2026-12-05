@@ -80,6 +80,10 @@ codic ticket amend 1 --priority high      # prospective; active work is not pree
 codic ticket amend 1 --profile deep       # prospective; supersedes escalation
 codic ticket amend 1 --accept "new scope" # invalidates bound verdicts
 ```
+`--file` ADDS to the declared scope (issue #175): an amendment naming new
+paths never silently drops the prior list - a rev that lost a file fenced
+the very edit the next rejection required. Replacing the list is explicit:
+`--replace-files`.
 
 Run the fleet: `codic run --max-workers 3 --interval 1.0`. The runner is a
 foreground loop, not a daemon; stop it any time. Restart reconciles from the
@@ -91,7 +95,14 @@ cleared their lease deadline, so no ticket can sit unclaimable forever.
 A dispatch refusal is never silent: each tick that rejects work prints
 `blocked [<phase>]: ticket <id>: <reason>` (and `dispatch unblocked` when
 the phase moves again); the same map rides the tick report as `blocked`,
-describing the current tick only.
+describing the current tick only. One refusal is checked before the claim
+even happens: a repair ticket citing a producer commit (the rejected commit
+whose findings it must fix) is qualified against that commit's actual diff
+(`git show --name-only`) - while the producer touches paths outside the
+contract's effective scope, dispatch holds and names them, because every
+attempt would otherwise burn a write-scope violation while performing the
+correct repair. `codic ticket amend <id> --file <path>` closes the gap
+(issue #175).
 
 ### Write reservations
 
@@ -113,7 +124,11 @@ A grant requires a valid, unfenced lease; adds are rejected if protected
 by the ticket's own scope, or overlapping the effective scope (declared files
 **plus** granted reservations) of any open ticket — pending-integration work
 keeps ownership until merged or cancelled. The rejection names the blocking
-ticket; conflicts never preempt, never force a restart, and never consume a
+ticket and, when the holder itself cannot progress, says so (`held:` /
+`quarantined:` - release, resolve or cancel it to free its scope); a
+QUARANTINED ticket's scope is dormant and blocks nothing, because a fenced
+ticket cannot move and must not freeze live work either (issue #175).
+Conflicts never preempt, never force a restart, and never consume a
 repair attempt — an unresolved conflict is an operational dependency. A grant
 touches neither the contract, its digest, nor the lease, so completed review
 and approval stay valid. Drops release dynamically granted paths (freeing them

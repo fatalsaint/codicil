@@ -97,8 +97,10 @@ def cmd_ticket_amend(f: Codic, a) -> int:
         deps = data.get("deps", deps)
         prio = data.get("priority", prio)
         prof = data.get("profile", prof)
+    replace = bool(getattr(a, "replace_files", False))
     return _emit(c.amend_ticket(_op(a), a.id, question=q, acceptance=acc,
                                 files=files, deps=deps, priority=prio, actor=MAINT,
+                                replace_files=replace,
                                 resources=(a.resource if a.resource else None),
                                 kind=getattr(a, "kind", None),
                                 workload=getattr(a, "workload", None),
@@ -187,7 +189,8 @@ def cmd_scope(f: Codic, a) -> int:
                     checks[p] = "already held by this ticket"
                 elif hit and any(r == p for r, _ in hit[1]):
                     checks[p] = {"blocked_by": hit[0],
-                                 "held": [h for r, h in hit[1] if r == p]}
+                                 "held": [h for r, h in hit[1] if r == p],
+                                 "holder": planning.holder_note(state, hit[0]).strip(" []")}
                 else:
                     checks[p] = "free"
             out["check"] = checks
@@ -1212,6 +1215,9 @@ def build_parser() -> argparse.ArgumentParser:
     tam.add_argument("--kind", default=None); tam.add_argument("--workload", default=None)
     tam.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=None)
     tam.add_argument("--amend-file", dest="amend_file", default="")
+    tam.add_argument("--replace-files", dest="replace_files", action="store_true",
+                     help="replace the declared file list instead of adding to it "
+                          "(default: --file unions with the existing scope, #175)")
     tam.add_argument("--priority", default=None,
                      help="priority class name or integer")
     tam.add_argument("--profile", default=None,
