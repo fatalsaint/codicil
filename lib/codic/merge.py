@@ -148,13 +148,34 @@ class GitMergeBackend(MergeBackend):
             base = self.head(target)
             if not base:
                 return MergeResult(False, None, f"target branch {target!r} has no HEAD")
-            # Only synchronize the operator checkout if it was clean against
-            # the base we verified. Never discard uncommitted work.
-            current = self._git("symbolic-ref", "--quiet", "--short", "HEAD")
-            sync_worktree = False
-            if current.returncode == 0 and current.stdout.strip() == target:
-                status = self._git("status", "--porcelain")
-                sync_worktree = status.returncode == 0 and not status.stdout.strip()
+            # Issue #145: publishing by update-ref must never leave a
+            # checked-out worktree behind. Every registered worktree that
+            # holds the target branch is examined under this lock: an
+            # uncommitted tracked change REFUSES the publish (operational,
+            # retried, never silent), a clean checkout is advanced with the
+            # ref after the CAS succeeds. Untracked files are irrelevant to
+            # a hard reset and do not count as dirty.
+            checks = [self.repo]
+            lt = self._git("worktree", "list", "--porcelain")
+            for ln in lt.stdout.splitlines():
+                if ln.startswith("worktree "):
+                    p = Path(ln[len("worktree "):]).resolve()
+                    if p not in checks:
+                        checks.append(p)
+            dirty: list[str] = []
+            sync_worktrees: list[Path] = []
+            for wt in checks:
+                cur = self._git_at(wt, "symbolic-ref", "--quiet", "--short", "HEAD")
+                if cur.returncode != 0 or cur.stdout.strip() != target:
+                    continue
+                st = self._git_at(wt, "status", "--porcelain",
+                                  "--untracked-files=no")
+                if st.returncode != 0:
+                    dirty.append(str(wt))
+                elif st.stdout.strip():
+                    dirty.append(str(wt))
+                else:
+                    sync_worktrees.append(wt)
             tag = f"{ticket}-{base[:12]}-{commit[:12]}"
             clone = None
             evidence = [f"# Integration evidence for {ticket}",
@@ -228,6 +249,16 @@ class GitMergeBackend(MergeBackend):
                                        evidence="\n".join(evidence),
                                        gates=gate_results)
                 merge_sha = self._git_at(clone, "rev-parse", "HEAD").stdout.strip()
+                if dirty:
+                    # The tentative work was worth computing, but publishing
+                    # now would silently strand a checkout (#145). Operational
+                    # refusal: retried, blocker after a streak, never a charge.
+                    reason = ("checked_out_and_dirty: target "
+                              f"{target!r} has uncommitted tracked changes in "
+                              + ", ".join(dirty))
+                    evidence.append(reason)
+                    return MergeResult(False, None, reason, base=base,
+                                       evidence="\n".join(evidence))
                 # A final CAS publish. If HEAD moved between the check and this
                 # update, update-ref refuses and the caller retries.
                 safe_tag = re.sub(r"[^A-Za-z0-9_.-]", "-", tag)[:100]
@@ -258,11 +289,19 @@ class GitMergeBackend(MergeBackend):
                                        head_changed=True,
                                        evidence="\n".join(evidence),
                                        gates=gate_results)
-                # The checkout was clean against the verified base, so move its
-                # index and worktree to the published merge. Never do this for
-                # a dirty checkout.
-                if sync_worktree:
-                    self._git("reset", "--hard", "--quiet", merge_sha)
+                # Every checkout of the target was clean against the verified
+                # base (checked under this same lock), so advance index and
+                # worktree to the published merge. Never done for a dirty
+                # checkout: that publish was refused above.
+                for wt in sync_worktrees:
+                    rs = self._git_at(wt, "reset", "--hard", "--quiet",
+                                      merge_sha)
+                    if rs.returncode != 0:
+                        # Published: the operator must not be the detector.
+                        evidence.append(
+                            f"WARNING checkout {wt} was not advanced "
+                            f"({(rs.stderr or rs.stdout).strip()[:200]}); "
+                            f"run: git -C {wt} reset --hard {merge_sha}")
                 evidence.append(f"published merge: {merge_sha}")
                 return MergeResult(True, merge_sha, "", base=base,
                                    evidence="\n".join(evidence),

@@ -268,6 +268,56 @@ def t_failed_gate_records_durable_evidence(tmp):
     assert head(repo) == before, "failed gate moved the target branch"
 
 
+# -- issue #145: a checked-out target must never be silently left behind -----
+
+def t_dirty_operator_checkout_refuses_publish(tmp):
+    f, repo = repo_with_capacity(tmp, [])
+    a = commit_file(repo, "fa", "a.txt", "A\n")
+    (repo / "base.txt").write_text("local edit\n")   # uncommitted tracked
+    be = GitMergeBackend(f.repo)
+    res = be.integrate_verified("A", a, "main", gates=[], timeout=30)
+    assert not res.ok, res
+    assert res.reason.startswith("checked_out_and_dirty"), res.reason
+    assert str(repo) in res.reason
+    assert not git(repo, "status", "--porcelain",
+                   "--untracked-files=no").stdout.startswith("D"), \
+        "publish must not touch a dirty checkout"
+
+
+def t_clean_checkout_with_untracked_publishes_and_syncs(tmp):
+    f, repo = repo_with_capacity(tmp, [])
+    a = commit_file(repo, "fa", "a.txt", "A\n")
+    (repo / "scratch.txt").write_text("mine\n")      # untracked is fine
+    be = GitMergeBackend(f.repo)
+    res = be.integrate_verified("A", a, "main", gates=[], timeout=30)
+    assert res.ok, res.reason
+    assert (repo / "a.txt").read_text() == "A\n", "worktree not advanced"
+    assert (repo / "scratch.txt").exists(), "untracked file destroyed"
+    tracked = git(repo, "status", "--porcelain", "--untracked-files=no").stdout
+    assert not tracked.strip(), f"tracked drift after publish: {tracked}"
+
+
+def t_linked_worktree_of_target(tmp):
+    f, repo = repo_with_capacity(tmp, [])
+    a = commit_file(repo, "fa", "a.txt", "A\n")
+    wt = tmp / "linked"
+    # 'main' can only be checked out in one worktree: hand it to the linked
+    # one and detach the operator repo. The backend must find it anyway.
+    git(repo, "checkout", "-q", "--detach")
+    assert git(repo, "worktree", "add", "-q", str(wt), "main").returncode == 0
+    (wt / "base.txt").write_text("wt edit\n")        # dirty in linked wt
+    be = GitMergeBackend(f.repo)
+    res = be.integrate_verified("A", a, "main", gates=[], timeout=30)
+    assert not res.ok and res.reason.startswith("checked_out_and_dirty"), res
+    assert str(wt.resolve()) in res.reason, res.reason
+    git(wt, "checkout", "-q", "--", "base.txt")      # clean it
+    res = be.integrate_verified("A", a, "main", gates=[], timeout=30)
+    assert res.ok, res.reason
+    assert (wt / "a.txt").read_text() == "A\n", "linked checkout not advanced"
+    assert not git(wt, "status", "--porcelain",
+                   "--untracked-files=no").stdout.strip()
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("combined approvals fail gates; target unchanged", t_combined_gates_fail_and_leave_target),
@@ -276,6 +326,9 @@ if __name__ == "__main__":
         ("successful integration releases dependents", t_success_releases_dependents),
         ("failed gate records durable evidence", t_failed_gate_records_durable_evidence),
         ("conflict is durable and repairable", t_conflict_is_durable_and_repairable),
+        ("dirty operator checkout refuses publish (#145)", t_dirty_operator_checkout_refuses_publish),
+        ("clean checkout with untracked publishes and syncs (#145)", t_clean_checkout_with_untracked_publishes_and_syncs),
+        ("linked worktree of target (#145)", t_linked_worktree_of_target),
     ]:
         check(name, fn)
     if FAILURES:
