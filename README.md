@@ -166,8 +166,12 @@ integrators run the `codic verdict|approve|accept` command their prompt
 embeds, with identity, commit, epoch and op-id already fixed. Herdr's agent
 state drives recovery: an agent that settles without submitting gets one
 correction request after `idle_grace_secs` and is fenced after
-`correction_grace_secs`; an exited agent is fenced on the next tick. A missing
-submission is a protocol failure, never an engineering rejection.
+`correction_grace_secs`; an exited agent is fenced on the next tick. An
+attempt that ends with a completely untouched tree gets one corrective
+protocol turn on the same lease - a fresh session in the same worktree,
+required to end with finished work or an explicit `attempt-fail` - before
+the attempt is burned (#159). A missing submission is a protocol failure,
+never an engineering rejection.
 
 An optional architect stage closes the gap between the booter's generic
 tickets and the implementer's guesses. When `[roles.architect]` names models,

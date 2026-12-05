@@ -602,6 +602,36 @@ def gates_obligation(gates) -> str:
             + "".join(f"  - {g}\n" for g in gates))
 
 
+def corrective_prompt(tid: str, t: dict, laws: str,
+                      attempt_fail_cmd: str = "") -> str:
+    """One bounded protocol-correction turn (#159): a session ended
+    believing it was done and left the controller nothing - no changes,
+    no commits, no attempt-fail. This turn inherits the same tree and
+    lease and must end either with finished work in the tree or with
+    exactly one controller command recorded. Silence is the only
+    unacceptable outcome."""
+    return (
+        f"{_skill('implementer')}\n\n"
+        f"{laws}\n\n"
+        f"# Protocol correction for ticket {tid}: {t.get('title', tid)}\n"
+        "Question: " + str(t.get("question", "")) + "\n"
+        "Acceptance: " + str(t.get("acceptance", "")) + "\n\n"
+        "The previous session for this attempt ended without producing "
+        "any work: the working tree still matches the contract base and "
+        "no outcome was recorded. The tree and its lease are yours now. "
+        "Do exactly this:\n\n"
+        "1. Read the ticket above, inspect the code, and check for notes "
+        "the previous session left (`.codic-evidence.md`).\n"
+        "2. Implement the ticket. When finished, write "
+        "`.codic-evidence.md` describing what you ran and what passed, "
+        "then stop with the changes in the working tree: the controller "
+        "commits and submits this clone itself. Do not push, merge, or "
+        "write outside this directory.\n"
+        "3. Only if the ticket genuinely cannot be completed here, run "
+        "exactly this command, replacing only the reason text, then "
+        "stop:\n" + attempt_fail_cmd)
+
+
 def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str) -> str:
     """One ticket, one short architect run, then the session ends (#162)."""
     files = ", ".join(t.get("files", [])) or "(none declared)"
