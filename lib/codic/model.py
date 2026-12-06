@@ -71,6 +71,9 @@ class Ticket:
     impl_model: str | None = None
     scoped_digest: str = ""    # contract digest the architect scoped
     guidance: str = ""         # evidence digest of the implementation plan
+    qualification: dict = field(default_factory=dict)  # explicit architect
+                                                       # verdict (#179)
+    qual_override: dict = field(default_factory=dict)  # maintainer override
     impl_worker: str | None = None
     degraded: dict = field(default_factory=dict)
     scope_fail: dict = field(default_factory=dict)
@@ -130,6 +133,8 @@ class Ticket:
             "scope_fail": dict(self.scope_fail),
             "orphaned_commit": dict(self.orphaned),
             "scoped": self.scoped_digest, "guidance": self.guidance,
+            "qualification": dict(self.qualification),
+            "qual_override": dict(self.qual_override),
             "merge_commit": self.merge_commit,
             "quarantined": self.quarantined, "gate_ok": self.gate_ok,
             "acceptance_epoch": self.acceptance_epoch,
@@ -376,6 +381,23 @@ def apply(state: State, ev: Event) -> State:
         if p.get("guidance"):
             t.guidance = str(p["guidance"])
         t.scope_fail = {}     # a fresh success ends the failure narrative
+        t.updated_at = at
+    elif ev.type == "ticket.qualified":
+        t = state.tickets[str(ev.ticket)]
+        t.qualification = {"by": str(p["by"]), "digest": str(p["contract_digest"]),
+                           "outcome": str(p["outcome"]),
+                           "reason": str(p.get("reason", "")),
+                           "revision": str(p.get("source_revision", "")),
+                           "at": at}
+        t.scoped_digest = str(p["contract_digest"])   # display compat
+        if p.get("guidance"):
+            t.guidance = str(p["guidance"])
+        t.scope_fail = {}
+        t.updated_at = at
+    elif ev.type == "ticket.qual_override":
+        t = state.tickets[str(ev.ticket)]
+        t.qual_override = {"by": str(p["by"]), "digest": str(p["contract_digest"]),
+                           "reason": str(p["reason"]), "at": at}
         t.updated_at = at
     elif ev.type == "model.degraded":
         t = state.tickets[str(ev.ticket)]

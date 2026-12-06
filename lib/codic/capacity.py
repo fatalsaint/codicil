@@ -128,10 +128,19 @@ class Capacity:
             "implementation": [], "review": [], "approval": [], "escalate_to": ""}})
     profile_default: str = DEFAULT_PROFILE
     max_escalations: int = 1
+    # #179: implementation admission requires an explicit architectural
+    # qualification bound to the current contract digest, unless the project
+    # sets [qualification] required = false. A project without an architect
+    # role cannot qualify anything, so enforcement is inert there by design.
+    qual_required: bool = True
 
     @property
     def enabled(self) -> bool:
         return self.global_limit is not None or bool(self.roles)
+
+    @property
+    def qualification_enforced(self) -> bool:
+        return bool(self.qual_required and self.role_models("architect"))
 
     @classmethod
     def load(cls, path: Path) -> "Capacity":
@@ -268,6 +277,13 @@ class Capacity:
         cap.profiles = profiles
         cap.profile_default = pdefault
         cap.max_escalations = int(maxesc)
+        qual = raw.get("qualification", {})
+        if not isinstance(qual, dict):
+            raise CapacityError("[qualification] must be a table")
+        rq = qual.get("required", True)
+        if not isinstance(rq, bool):
+            raise CapacityError("qualification.required must be a boolean")
+        cap.qual_required = rq
         cap._validate()
         return cap
 
