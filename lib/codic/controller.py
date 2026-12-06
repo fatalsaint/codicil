@@ -927,21 +927,30 @@ class Controller:
         return self._transact(op_id, "ticket.window_complete", str(tid), actor, build)
 
     def window_fail(self, op_id, tid, *, worker, lease_epoch, reason, restored,
-                    actor, phase="") -> Outcome:
-        """A validation window failed. If restoration was verified the drains
-        are lifted; otherwise the resource stays fenced for quarantine.
-        `phase` (#178) names the failing stage - pre_exec | workload |
-        restore | supervisor - so the cause is visible in the journal."""
+                    actor, phase="", evidence="", commit="") -> Outcome:
+        """A validation window failed. A window runs EXACTLY ONCE per attempt:
+        a failure is a RESULT to be judged, not a loss to be retried. The
+        captured output goes to review like any other submission - an
+        independent reviewer decides whether the observed outcome satisfies
+        the acceptance (it may: expected-failure probes exist), what must
+        change, and whether to re-queue. Blind re-runs are what burned
+        exclusive devices in loops before. If restoration was verified the
+        drains are lifted; otherwise the resource stays fenced for
+        quarantine. `phase` (#178) names the failing stage - pre_exec |
+        workload | restore | supervisor."""
         def build(state: model.State):
             t = self._fence(state, tid, worker, lease_epoch)
             if str(t.contract.get("kind", "")) != "validation":
                 raise Rejection(f"ticket {tid} is not a validation window")
+            digest = evstore.store(self.f.evidence_dir, evidence) if evidence \
+                else ""
             drains = [d for r in t.resources
                       for d in self.capacity.resource_drains(r) if d not in t.resources]
             payload = {"worker": worker, "lease_epoch": int(lease_epoch),
                        "reason": reason, "restored": bool(restored), "drains": drains,
-                       "phase": str(phase or "")}
-            return payload, {"ticket": str(tid), "status": "proposed",
+                       "phase": str(phase or ""), "evidence": digest,
+                       "commit": str(commit or "")}
+            return payload, {"ticket": str(tid), "status": "review_ready",
                              "lease_epoch": t.lease_epoch + 1,
                              "drains_resumed": drains if restored else []}
         return self._transact(op_id, "ticket.window_fail", str(tid), actor, build)

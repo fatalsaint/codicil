@@ -705,7 +705,14 @@ def apply(state: State, ev: Event) -> State:
         t.updated_at = at
     elif ev.type == "ticket.window_fail":
         t = state.tickets[str(ev.ticket)]
-        t.status = "proposed"
+        # A window runs exactly once; the failure is a result, not a loss.
+        # It lands review_ready with its captured output so an independent
+        # reviewer - not the retry loop - decides what the outcome means.
+        t.status = "review_ready"
+        if p.get("evidence"):
+            t.evidence = p["evidence"]
+        if p.get("commit"):
+            t.commit = str(p["commit"])
         t.repairs += 1
         t.findings = list(t.findings) + [{"window_failure": p["reason"],
                                           "phase": str(p.get("phase", "")),

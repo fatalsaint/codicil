@@ -636,9 +636,19 @@ On claim it drains the configured dependencies (no new dependent model work),
 waits for existing holders to finish (non-preemptive; workers are never
 killed), acquires the device, runs exactly the pinned workload, restores the
 service, and verifies health before the device is freed and dependent
-scheduling resumes. Workload output is stored as ticket evidence and included
-in the reviewer/approver prompt; the ticket then follows normal review,
-approval and merge.
+scheduling resumes.
+
+**A window runs exactly once; a reviewer judges the result.** The captured
+output - exit codes, stdout/stderr, restoration status - is stored as ticket
+evidence and the ticket goes to review whether the scripts passed or failed.
+There is no retry loop: the runner never re-runs a window because it disliked
+the output. An independent reviewer (then approver) reads the full WINDOW
+RESULT and decides what it means - the script's exit code is data, not a
+verdict. Accept closes the ticket (including when the acceptance expected the
+"failure"); reject sends the ticket back with concrete findings, and the
+window runs again only after that repair, once. Every `window_fail` also
+records the failing phase (`pre_exec`, `workload`, `restore` or `supervisor`)
+in the journal.
 
 One detached supervisor owns the whole sequence and restoration is
 unconditional, so a stopped service is restored even if the controller exits or
@@ -654,13 +664,14 @@ between worker start and end used to leave a permanent, invisible block on
 every window draining that resource - while a holder the ticket still assigns
 (live, starting, or lease-bounded) is never swept.
 
-A failing window cannot churn the device either (issue #178): every
-`window_fail` records the failing phase (`pre_exec`, `workload`, `restore` or
-`supervisor`) in the journal, and consecutive failures on a ticket back off
-exponentially (30 s doubling to a 15-minute ceiling) - the dispatcher holds
-the ticket during the backoff and says so in its blocked report. Five
-consecutive failures hold the ticket outright and open a `window-fail:<ticket>`
-maintainer decision; a successful window clears the streak.
+The retry-loop guards remain as the backstop for reviewer-driven re-queues
+(issue #178): when a rejected window fails again, consecutive failures on the
+ticket back off exponentially (30 s doubling to a 15-minute ceiling) - the
+dispatcher holds the ticket during the backoff and says so in its blocked
+report - and five consecutive failures hold the ticket outright and open a
+`window-fail:<ticket>` maintainer decision. A successful window clears the
+streak, and reconciliation clears the streak and resolves the decision when
+the ticket reaches a terminal state.
 
 For devices whose workload needs a prepared precondition - an active run
 pointer, a loaded model - the resource can declare a cheap `pre_claim` hook

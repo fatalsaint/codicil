@@ -358,7 +358,8 @@ def t_quarantine_needs_verified_resume(tmp):
             break
         time.sleep(0.02)
     assert c.state().resource_ledger["badwin"]["phase"] == "quarantined"
-    assert c.state().tickets["1"].status == "proposed"
+    assert c.state().tickets["1"].status == "review_ready", \
+        "a failed window is judged, not re-run (#judged-once)"
     try:
         c.resource_resume("resume-blind", "badwin", actor=MAINT)
         raise AssertionError("quarantined resource must not resume blindly")
