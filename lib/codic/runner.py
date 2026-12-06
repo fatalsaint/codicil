@@ -682,6 +682,29 @@ sys.exit(0 if ok else 1)
                    if not any(planning.patterns_overlap(f, h) for h in scope)]
         return (producer, missing) if missing else None
 
+    def _pre_claim_check(self, t) -> str:
+        """#186: a device ticket whose workload needs a prepared precondition
+        (an active run pointer, a loaded model) used to churn: claim, drain,
+        pre-exec fail, restore, requeue - every few seconds, burning the
+        exclusive device and the attempt counter (T45 a357-a366 in ~90 s).
+        A resource may declare a cheap `pre_claim` hook; the runner runs it
+        BEFORE claiming and leaves the ticket proposed, with a blocked note,
+        when it fails: no claim, no drain, no attempt spent."""
+        cap = self.c.capacity
+        for r in [str(x) for x in (t.contract.get("resources") or [])]:
+            for hook in cap.resource_hooks(r).get("pre_claim") or []:
+                try:
+                    p = subprocess.run(str(hook), shell=True, cwd=self.cwd,
+                                       capture_output=True, text=True,
+                                       timeout=20)
+                except subprocess.TimeoutExpired:
+                    return f"resource {r} pre-claim check timed out: {hook}"
+                if p.returncode:
+                    err = (p.stderr or p.stdout or "").strip().splitlines()
+                    tail = str(err[-1])[:200] if err else f"rc={p.returncode}"
+                    return f"resource {r} precondition unmet: {tail}"
+        return ""
+
     def _drain_block_note(self, tid, why: str) -> None:
         """#177: a window whose drain dependency never clears must say so.
         First blocked tick records when it started; beyond the threshold a
@@ -840,6 +863,12 @@ sys.exit(0 if ok else 1)
                         f"window failures (last phase "
                         f"{wf.get('phase', '?')}); retry after {nb} (#178)"))
                     continue
+                pc = self._pre_claim_check(t)
+                if pc:
+                    self._blocked_note("implement", t.id, Rejection(
+                        f"{pc}; prepare the precondition, then the ticket "
+                        "dispatches on its own (#186)"))
+                    continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
@@ -997,6 +1026,12 @@ sys.exit(0 if ok else 1)
                         f"window backoff: {wf.get('count', '?')} consecutive "
                         f"window failures (last phase "
                         f"{wf.get('phase', '?')}); retry after {nb} (#178)"))
+                    continue
+                pc = self._pre_claim_check(t)
+                if pc:
+                    self._blocked_note("implement", t.id, Rejection(
+                        f"{pc}; prepare the precondition, then the ticket "
+                        "dispatches on its own (#186)"))
                     continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
