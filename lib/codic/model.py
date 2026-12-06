@@ -74,6 +74,8 @@ class Ticket:
     qualification: dict = field(default_factory=dict)  # explicit architect
                                                        # verdict (#179)
     qual_override: dict = field(default_factory=dict)  # maintainer override
+    qual_bypass: dict = field(default_factory=dict)    # bounded stage-death
+                                                       # escape (#181)
     impl_worker: str | None = None
     degraded: dict = field(default_factory=dict)
     scope_fail: dict = field(default_factory=dict)
@@ -135,6 +137,7 @@ class Ticket:
             "scoped": self.scoped_digest, "guidance": self.guidance,
             "qualification": dict(self.qualification),
             "qual_override": dict(self.qual_override),
+            "qual_bypass": dict(self.qual_bypass),
             "merge_commit": self.merge_commit,
             "quarantined": self.quarantined, "gate_ok": self.gate_ok,
             "acceptance_epoch": self.acceptance_epoch,
@@ -398,6 +401,12 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         t.qual_override = {"by": str(p["by"]), "digest": str(p["contract_digest"]),
                            "reason": str(p["reason"]), "at": at}
+        t.updated_at = at
+    elif ev.type == "ticket.qual_bypass":
+        t = state.tickets[str(ev.ticket)]
+        t.qual_bypass = {"by": str(p["by"]), "digest": str(p["contract_digest"]),
+                         "reason": str(p["reason"]), "count": int(p["count"]),
+                         "at": at}
         t.updated_at = at
     elif ev.type == "model.degraded":
         t = state.tickets[str(ev.ticket)]

@@ -158,6 +158,13 @@ def qualification_block(t) -> str:
     ov = getattr(t, "qual_override", None) or {}
     if ov and ov.get("digest") == d:
         return ""
+    # #181: bounded visible escape - the qualification stage itself died
+    # (launch/protocol failures at the guard cap) and the runner recorded a
+    # ticket.qual_bypass for THIS digest: admission proceeds, but the
+    # bypass is journalled, projected and listed by `codic doctor`.
+    qb = getattr(t, "qual_bypass", None) or {}
+    if qb.get("digest") == d:
+        return ""
     q = getattr(t, "qualification", None) or {}
     if not q:
         return ("no architectural qualification for this contract "

@@ -514,7 +514,48 @@ class Controller:
             return payload, {"ticket": str(tid), "outcome": o,
                              "qualified": d[:12],
                              "guidance": payload.get("guidance", "")}
-        return self._transact(op_id, "ticket.qualified", str(tid), actor, build)
+        out = self._transact(op_id, "ticket.qualified", str(tid), actor, build)
+        # #181: contract_correction and maintainer_decision are not
+        # auto-requeue conditions - they open a maintainer decision (visible,
+        # ackable) instead of silently waiting.
+        o = str(outcome).strip()
+        if not out.deduped and o in ("contract_correction", "maintainer_decision"):
+            d12 = str(out.result.get("qualified", ""))[:12]
+            try:
+                self.decision_open(
+                    f"qdec-{tid}-{d12}-{o}",
+                    {"id": f"qualification:{tid}",
+                     "kind": "qualification", "severity": "warning",
+                     "subject": f"ticket {tid}: architect outcome {o}",
+                     "reason": str(reason or "").strip(),
+                     "tickets": [str(tid)],
+                     "actions": ["amend the contract",
+                                 "codic ticket qual-override", "cancel"]},
+                    actor=actor)
+            except Rejection:
+                pass   # a decision for this ticket is already open
+        return out
+
+    def qual_bypass(self, op_id, tid, *, by, reason, count, actor) -> Outcome:
+        """#181: the bounded VISIBLE escape. When the qualification stage
+        itself cannot run (launch failures, provider outage, model
+        unprovisioned) the admission gate must not starve the ticket
+        forever and must not bypass silently: at the guard cap the runner
+        records this event for the current digest, admission proceeds
+        unqualified, and the journal, the projection and `codic doctor`
+        all name the bypass, the failed stage and the count. Bound to the
+        digest: an amendment re-arms the gate."""
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            d = contracts.digest(t.contract)
+            if (t.qual_bypass or {}).get("digest") == d:
+                raise Rejection(f"{tid} is already bypassed for this contract")
+            return ({"by": str(by), "contract_digest": d,
+                     "reason": str(reason)[:2000], "count": int(count)},
+                    {"ticket": str(tid), "bypassed": d[:12]})
+        return self._transact(op_id, "ticket.qual_bypass", str(tid), actor, build)
 
     def qual_override(self, op_id, tid, *, by, reason, actor) -> Outcome:
         """Maintainer override (#179): admit implementation despite the

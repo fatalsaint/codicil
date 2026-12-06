@@ -67,8 +67,18 @@ bound to the digest and dies with the next amendment, like everything else.
 Qualification is also bound to the source revision investigated: commits
 that touch nothing in the ticket's scope do not invalidate it, but a commit
 through the scope does, and the ticket re-queues for revalidation. Blocked
-outcomes re-queue automatically when their condition verifiably clears (the
-conflicting reservation is gone; the blocking dependency is done). Without
+outcome re-queue automatically when their condition verifiably clears (the
+conflicting reservation is gone; the blocking dependency is done). Blocked
+outcomes never consume an attempt and never count toward the #158 loop
+budget - the ticket is held before any claim happens. `contract_correction`
+and `maintainer_decision` additionally OPEN a maintainer decision
+(`qualification:<ticket>`, visible in `codic decisions`) instead of waiting
+silently. And the gate cannot starve a ticket when the architect itself is
+broken: after three consecutive qualification-stage failures on the same
+contract (launch or protocol), the runner records a `ticket.qual_bypass` -
+a bounded, digest-bound, journalled escape - admission proceeds
+unqualified, and `codic doctor` lists the ticket under `qual_bypassed`
+until the route is fixed or the contract amended (issue #181). Without
 an architect configured - or with `required = false` - the stage degrades
 to the old advisory behavior: a plan for anything unscoped, never a gate.
 The plan reaches the implementer as guidance; the contract still wins.

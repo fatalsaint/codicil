@@ -1210,6 +1210,11 @@ def cmd_doctor(f: Codic, a) -> int:
             {"ticket": t.id, "reason": planning.qualification_block(t)}
             for t in eligibility.claimable(st)
             if planning.qualification_block(t)]
+        # #181: tickets admitted WITHOUT qualification because the stage
+        # died - visible, never silent.
+        report["qual_bypassed"] = sorted(
+            t.id for t in st.tickets.values()
+            if (t.qual_bypass or {}).get("digest") == contracts.digest(t.contract))
     print(json.dumps(report, sort_keys=True))
     return 1 if report["projection_drift"] else 0
 
