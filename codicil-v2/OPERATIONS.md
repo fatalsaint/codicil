@@ -643,6 +643,14 @@ is killed after shutdown. If the supervisor dies or its deadline expires, the
 reconciler attempts the configured restoration; only unverifiable restoration
 quarantines the resource.
 
+A drain wait is never silent: a window drain-blocked beyond 60 seconds opens a
+`drain-block:<ticket>` decision naming the resource and its holders (issue
+#177). And a holder cannot outlive its session: reconciliation releases ledger
+holders whose session is gone and whose ticket has moved on - a restart
+between worker start and end used to leave a permanent, invisible block on
+every window draining that resource - while a holder the ticket still assigns
+(live, starting, or lease-bounded) is never swept.
+
 `codic resource resume` on a quarantined resource does not clear the unsafe
 state. It launches `restore` + `health` under a fresh supervisor; the resource
 frees only on a verified result, otherwise it stays quarantined. A drain

@@ -231,6 +231,9 @@ class Runner:
     # Protocol failures (finished without submission after correction) at
     # the same evidence stop re-dispatch for a stage after this many.
     GUARD_CAP = 3
+    # #177: a window drain-blocked longer than this opens a decision -
+    # silent stalls against a leaked holder were the whole debugging cost.
+    DRAIN_BLOCK_NOTICE_SECS = 60
 
     def __init__(self, c: Controller, backend, *, control: str = "", cwd: str = "",
                  max_workers: int = 3, bin_path: str = "", merge_backend=None,
@@ -486,7 +489,9 @@ sys.exit(0 if ok else 1)
         drains = [str(d) for d in (env.get("drains") or [])]
         ok, _why = res_mod.drains_clear(state.resource_ledger, drains)
         if not ok:
+            self._drain_block_note(t.id, _why)
             return False
+        self._drain_block_note(t.id, "")
         for r in resources:
             e = state.resource_ledger.get(r, {})
             phase = e.get("phase", "free")
@@ -676,6 +681,41 @@ sys.exit(0 if ok else 1)
         missing = [f for f in touched
                    if not any(planning.patterns_overlap(f, h) for h in scope)]
         return (producer, missing) if missing else None
+
+    def _drain_block_note(self, tid, why: str) -> None:
+        """#177: a window whose drain dependency never clears must say so.
+        First blocked tick records when it started; beyond the threshold a
+        decision opens (dedup-safe while open) naming the resource and its
+        holders. Clearing the block clears the note."""
+        path = Path(self.c.f.state) / "lifecycle" / "drain_blocks.json"
+        try:
+            notes = json.loads(path.read_text())
+        except (OSError, ValueError):
+            notes = {}
+        key = str(tid)
+        if not why:
+            if notes.pop(key, None) is not None:
+                fs.atomic_write(path, json.dumps(notes, sort_keys=True))
+            return
+        rec = notes.get(key) or {}
+        first = rec.get("first_seen", "")
+        if not first:
+            notes[key] = {"first_seen": _fmt(_parse(now_utc())), "why": why}
+            fs.atomic_write(path, json.dumps(notes, sort_keys=True))
+            return
+        age = (_parse(now_utc()) - _parse(first)).total_seconds()
+        if age >= self.DRAIN_BLOCK_NOTICE_SECS:
+            try:
+                self.c.decision_open(
+                    f"drainblock-{key}-{int(age // 600)}",
+                    {"id": f"drain-block:{key}", "kind": "resource",
+                     "severity": "warning",
+                     "subject": (f"ticket {key} window drain-blocked for "
+                                 f"{int(age)}s"),
+                     "reason": why, "tickets": [key]},
+                    actor=RES)
+            except Rejection:
+                pass   # decision already open for this ticket
 
     def _qual_bypass_record(self, t) -> None:
         """#181: record the bounded escape once per contract digest."""
@@ -2059,7 +2099,9 @@ sys.exit(0 if ok else 1)
                 drains = list(env.get("drains") or cap.resource_drains(name))
                 ok, _why = res_mod.drains_clear(state.resource_ledger, drains)
                 if not ok:
+                    self._drain_block_note(intent.get("ticket"), _why)
                     continue        # non-preemptive: wait for holders to finish
+                self._drain_block_note(intent.get("ticket"), "")
                 hooks = cap.resource_hooks(name)
                 if not (hooks.get("restore") or hooks.get("health")):
                     continue
