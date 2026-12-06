@@ -818,6 +818,7 @@ def apply(state: State, ev: Event) -> State:
             "resources": list(p.get("resources", [])),
             "evidence": p.get("evidence", {}),
             "actions": list(p.get("actions", [])),
+            "blocker": bool(p.get("blocker")),
             "generation": int(p.get("generation", 1)),
             "status": "open", "created_at": at, "opened_at": at,
             "resolved_at": "",

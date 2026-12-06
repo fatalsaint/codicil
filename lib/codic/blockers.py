@@ -45,6 +45,7 @@ def _condition(kind: str, subject: str, severity: str, reason: str,
         "evidence": dict(evidence or {}),
         "actions": acts,
         "action": (acts[0].get("command") or acts[0].get("label", "")) if acts else "",
+        "blocker": True,
         "created_at": "", "generation": 0,
     }
 
@@ -347,7 +348,14 @@ def sync(controller, decisions: list[dict], *, actor) -> list[str]:
         except Rejection:
             continue
     for did, rec in list(state.decisions.items()):
-        if rec.get("status") == "open" and did not in live:
+        # Only blockers-owned decisions auto-resolve when they leave `live`.
+        # Operational decisions opened directly by the reconciler or runner
+        # (drain-block, window-fail, qualification, approver-capacity) are
+        # resolved by their producers when the underlying condition clears -
+        # they are never in `live`, and auto-resolving them here made every
+        # such decision vanish on the next tick (issue #185).
+        if (rec.get("status") == "open" and did not in live
+                and rec.get("blocker")):
             try:
                 controller.decision_resolve(
                     f"decision-resolve-{did}-g{rec.get('generation', 1)}", did,

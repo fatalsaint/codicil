@@ -529,11 +529,20 @@ class Controller:
                      "subject": f"ticket {tid}: architect outcome {o}",
                      "reason": str(reason or "").strip(),
                      "tickets": [str(tid)],
-                     "actions": ["amend the contract",
-                                 "codic ticket qual-override", "cancel"]},
+                    "actions": ["amend the contract",
+                                "codic ticket qual-override", "cancel"]},
                     actor=actor)
             except Rejection:
                 pass   # a decision for this ticket is already open
+        elif not out.deduped:
+            # any other outcome supersedes an open qualification decision
+            try:
+                self.decision_resolve(
+                    f"qdec-res-{tid}-{str(out.result.get('qualified', ''))[:12]}",
+                    f"qualification:{tid}",
+                    resolution=f"re-qualified: {o}", actor=actor)
+            except Rejection:
+                pass
         return out
 
     def qual_bypass(self, op_id, tid, *, by, reason, count, actor) -> Outcome:
@@ -576,7 +585,16 @@ class Controller:
             return ({"by": str(by), "contract_digest": contracts.digest(t.contract),
                      "reason": str(reason).strip()[:2000]},
                     {"ticket": str(tid), "overridden": True})
-        return self._transact(op_id, "ticket.qual_override", str(tid), actor, build)
+        out = self._transact(op_id, "ticket.qual_override", str(tid), actor, build)
+        if not out.deduped:
+            try:
+                self.decision_resolve(
+                    f"qdec-res-{tid}-ov", f"qualification:{tid}",
+                    resolution=(f"maintainer override: "
+                                f"{str(reason).strip()[:200]}"), actor=actor)
+            except Rejection:
+                pass   # no qualification decision was open
+        return out
 
     def model_degraded(self, op_id, tid, *, session, model, requested,
                        effective, actor) -> Outcome:
@@ -1737,6 +1755,7 @@ class Controller:
                 "resources": list(decision.get("resources", [])),
                 "evidence": decision.get("evidence", {}),
                 "actions": list(decision.get("actions", [])),
+                "blocker": bool(decision.get("blocker")),
                 "generation": gen}
             return payload, {"id": did, "generation": gen}
         return self._transact(op_id, "decision.open", None, actor, build)
