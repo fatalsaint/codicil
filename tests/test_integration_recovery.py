@@ -44,6 +44,7 @@ quota = "available"
 family = "c"
 provider = "p"
 cost = "free"
+agent_model = "local/pinned"
 [models.metered]
 family = "m"
 provider = "p"

@@ -202,6 +202,25 @@ class HerdrAgents:
         if a and a.get("pane_id"):
             self._run(["pane", "close", a["pane_id"]], timeout=30)
 
+    def panes_with_cwd(self, prefix: str) -> list[str]:
+        """Pane ids whose cwd starts with prefix.
+
+        A pane can outlive its project directory (the cwd then points at a
+        deleted path) and such a pane carries no reliable agent name, so
+        cwd prefix matching is the only way to find these orphans."""
+        try:
+            data = self._json(["pane", "list",
+                               "--workspace", self.workspace_id() or ""],
+                              timeout=30)
+        except Exception:  # noqa: BLE001 - discovery is best-effort
+            return []
+        return [p.get("pane_id") for p in self._res(data).get("panes", [])
+                if p.get("pane_id")
+                and str(p.get("cwd") or "").startswith(prefix)]
+
+    def close_pane(self, pane: str) -> None:
+        self._json(["pane", "close", pane], timeout=30)
+
 
 class AgentBackend:
     """Backend adapter over native Herdr agents for the runner and reconciler.

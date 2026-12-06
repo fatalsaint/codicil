@@ -254,7 +254,14 @@ def t_write_agent_model_config(tmp):
     assert plain["model"] == "anthropic/claude-x"
     assert plain["agent"]["ship"] == {"model": "anthropic/claude-x"}, plain
     assert plain["default_agent"] == "ship"
-    assert emit("none") is None, "no bound agent model: no config file"
+    # #192 fail closed: an unbound agent model must never launch without a
+    # project pin - that is the silent fallback to the operator's global
+    # (possibly metered) config.
+    try:
+        emit("none")
+        raise AssertionError("no bound agent model must refuse, not skip")
+    except RuntimeError as e:
+        assert "refusing to launch without a project pin" in str(e), e
 
 
 def t_press_enter(tmp):

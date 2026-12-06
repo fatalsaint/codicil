@@ -1004,28 +1004,60 @@ sys.exit(0 if ok else 1)
         """Give the interactive agent its role model via a per-clone config,
         removed before the controller commits."""
         real = self.c.capacity.agent_model(model)
-        if real:
-            # #169 root cause: pin the agent the launcher declares
-            # ([coding_agents.<kind>] default_agent, "build" if unset).
-            # Without a project-level default_agent, an operator's GLOBAL
-            # opencode config wins - a custom default (e.g. an "orchestrator"
-            # whose frontmatter model the fleet never provisioned) started
-            # every interactive session, which died within seconds.
-            kind = self.c.capacity.agent_kind(model)
-            agent = str(self.c.capacity.coding_agent(kind).get(
-                "default_agent") or "build")
-            name, _, variant = real.partition("#")
-            entry: dict = {"model": name}
-            if variant:
-                # The interactive OpenCode TUI ignores the `#variant` suffix
-                # on the top-level model string for some models and silently
-                # records the model default (Sol#high ran medium). The
-                # agent-scoped entry is what the TUI honors; keep the plain
-                # model at top level so headless paths are unaffected.
-                entry["variant"] = variant
-            cfg: dict = {"model": name, "agent": {agent: entry},
-                         "default_agent": agent}
-            (Path(cwd) / "opencode.json").write_text(json.dumps(cfg))
+        if not real:
+            # Fail closed: without the project pin opencode resolves the
+            # operator's GLOBAL config, whose default agent can be a metered
+            # provider the fleet never provisioned (#169, #192). A missing
+            # pin is an infrastructure error, never a silent launch.
+            raise RuntimeError(
+                f"model {model!r} has no agent_model configured; refusing to "
+                "launch without a project pin (would fall back to the "
+                "operator's global model)")
+        # #169 root cause: pin the agent the launcher declares
+        # ([coding_agents.<kind>] default_agent, "build" if unset).
+        # Without a project-level default_agent, an operator's GLOBAL
+        # opencode config wins - a custom default (e.g. an "orchestrator"
+        # whose frontmatter model the fleet never provisioned) started
+        # every interactive session, which died within seconds.
+        kind = self.c.capacity.agent_kind(model)
+        agent = str(self.c.capacity.coding_agent(kind).get(
+            "default_agent") or "build")
+        name, _, variant = real.partition("#")
+        entry: dict = {"model": name}
+        if variant:
+            # The interactive OpenCode TUI ignores the `#variant` suffix
+            # on the top-level model string for some models and silently
+            # records the model default (Sol#high ran medium). The
+            # agent-scoped entry is what the TUI honors; keep the plain
+            # model at top level so headless paths are unaffected.
+            entry["variant"] = variant
+        cfg: dict = {"model": name, "agent": {agent: entry},
+                     "default_agent": agent}
+        (Path(cwd) / "opencode.json").write_text(json.dumps(cfg))
+
+    def _reconcile_scope_sessions(self, scope_tag: str) -> None:
+        """Close leftover panes whose project was this scope clone.
+
+        A pane outliving its clone falls back to the operator's global
+        (possibly metered) model config (#169, #192), so orphaned scope
+        panes are closed BEFORE the directory is deleted, never after.
+        Panes are found by cwd prefix because a pane whose agent herdr
+        cannot classify, or whose project is already gone, carries no
+        reliable agent name."""
+        if self.agents is None:
+            return
+        scope_dir = str(worktree.review_path(self.c.f.repo, scope_tag))
+        for name, rec in (self.agents.list() or {}).items():
+            if str(rec.get("cwd") or "").startswith(scope_dir):
+                try:
+                    self.agents.stop(name)
+                except Exception:  # noqa: BLE001 - best-effort sweep
+                    pass
+        for pane in self.agents.panes_with_cwd(scope_dir):
+            try:
+                self.agents.close_pane(pane)
+            except Exception:  # noqa: BLE001 - best-effort sweep
+                pass
 
     def _schedule_native(self) -> list[str]:
         from . import agent_worker, worktree
@@ -1220,9 +1252,18 @@ sys.exit(0 if ok else 1)
             try:
                 worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 reviewdir = worktree.checkout_at(self.c.f.repo, agent, t.commit)
-                self._write_agent_model(reviewdir, model)
             except Exception:  # noqa: BLE001
                 reviewdir = cwd
+            try:
+                self._write_agent_model(reviewdir, model)
+            except Exception as e:  # noqa: BLE001 - #192: no pin, no launch
+                worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
+                try:
+                    self.c.worker_end(f"wend-{agent}", agent, actor=REV)
+                except Rejection:
+                    pass
+                self._blocked_note("review", t.id, Rejection(str(e)))
+                continue
             diff = ("" if str(t.contract.get("kind", "")) == "validation" else
                     subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
                                    capture_output=True, text=True).stdout)
@@ -1243,7 +1284,10 @@ sys.exit(0 if ok else 1)
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
-                worktree.cleanup(reviewdir)
+                # only ever the agent's own review worktree: reviewdir may
+                # have fallen back to cwd (the operator's checkout), and
+                # deleting THAT destroys the repo (#192 test caught it)
+                worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 try:
                     self.c.worker_end(f"wend-{agent}", agent, actor=REV)
                 except Rejection:
@@ -1304,9 +1348,18 @@ sys.exit(0 if ok else 1)
             try:
                 worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 reviewdir = worktree.checkout_at(self.c.f.repo, agent, t.commit)
-                self._write_agent_model(reviewdir, model)
             except Exception:  # noqa: BLE001
                 reviewdir = cwd
+            try:
+                self._write_agent_model(reviewdir, model)
+            except Exception as e:  # noqa: BLE001 - #192: no pin, no launch
+                worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
+                try:
+                    self.c.worker_end(f"wend-{agent}", agent, actor=APP)
+                except Rejection:
+                    pass
+                self._blocked_note("approve", t.id, Rejection(str(e)))
+                continue
             diff = ("" if str(t.contract.get("kind", "")) == "validation" else
                     subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
                                    capture_output=True, text=True).stdout)
@@ -1324,7 +1377,10 @@ sys.exit(0 if ok else 1)
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
-                worktree.cleanup(reviewdir)
+                # only ever the agent's own review worktree: reviewdir may
+                # have fallen back to cwd (the operator's checkout), and
+                # deleting THAT destroys the repo (#192 test caught it)
+                worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 try:
                     self.c.worker_end(f"wend-{agent}", agent, actor=APP)
                 except Rejection:
@@ -2952,6 +3008,7 @@ sys.exit(0 if ok else 1)
         # bounded (GUARD_CAP), not forever.
         scope_tag = f"scope-{_slug(t.id)}"
         try:
+            self._reconcile_scope_sessions(scope_tag)
             worktree.cleanup(worktree.review_path(self.c.f.repo, scope_tag))
             scope_dir = worktree.checkout_at(self.c.f.repo, scope_tag,
                                              self._head())

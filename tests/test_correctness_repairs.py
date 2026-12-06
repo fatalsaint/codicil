@@ -42,14 +42,17 @@ quota = "available"
 family = "f"
 provider = "p"
 cost = "free"
+agent_model = "local/pinned"
 [models.rev]
 family = "rf"
 provider = "p"
 cost = "free"
+agent_model = "local/pinned"
 [models.app]
 family = "af"
 provider = "p"
 cost = "free"
+agent_model = "local/pinned"
 [roles.implementer]
 models = ["free"]
 [roles.reviewer]
