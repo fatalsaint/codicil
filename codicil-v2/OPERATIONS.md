@@ -651,6 +651,14 @@ between worker start and end used to leave a permanent, invisible block on
 every window draining that resource - while a holder the ticket still assigns
 (live, starting, or lease-bounded) is never swept.
 
+A failing window cannot churn the device either (issue #178): every
+`window_fail` records the failing phase (`pre_exec`, `workload`, `restore` or
+`supervisor`) in the journal, and consecutive failures on a ticket back off
+exponentially (30 s doubling to a 15-minute ceiling) - the dispatcher holds
+the ticket during the backoff and says so in its blocked report. Five
+consecutive failures hold the ticket outright and open a `window-fail:<ticket>`
+maintainer decision; a successful window clears the streak.
+
 `codic resource resume` on a quarantined resource does not clear the unsafe
 state. It launches `restore` + `health` under a fresh supervisor; the resource
 frees only on a verified result, otherwise it stays quarantined. A drain

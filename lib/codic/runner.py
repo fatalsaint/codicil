@@ -829,6 +829,17 @@ sys.exit(0 if ok else 1)
             if qb:
                 self._blocked_note("implement", t.id, Rejection(qb))
                 continue
+            if is_window:
+                # #178: consecutive window failures back off; the note is
+                # written by the reconciler when it records window_fail.
+                wf = self._lc_read("window_fails").get(str(t.id)) or {}
+                nb = str(wf.get("not_before", ""))
+                if nb and _parse(nb) > _parse(now_utc()):
+                    self._blocked_note("implement", t.id, Rejection(
+                        f"window backoff: {wf.get('count', '?')} consecutive "
+                        f"window failures (last phase "
+                        f"{wf.get('phase', '?')}); retry after {nb} (#178)"))
+                    continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
@@ -976,6 +987,17 @@ sys.exit(0 if ok else 1)
             if qb:
                 self._blocked_note("implement", t.id, Rejection(qb))
                 continue
+            if is_window:
+                # #178: consecutive window failures back off; the note is
+                # written by the reconciler when it records window_fail.
+                wf = self._lc_read("window_fails").get(str(t.id)) or {}
+                nb = str(wf.get("not_before", ""))
+                if nb and _parse(nb) > _parse(now_utc()):
+                    self._blocked_note("implement", t.id, Rejection(
+                        f"window backoff: {wf.get('count', '?')} consecutive "
+                        f"window failures (last phase "
+                        f"{wf.get('phase', '?')}); retry after {nb} (#178)"))
+                    continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)

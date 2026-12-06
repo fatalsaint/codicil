@@ -41,6 +41,90 @@ from .intents import Intents
 
 ACTOR = {"role": "controller", "id": "reconcile"}
 
+# #178: consecutive window failures back off exponentially and stop at the
+# cap with a hold + decision. The churn this replaces was unbounded: nine
+# full exclusive-device acquire/fail/restore cycles in ~30 seconds, live.
+WF_CAP = 5
+WF_BASE_SECS = 30
+WF_MAX_SECS = 900
+
+
+def _wf_path(c: Controller) -> Path:
+    d = Path(c.f.state) / "lifecycle"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "window_fails.json"
+
+
+def read_window_fails(c: Controller) -> dict:
+    try:
+        return json.loads(_wf_path(c).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _fail_phase(res: dict) -> str:
+    """Which window phase failed, from the supervisor result: a pre-exec
+    hook, the workload, or restore/health (#178)."""
+    for r in res.get("pre") or []:
+        if r.get("rc"):
+            return "pre_exec"
+    wl = res.get("wl") or {}
+    if wl.get("rc"):
+        return "workload"
+    for r in res.get("restore") or []:
+        if r.get("rc"):
+            return "restore"
+    return "unknown"
+
+
+def _note_window_fail(c: Controller, tid: str, phase: str) -> int:
+    """Record a consecutive window failure: exponential backoff for the
+    dispatcher, and at the cap the ticket is held and a maintainer decision
+    opens - a durable cause (missing pointer, stale payload, absent image)
+    must stop burning the exclusive device."""
+    from . import fs
+    notes = read_window_fails(c)
+    rec = notes.get(tid) or {}
+    count = int(rec.get("count", 0)) + 1
+    delay = min(WF_BASE_SECS * (2 ** (count - 1)), WF_MAX_SECS)
+    notes[tid] = {"count": count, "phase": phase,
+                  "not_before": _fmt(_parse(now_utc())
+                                     + timedelta(seconds=delay)),
+                  "at": now_utc()}
+    fs.atomic_write(_wf_path(c), json.dumps(notes, sort_keys=True))
+    if count >= WF_CAP:
+        try:
+            c.hold(f"wfhold-{tid}-{count}", tid,
+                   reason=(f"{count} consecutive window failures (last "
+                           f"phase {phase}); held to stop exclusive-device "
+                           "churn - fix the cause, then resume (#178)"),
+                   actor=ACTOR)
+        except Rejection:
+            pass
+        try:
+            c.decision_open(
+                f"wfdec-{tid}-{count}",
+                {"id": f"window-fail:{tid}", "kind": "window",
+                 "severity": "warning",
+                 "subject": (f"ticket {tid}: {count} consecutive window "
+                             "failures"),
+                 "reason": (f"last failing phase: {phase}; ticket held to "
+                            "stop exclusive-device churn"),
+                 "tickets": [tid],
+                 "actions": ["fix the window cause",
+                             "codic resume <ticket>"]},
+                actor=ACTOR)
+        except Rejection:
+            pass
+    return count
+
+
+def _clear_window_failures(c: Controller, tid: str) -> None:
+    from . import fs
+    notes = read_window_fails(c)
+    if notes.pop(tid, None) is not None:
+        fs.atomic_write(_wf_path(c), json.dumps(notes, sort_keys=True))
+
 
 def _read_tail(path: str, limit: int = 4000) -> str:
     try:
@@ -84,11 +168,14 @@ def _finish_window(c, supervisor, name: str, e: dict, intent: dict, res: dict) -
             c.window_complete(f"wc-{tid}-{epoch}", tid, worker=worker,
                               lease_epoch=epoch, commit=commit,
                               evidence=_window_evidence(res), actor=ACTOR)
+            _clear_window_failures(c, tid)
         elif res.get("restored"):
+            phase = _fail_phase(res)
             c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker,
                           lease_epoch=epoch,
-                          reason="window workload or pre-exec failed; service restored",
-                          restored=True, actor=ACTOR)
+                          reason=f"window {phase} failed; service restored",
+                          restored=True, actor=ACTOR, phase=phase)
+            _note_window_fail(c, tid, phase)
         else:
             c.resource_quarantine(f"rq-{name}-{epoch}", name,
                                   reason=f"window restore/health failed for {name}",
@@ -96,7 +183,8 @@ def _finish_window(c, supervisor, name: str, e: dict, intent: dict, res: dict) -
             c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker,
                           lease_epoch=epoch,
                           reason="window restore/health failed; resource quarantined",
-                          restored=False, actor=ACTOR)
+                          restored=False, actor=ACTOR, phase="restore")
+            _note_window_fail(c, tid, "restore")
     except Rejection:
         pass
     if sup:
@@ -139,7 +227,8 @@ def _abort_window(c, supervisor, name: str, e: dict, intent: dict, why: str) -> 
             pass
     try:
         c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker, lease_epoch=epoch,
-                      reason=why, restored=False, actor=ACTOR)
+                      reason=why, restored=False, actor=ACTOR, phase="supervisor")
+        _note_window_fail(c, tid, "supervisor")
     except Rejection:
         pass
 
