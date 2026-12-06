@@ -205,12 +205,31 @@ def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
 def _build_review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
                          evidence: str = "") -> str:
     ev = f"\n# Evidence\n{evidence[:8000]}\n" if evidence else ""
+    judge = ""
+    if str(t.get("kind", "")) == "validation":
+        judge = (
+            "# Supervised device window\n"
+            "This ticket is a validation window: it ran EXACTLY ONCE on the "
+            "device under an independent supervisor, and the Evidence below is "
+            "the complete mechanical result - exit codes, captured "
+            "stdout/stderr, and whether service restoration was verified. "
+            "There is no diff because there is no code change to review; the "
+            "RESULT is the submission. You are the judge: the script's exit "
+            "code is data, not a verdict. Accept when the observed outcome "
+            "answers the acceptance question - including when the run 'failed' "
+            "but the acceptance expected that behavior. Reject with concrete "
+            "findings when the environment, the scripts, or the contract must "
+            "change first: your findings are what the next attempt reads, and "
+            "the window will run again only after that repair, exactly once. "
+            "Never accept on an assumed outcome you cannot see in the "
+            "evidence.\n\n")
     return (
         f"{_skill('reviewer')}\n\n"
         f"# Review ticket {tid}: {t.get('title', tid)}\n"
         f"Question: {t.get('question', '')}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Commit under review: {commit}\n\n"
+        f"{judge}"
         f"# Diff\n{diff[:20000]}\n{ev}\n"
         f"# Laws\n{laws}\n\n"
         "Judge against the contract and the diff. End with exactly one line: "
@@ -221,12 +240,22 @@ def _build_review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
 def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
                           evidence: str = "") -> str:
     ev = f"\n# Evidence\n{evidence[:8000]}\n" if evidence else ""
+    judge = ""
+    if str(t.get("kind", "")) == "validation":
+        judge = (
+            "# Supervised device window\n"
+            "This ticket is a validation window that ran exactly once; the "
+            "Evidence is the complete mechanical result and there is no code "
+            "diff. Confirm the reviewer judged the same evidence you are "
+            "reading, and that the outcome answers the acceptance question. "
+            "The exit code is data: judge the outcome, not the rc.\n\n")
     return (
         f"{_skill('approver')}\n\n"
         f"# Approve ticket {tid}: {t.get('title', tid)}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Reviewed commit: {commit}\n"
         f"Review verdict: {json.dumps(t.get('review') or {})}\n\n"
+        f"{judge}"
         f"# Diff\n{diff[:20000]}\n{ev}\n"
         f"# Laws\n{laws}\n\n"
         "Confirm the gate to done is met. End with exactly one line: "

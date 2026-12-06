@@ -180,7 +180,8 @@ def _finish_window(c, supervisor, name: str, e: dict, intent: dict, res: dict) -
             c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker,
                           lease_epoch=epoch,
                           reason=f"window {phase} failed; service restored",
-                          restored=True, actor=ACTOR, phase=phase)
+                          restored=True, actor=ACTOR, phase=phase,
+                          evidence=_window_evidence(res), commit=commit)
             _note_window_fail(c, tid, phase)
         else:
             c.resource_quarantine(f"rq-{name}-{epoch}", name,
@@ -189,7 +190,8 @@ def _finish_window(c, supervisor, name: str, e: dict, intent: dict, res: dict) -
             c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker,
                           lease_epoch=epoch,
                           reason="window restore/health failed; resource quarantined",
-                          restored=False, actor=ACTOR, phase="restore")
+                          restored=False, actor=ACTOR, phase="restore",
+                          evidence=_window_evidence(res), commit=commit)
             _note_window_fail(c, tid, "restore")
     except Rejection:
         pass
@@ -233,7 +235,10 @@ def _abort_window(c, supervisor, name: str, e: dict, intent: dict, why: str) -> 
             pass
     try:
         c.window_fail(f"wf-{tid}-{epoch}", tid, worker=worker, lease_epoch=epoch,
-                      reason=why, restored=False, actor=ACTOR, phase="supervisor")
+                      reason=why, restored=False, actor=ACTOR, phase="supervisor",
+                      evidence=(f"WINDOW ABORTED\n{why}\nsupervisor: {sup}\n"
+                                f"intent env: {env.get('commit', '')}"),
+                      commit=str(env.get("commit") or ""))
         _note_window_fail(c, tid, "supervisor")
     except Rejection:
         pass
@@ -445,6 +450,17 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                 report.setdefault("drains_lifted", []).append(f"{name}:{by}")
         except Rejection:
             pass
+
+    # 3d. a window-fail streak belongs to a ticket that can still run
+    #     windows. Once the ticket is terminal - closed by a verdict,
+    #     cancelled - the streak note and its cap decision are history:
+    #     clear both so the board shows only live conditions.
+    for tid_w in list(read_window_fails(c)):
+        tw = state.get(tid_w)
+        if tw is not None and tw.status not in ("done", "cancelled"):
+            continue
+        _clear_window_failures(c, tid_w)
+        report.setdefault("streaks_cleared", []).append(tid_w)
 
     # 4. reconcile resource hook phases against the supervisor's actual result
     #    and the independent recovery deadline. A hook that reported success
