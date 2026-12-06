@@ -667,6 +667,26 @@ note naming the cause, and nothing is claimed, drained, or counted. Prepare
 the precondition and the ticket dispatches on its own - no maintainer race
 after every resume.
 
+No hold stays silent (issue #185). Three mechanisms close the gaps that made a
+fleet look idle with eligible work and no journal explanation:
+
+- An attempt-loop pause is bound to the contract digest it was earned on.
+  Amending the contract re-opens dispatch on the next tick, as the decision
+  text always promised; before this, an amended ticket stayed paused forever
+  and only `codic attempts clear` could recover it.
+- An approval_ready ticket whose approver model cannot be selected for more
+  than one tick opens an `approver-capacity:<ticket>` decision naming the
+  ticket and the cause (no capacity, or a provider resource unusable); the
+  decision resolves when the approver dispatches.
+- Reconciliation lifts automatic window drains whose ticket no longer holds a
+  lease - a drain whose window finalized without its completion event is a
+  ghost, and a ghost drain silently starves every consumer that depends on
+  the resource. Lifted drains are reported as `drains_lifted`.
+
+Decisions opened by these operational producers are owned by their producers
+and resolved when their own condition clears; `blockers.sync` auto-resolves
+only the decisions it computes itself.
+
 `codic resource resume` on a quarantined resource does not clear the unsafe
 state. It launches `restore` + `health` under a fresh supervisor; the resource
 frees only on a verified result, otherwise it stays quarantined. A drain
