@@ -93,7 +93,10 @@ global default can never hijack the launch (#169). A launch failure is
 journalled as `scope.launch_failed` (visible in `codic status`) and printed -
 a dead architect must never look like an idle tick - and three consecutive
 failures on the same contract pause qualification for that ticket until an
-amendment or `codic attempts clear` re-arms it.
+amendment or `codic attempts clear` re-arms it. A live architect is never cut
+off mid-read either: reconciliation classifies a scope session as busy while
+its ticket's lease epoch is unchanged (the session does not lease the ticket -
+the ticket stays proposed), and only a superseded epoch fences it (#189).
 
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
