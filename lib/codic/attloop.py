@@ -62,6 +62,15 @@ def clear(f, tid: str) -> bool:
     return False
 
 
-def blocked(notes: dict, tid: str) -> dict | None:
+def blocked(notes: dict, tid: str, digest: str = "") -> dict | None:
+    """A pause applies only while the contract digest is unchanged: an
+    amendment re-opens attempts (issue #185 - the decision text promised
+    this, the code did not deliver it, and amended tickets stayed silently
+    paused because the next bump that would reset the count could never
+    happen while dispatch was blocked)."""
     note = notes.get(str(tid)) or {}
-    return note if int(note.get("count") or 0) >= LOOP_LIMIT else None
+    if int(note.get("count") or 0) < LOOP_LIMIT:
+        return None
+    if digest and note.get("digest") and note.get("digest") != digest:
+        return None
+    return note

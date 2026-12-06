@@ -265,9 +265,51 @@ class Runner:
         # swallows a Rejection silently froze the fleet (zero progress, zero
         # output); the blocker now rides the tick report and the run log.
         self._blocked: dict[str, str] = {}
+        # #185: consecutive ticks an approval_ready ticket waited because
+        # no approver model was selectable; >1 opens a decision.
+        self._appr_holds: dict[str, int] = {}
 
     def _blocked_note(self, phase: str, tid, exc: Exception) -> None:
         self._blocked[phase] = f"ticket {tid}: {exc}"
+
+    def _approver_held(self, t) -> None:
+        """#185: an approval_ready ticket with no selectable approver model
+        used to vanish into the `held` list with no journal trace - live
+        case: ticket 64 starved 25 minutes because a stale window drain made
+        the only eligible route's provider unusable. One tick is normal
+        capacity jitter; more than one opens a decision."""
+        n = self._appr_holds[t.id] = self._appr_holds.get(t.id, 0) + 1
+        if n <= 1:
+            return
+        try:
+            self.c.decision_open(
+                f"apprcap-{t.id}-{n}",
+                {"id": f"approver-capacity:{t.id}", "kind": "capacity",
+                 "severity": "warning",
+                 "subject": (f"ticket {t.id}: approval held, no approver "
+                             "model selectable"),
+                 "reason": (f"held {n} consecutive ticks: every "
+                            "approver-capable route lacks capacity or its "
+                            "provider resource is unusable (drained or "
+                            "quarantined)"),
+                 "tickets": [t.id],
+                 "actions": ["codic resource list",
+                             "codic resource resume <resource>",
+                             "free approver-model capacity"]},
+                actor=APP)
+        except Rejection:
+            pass   # decision already open
+
+    def _approver_available(self, t, c8: str) -> None:
+        if self._appr_holds.pop(t.id, None) is None:
+            return
+        try:
+            self.c.decision_resolve(
+                f"apprcap-res-{t.id}-{c8}", f"approver-capacity:{t.id}",
+                resolution="approver capacity available; approval dispatched",
+                actor=APP)
+        except Rejection:
+            pass
 
     def tick(self, *, now: str | None = None) -> dict:
         try:
@@ -719,6 +761,13 @@ sys.exit(0 if ok else 1)
         if not why:
             if notes.pop(key, None) is not None:
                 fs.atomic_write(path, json.dumps(notes, sort_keys=True))
+            try:
+                self.c.decision_resolve(f"drainblock-res-{key}",
+                                        f"drain-block:{key}",
+                                        resolution="the drain block cleared",
+                                        actor=RES)
+            except Rejection:
+                pass   # no decision was open
             return
         rec = notes.get(key) or {}
         first = rec.get("first_seen", "")
@@ -827,7 +876,8 @@ sys.exit(0 if ok else 1)
         cap = self.c.capacity
         ready = eligibility.claimable(state)
         al = attloop.read(self.c.f)
-        ready = [t for t in ready if not attloop.blocked(al, t.id)]
+        ready = [t for t in ready
+                 if not attloop.blocked(al, t.id, contracts.digest(t.contract))]
         if not cap.enabled:
             implementing = sum(1 for r in state.reservations.values()
                                if r.get("kind") == "implement")
@@ -988,7 +1038,7 @@ sys.exit(0 if ok else 1)
         al = attloop.read(self.c.f)
         from .model import LAUNCH_LIMIT   # `model` is reassigned per ticket below
         for t in eligibility.claimable(state):
-            if attloop.blocked(al, t.id):
+            if attloop.blocked(al, t.id, contracts.digest(t.contract)):
                 # #158: repeated non-substantive failures on this exact
                 # contract; claims stay paused until amend (new digest) or
                 # `codic attempts clear`, with a decision naming the reason.
@@ -1239,6 +1289,7 @@ sys.exit(0 if ok else 1)
                     "approve", t.id,
                     Rejection("no approver-capable model has capacity; "
                               "holding the approval"))
+                self._approver_held(t)
                 continue
             try:
                 self.c.worker_start(f"wstart-{agent}", agent, role="approver",
@@ -1283,6 +1334,7 @@ sys.exit(0 if ok else 1)
                                 session=agent, cmd=[], cwd=str(reviewdir),
                                 env={"model": model, "commit": t.commit},
                                 lease_epoch=t.lease_epoch)
+            self._approver_available(t, c8)
             launched.append(t.id)
         return launched
 
@@ -2327,6 +2379,7 @@ sys.exit(0 if ok else 1)
                     "approve", t.id,
                     Rejection("no approver-capable model has capacity; "
                               "holding the approval"))
+                self._approver_held(t)
                 continue
             try:
                 self.c.worker_start(f"wstart-{session}", session, role="approver",
@@ -2343,6 +2396,7 @@ sys.exit(0 if ok else 1)
             self.intents.record(f"approve-{t.id}-{c8}", kind="approve", ticket=t.id,
                                 session=session, cmd=cmd, cwd=self.cwd, env=env)
             if self._launch(session, cmd, env):
+                self._approver_available(t, c8)
                 launched.append(t.id)
         self._held_approvals = held
         return launched

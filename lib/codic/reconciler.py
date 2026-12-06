@@ -124,6 +124,12 @@ def _clear_window_failures(c: Controller, tid: str) -> None:
     notes = read_window_fails(c)
     if notes.pop(tid, None) is not None:
         fs.atomic_write(_wf_path(c), json.dumps(notes, sort_keys=True))
+    try:
+        c.decision_resolve(f"wfdec-res-{tid}", f"window-fail:{tid}",
+                           resolution="a validation window succeeded",
+                           actor=ACTOR)
+    except Rejection:
+        pass   # no cap decision was open
 
 
 def _read_tail(path: str, limit: int = 4000) -> str:
@@ -397,6 +403,29 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                         f"{name}:{holder}")
             except Rejection:
                 pass
+
+    # 3c. #185: lift automatic window drains whose window has finalized. A
+    #     window drain is marked with the claiming ticket and lifted by that
+    #     window's completion/failure; when those events are refused (fence
+    #     mismatch after a restart) the flag survives - live case: gufo
+    #     stayed `drained` from window '45' long finished, so resource_usable
+    #     refused the local provider and approvals silently starved for
+    #     25 minutes. The proof of finalization is the lease: an active
+    #     window holds its ticket's lease; a drained-by ticket with no lease
+    #     has no window. Manual drains (drain_auto false) are untouched.
+    for name, e in list(state.resource_ledger.items()):
+        if not (e.get("drained") and e.get("drain_auto")):
+            continue
+        by = str(e.get("drain_by") or "")
+        t = state.get(by) if by else None
+        if t is None or t.leased_to:
+            continue
+        try:
+            out = c.resource_resume(f"drain-sweep-{name}-{by}", name, actor=ACTOR)
+            if not out.deduped:
+                report.setdefault("drains_lifted", []).append(f"{name}:{by}")
+        except Rejection:
+            pass
 
     # 4. reconcile resource hook phases against the supervisor's actual result
     #    and the independent recovery deadline. A hook that reported success
