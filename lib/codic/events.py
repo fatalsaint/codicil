@@ -42,7 +42,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.window_complete": {"worker": True, "lease_epoch": True, "commit": True,
                                "evidence": True, "drains": False},
     "ticket.window_fail": {"worker": True, "lease_epoch": True, "reason": True,
-                           "restored": True, "drains": False},
+                           "restored": True, "drains": False, "phase": False},
     "ticket.acceptance_evidence": {"worker": True, "lease_epoch": True,
                                    "commit": True, "evidence": True, "ok": True,
                                    "restored": False, "drains": False},

@@ -909,9 +909,11 @@ class Controller:
         return self._transact(op_id, "ticket.window_complete", str(tid), actor, build)
 
     def window_fail(self, op_id, tid, *, worker, lease_epoch, reason, restored,
-                    actor) -> Outcome:
+                    actor, phase="") -> Outcome:
         """A validation window failed. If restoration was verified the drains
-        are lifted; otherwise the resource stays fenced for quarantine."""
+        are lifted; otherwise the resource stays fenced for quarantine.
+        `phase` (#178) names the failing stage - pre_exec | workload |
+        restore | supervisor - so the cause is visible in the journal."""
         def build(state: model.State):
             t = self._fence(state, tid, worker, lease_epoch)
             if str(t.contract.get("kind", "")) != "validation":
@@ -919,7 +921,8 @@ class Controller:
             drains = [d for r in t.resources
                       for d in self.capacity.resource_drains(r) if d not in t.resources]
             payload = {"worker": worker, "lease_epoch": int(lease_epoch),
-                       "reason": reason, "restored": bool(restored), "drains": drains}
+                       "reason": reason, "restored": bool(restored), "drains": drains,
+                       "phase": str(phase or "")}
             return payload, {"ticket": str(tid), "status": "proposed",
                              "lease_epoch": t.lease_epoch + 1,
                              "drains_resumed": drains if restored else []}

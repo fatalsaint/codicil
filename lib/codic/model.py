@@ -707,7 +707,9 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
         t.repairs += 1
-        t.findings = list(t.findings) + [{"window_failure": p["reason"], "at": at}]
+        t.findings = list(t.findings) + [{"window_failure": p["reason"],
+                                          "phase": str(p.get("phase", "")),
+                                          "at": at}]
         t.lease_epoch += 1
         t.review = {}
         t.leased_to = None
