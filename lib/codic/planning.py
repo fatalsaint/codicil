@@ -137,3 +137,54 @@ def holder_note(state, tid) -> str:
     if t.held:
         return " [held: it cannot progress while held - release the hold or cancel it to free its scope]"
     return ""
+
+
+# #179: the architect's explicit qualification outcomes. A ticket is
+# implementation-eligible only under qualified/self_sufficient (or a
+# maintainer override); every other outcome is a visible, named block.
+QUAL_OUTCOMES = ("qualified", "self_sufficient", "blocked_dependency",
+                 "blocked_reservation", "research_required",
+                 "contract_correction", "maintainer_decision")
+QUAL_ELIGIBLE = ("qualified", "self_sufficient")
+
+
+def qualification_block(t) -> str:
+    """'' when the ticket may be admitted to implementation; otherwise the
+    reason it may not (#179). Digest-bound: an amendment invalidates the
+    qualification automatically. Source-revision freshness is a runner
+    concern (it owns git); this is the deterministic state-only check."""
+    from . import contracts
+    d = contracts.digest(t.contract)
+    ov = getattr(t, "qual_override", None) or {}
+    if ov and ov.get("digest") == d:
+        return ""
+    q = getattr(t, "qualification", None) or {}
+    if not q:
+        return ("no architectural qualification for this contract "
+                "(architect qualification, or a maintainer override, is "
+                "required before implementation)")
+    if q.get("digest") != d:
+        return ("architect qualification is stale: the contract was amended "
+                f"after it was written ({str(q.get('digest', ''))[:12]} -> "
+                f"{d[:12]})")
+    o = str(q.get("outcome", ""))
+    if o in QUAL_ELIGIBLE:
+        return ""
+    why = str(q.get("reason", "")).strip()
+    return (f"architect outcome {o!r}"
+            + (f": {why}" if why else " (not implementation-eligible)"))
+
+
+def qual_requalify(state, t) -> bool:
+    """True when a blocked qualification outcome's blocking condition has
+    verifiably cleared, so the architect should look again (#179). Only the
+    two mechanically re-checkable blocks qualify; the rest wait for an
+    amendment, a new digest, or a maintainer action."""
+    q = getattr(t, "qualification", None) or {}
+    o = str(q.get("outcome", ""))
+    if o == "blocked_reservation":
+        return reservation_conflict(state, model.effective_scope(t),
+                                    exclude=t.id) is None
+    if o in ("blocked_dependency", "research_required"):
+        return model.deps_done(state, t)
+    return False

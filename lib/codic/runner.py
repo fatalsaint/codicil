@@ -244,6 +244,10 @@ class Runner:
         self.bin = bin_path or str(Path(__file__).resolve().parents[2] / "bin" / "codic")
         self.merge = merge_backend or MockMergeBackend(c.f.sessions_dir / "refs")
         self.sup = supervisor or Supervisor(c.f.state / "supervisors")
+        # #179: (rev, head) -> changed paths; a pair of shas is immutable,
+        # so this cache is correct across ticks and bounded by the number
+        # of distinct qualification revisions.
+        self._qual_diff_cache: dict = {}
         self.target = c.capacity.integration_branch
         # Real vs simulated execution is decided by the backend, never guessed
         # per worker: herdr panes run real agents; the mock backend runs mocks.
@@ -673,6 +677,47 @@ sys.exit(0 if ok else 1)
                    if not any(planning.patterns_overlap(f, h) for h in scope)]
         return (producer, missing) if missing else None
 
+    def _qual_source_moved(self, rev: str, head: str, t) -> bool:
+        """#179: did the source move through files this ticket's scope
+        touches between qualification and now? Unrelated commits must NOT
+        force requalification; interface-relevant ones must. Unverifiable
+        (unknown rev, git failure) counts as moved: revalidate."""
+        key = (rev, head)
+        cache = self._qual_diff_cache
+        if key not in cache:
+            try:
+                r = subprocess.run(
+                    ["git", "-C", str(self.c.f.repo), "diff", "--name-only",
+                     f"{rev}..{head}"],
+                    capture_output=True, text=True, timeout=15)
+                cache[key] = None if r.returncode != 0 else [
+                    ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            except (OSError, subprocess.SubprocessError):
+                cache[key] = None
+        changed = cache[key]
+        if changed is None:
+            return True
+        return any(planning.patterns_overlap(c, h)
+                   for c in changed for h in model.effective_scope(t))
+
+    def _qual_block(self, t, state) -> str:
+        """#179: why this ticket must not be dispatched yet, or ''. The
+        deterministic digest/override/outcome check plus the runner-only
+        source-revision freshness check (the controller owns no git)."""
+        if not self.c.capacity.qualification_enforced:
+            return ""
+        why = planning.qualification_block(t)
+        if why:
+            return why
+        q = t.qualification or {}
+        rev = str(q.get("revision", ""))
+        head = self._head()
+        if rev and head and rev != head and self._qual_source_moved(rev, head, t):
+            return (f"source moved since qualification ({rev[:12]} -> "
+                    f"{head[:12]}) through files in this ticket's scope: "
+                    "revalidation required (#179)")
+        return ""
+
     def _schedule(self) -> list[str]:
         if self.execution == "real" and self.agents is not None:
             return self._schedule_native()
@@ -702,6 +747,10 @@ sys.exit(0 if ok else 1)
                     f"contract scope diverges from producer commit "
                     f"{div[0][:12]}: it touches {', '.join(div[1][:6])}; "
                     "amend the file list before dispatch (#175)"))
+                continue
+            qb = self._qual_block(t, state)
+            if qb:
+                self._blocked_note("implement", t.id, Rejection(qb))
                 continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
@@ -845,6 +894,10 @@ sys.exit(0 if ok else 1)
                     f"contract scope diverges from producer commit "
                     f"{div[0][:12]}: it touches {', '.join(div[1][:6])}; "
                     "amend the file list before dispatch (#175)"))
+                continue
+            qb = self._qual_block(t, state)
+            if qb:
+                self._blocked_note("implement", t.id, Rejection(qb))
                 continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
@@ -1937,9 +1990,11 @@ sys.exit(0 if ok else 1)
                     f"--role integrator --op accept-{tid}-{epoch}")
         if kind == "scope":
             d12 = contracts.digest(t.contract)[:12]
-            return (f"{py} {binp} --codic {root} ticket scope {tid} "
-                    f"--by {name} --guidance \"<implementation plan>\" "
-                    f"--contract {d12} --op sc-{tid}-{d12}")
+            return (f"{py} {binp} --codic {root} ticket qualify {tid} "
+                    f"--by {name} --outcome qualified|self_sufficient "
+                    f"--guidance-file <path-to-plan-file> "
+                    f"--source-revision {self._head()} "
+                    f"--contract {d12} --op q-{tid}-{d12}")
         return ""
 
     # -- resources: acquire, deferred launch, restore, release ------------
@@ -2617,15 +2672,18 @@ sys.exit(0 if ok else 1)
             return ""
 
     def _scope_tickets(self) -> list[str]:
-        """Opportunistic architect scoping (issue #162): the lowest-priority
-        dispatch of the tick, run after implementation, review, approval,
-        acceptance and integration have all taken their slots. One ticket per
-        run; the session ends when the ticket is scoped; it only ever fills
-        capacity nothing else claimed. Scoping is enrichment, never a gate:
-        an unscoped ticket stays immediately claimable, and an implementer
-        that wins the race loses nothing. Enabled only when [roles.architect]
-        names models; bounded by the ordinary stage guard, and a ticket whose
-        scoping keeps failing simply proceeds on its generic contract."""
+        """Opportunistic architect QUALIFICATION (#179, was #162): the
+        lowest-priority dispatch of the tick, run after implementation,
+        review, approval, acceptance and integration have all taken their
+        slots - so when implementation-ready work is exhausted, the idle
+        seat goes to replenishing the qualified queue. One ticket per run;
+        an active architect is never preempted. When the project enforces
+        qualification (architect configured and [qualification] required),
+        the stage targets tickets lacking a valid qualification for their
+        current contract: none, stale digest, a blocked outcome whose
+        condition has verifiably cleared, or a source revision that moved
+        through the ticket's scope. Without enforcement it degrades to the
+        old advisory behavior: scope anything unscoped."""
         if self.execution != "real" or self.agents is None:
             return []
         cap = self.c.capacity
@@ -2635,13 +2693,32 @@ sys.exit(0 if ok else 1)
         for _n, it in self.intents.by_session().items():
             if it.get("kind") == "scope":
                 return []           # one ticket at a time
-        cands = [t for t in state.tickets.values()
-                 if t.status == "proposed" and not t.held and not t.leased_to
-                 and t.scoped_digest != contracts.digest(t.contract)
-                 and str(t.contract.get("kind", "")) not in
-                 ("acceptance", "validation")
-                 and not self._stage_guarded("scope", t)
-                 and not self._scope_blocked(t)]
+        enforced = cap.qualification_enforced
+        head = self._head() if enforced else ""
+        cands = []
+        for t in state.tickets.values():
+            if t.status != "proposed" or t.held or t.leased_to:
+                continue
+            if str(t.contract.get("kind", "")) in ("acceptance", "validation"):
+                continue
+            if self._stage_guarded("scope", t) or self._scope_blocked(t):
+                continue
+            d = contracts.digest(t.contract)
+            if not enforced:
+                if t.scoped_digest != d:
+                    cands.append(t)
+                continue
+            q = t.qualification or {}
+            if not q or q.get("digest") != d:
+                cands.append(t)
+                continue
+            if planning.qual_requalify(state, t):
+                cands.append(t)     # blocked outcome whose blocker cleared
+                continue
+            rev = str(q.get("revision", ""))
+            if (planning.qualification_block(t) == "" and rev and head
+                    and rev != head and self._qual_source_moved(rev, head, t)):
+                cands.append(t)     # interfaces moved: revalidate (#179)
         if not cands:
             return []
         t = eligibility.priority_order(state, cands)[0]

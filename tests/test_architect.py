@@ -63,6 +63,8 @@ timeout_secs = 30
 CAP = _BASE + """
 [roles.architect]
 models = ["arc"]
+[qualification]
+required = false
 """
 CAP_OFF = _BASE.replace('quota = "available"', 'quota = "available"', 1)
 CAP_UNUSABLE = _BASE.replace("available = true", "available = false")
@@ -367,7 +369,8 @@ def t_scoped_retires_without_nudge(tmp):
     d12 = contracts.digest(t.contract)[:12]
     # the agent runs exactly the command the prompt carried
     cmd = r._submission_command("scope", t, name="arch-a", epoch=t.lease_epoch)
-    assert f"--contract {d12}" in cmd and f"--op sc-A-{d12}" in cmd, cmd
+    assert f"--contract {d12}" in cmd and f"--op q-A-{d12}" in cmd, cmd
+    assert "ticket qualify" in cmd and "--source-revision" in cmd, cmd
     c.ticket_scope(f"sc-A-{d12}", "A", by="arch-a", guidance="the plan",
                    contract=d12, actor={"role": "architect", "id": "arch-a"})
     ag.statuses["arch-a"] = "idle"
@@ -385,7 +388,7 @@ def t_idle_without_scope_gets_correction_then_fences(tmp):
     r._lc_write("arch-a", {"idle_since": past()})
     acts = r._finalize_agents()
     nudges = [p for p in ag.prompts if "without recording" in p[1]]
-    assert len(nudges) == 1 and "ticket scope A --by arch-a" in nudges[0][1], \
+    assert len(nudges) == 1 and "ticket qualify A --by arch-a" in nudges[0][1], \
         ag.prompts
     # the correction expires: protocol failure, bounded
     r._lc_write("arch-a", {"idle_since": past(), "nudged_at": past()})
@@ -412,10 +415,10 @@ def t_implementer_prompt_renders_guidance(tmp):
     t = {"title": "x", "role": "implementer", "files": ["a.py"]}
     text = implement_prompt("T1", t, "",
                             guidance="1. open a.py\n2. change f()\n")
-    assert "# Implementation plan" in text
+    assert "# Architect qualification report" in text
     assert "2. change f()" in text
     assert "the contract wins" in text
-    assert "# Implementation plan" not in implement_prompt("T1", t, "")
+    assert "# Architect qualification report" not in implement_prompt("T1", t, "")
     sp = architect_scope_prompt("T1", {"title": "x", "question": "Q?",
                                        "acceptance": "ok", "files": ["a.py"],
                                        "deps": []}, "", "SCOPE_CMD")

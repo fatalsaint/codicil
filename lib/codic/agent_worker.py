@@ -653,9 +653,10 @@ def corrective_prompt(tid: str, t: dict, laws: str,
 
 def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str,
                            checkout: str = "") -> str:
-    """One ticket, one short architect run, then the session ends (#162).
-    The session starts in a scratch directory carrying only its agent
-    configuration (#169); `checkout` names the absolute path to explore."""
+    """One ticket, one architect QUALIFICATION run, then the session ends
+    (#179, was #162). The session starts in a scratch directory carrying
+    only its agent configuration; `checkout` names the absolute path to
+    explore."""
     files = ", ".join(t.get("files", [])) or "(none declared)"
     deps = ", ".join(str(d) for d in (t.get("deps") or [])) or "(nothing)"
     where = (f"\nThe project checkout to explore is `{checkout}` (your "
@@ -664,7 +665,7 @@ def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str,
     return (
         f"{_skill('architect')}\n\n"
         f"{laws}\n\n"
-        f"# Ticket to scope: {tid}: {t.get('title', tid)}\n"
+        f"# Ticket to qualify: {tid}: {t.get('title', tid)}\n"
         f"Question: {t.get('question', '')}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Declared write scope: {files}\n"
@@ -673,28 +674,68 @@ def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str,
         "# Task\n"
         "You operate strictly READ-ONLY in the checkout: do not create, edit "
         "or delete any file, do not run git write commands, and do not run "
-        "any `codic` mutation except the single scope command below. Explore "
-        "the codebase and write the implementation plan the next engineer "
-        "needs: which files and functions to read first, the concrete change "
-        "steps, the interfaces and invariants to respect, the risks, and "
-        "exactly how to verify each acceptance criterion. Do not rewrite the "
-        "contract; if you believe it is defective (unsatisfiable, wrong "
-        "scope, wrong split), say so at the TOP of the plan and recommend "
-        "the fix - the plan stays advice.\n\n"
-        "When your plan is ready, record it by running exactly this command, "
-        "replacing only the guidance text with your plan (readable prose, "
-        f"under ~2000 words), then stop:\n{scope_cmd}\n\n"
-        "If the ticket truly needs no plan beyond its own text, run the same "
-        "command with the guidance text set to: no refinements needed")
+        "any `codic` mutation except the single qualification command below "
+        "(plus `codic propose` / `codic ticket amend` ONLY as listed under "
+        "Proposals). Investigate the actual repository - and any reference "
+        "implementations the ticket names - proportionally to its complexity, "
+        "then QUALIFY the ticket for implementation. Your report must cover, "
+        "in order:\n"
+        "1. Relevant source files, functions and interfaces (read them, cite "
+        "paths).\n"
+        "2. Existing mechanisms that can be reused instead of new code.\n"
+        "3. Concrete technical implementation direction.\n"
+        "4. The COMPLETE initial write scope: every file the implementation "
+        "will need to touch. Missing entries here cause write-scope failures "
+        "later; check what a similar past commit touched with "
+        "`git show --name-only`.\n"
+        "5. Write reservations that already conflict (run "
+        "`codic scope show <other> --check <path>` style checks where useful; "
+        "read-only).\n"
+        "6. Required dependencies and prerequisites (other tickets that must "
+        "finish first).\n"
+        "7. Applicable integration gates.\n"
+        "8. Whether each acceptance criterion is actually checkable, and how.\n"
+        "9. Required execution resources and environments (device, GPU, "
+        "services) - and whether validation can happen BEFORE the ticket "
+        "completes.\n"
+        "10. Architectural invariants to respect and engineering risks.\n\n"
+        "The ticket's question and acceptance are authoritative: you refine "
+        "HOW, never silently weaken WHAT.\n\n"
+        "# Outcome\n"
+        "Pick exactly one outcome:\n"
+        "- qualified: implementable as written; your report is the plan.\n"
+        "- self_sufficient: the ticket text alone is enough; no plan needed "
+        "beyond it (say so briefly - do not pad).\n"
+        "- blocked_dependency: needs another ticket to exist or finish first.\n"
+        "- blocked_reservation: files it needs are reserved by an open "
+        "ticket; name them and the holder.\n"
+        "- research_required: unknowns must be researched first; say what.\n"
+        "- contract_correction_required: the contract is defective "
+        "(unsatisfiable, wrong scope, wrong split); say exactly what to amend.\n"
+        "- maintainer_decision: a product/authority call is needed; say which.\n"
+        "Any blocked outcome is NOT implementation-eligible and must carry a "
+        "reason naming what would unblock it.\n\n"
+        "# Proposals\n"
+        "You may fix what you found through the existing commands, subject to "
+        "standing authority (out-of-authority changes are refused - record "
+        "the block instead): `codic propose` to add research/prerequisite "
+        "tickets or amend deps/scope of existing tickets, `codic ticket amend "
+        "<id> --file <path>` to widen scope (it unions; never drops). Only "
+        "propose what the investigation proves necessary.\n\n"
+        "# Submit\n"
+        "Write your report to a file in your working directory, then record "
+        "the qualification by running exactly this command, filling the "
+        "outcome word, the guidance file path, and (for blocked outcomes) "
+        f"the reason, then stop:\n{scope_cmd}\n")
 
 
 def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
                      scope_cmd: str = "", gates=None, guidance: str = "") -> str:
     tail = ""
     if guidance.strip():
-        tail += ("\n\n# Implementation plan (advisory, written by the project "
+        tail += ("\n\n# Architect qualification report (written by the project "
                  "architect for this contract)\n" + guidance.strip()[:12000]
-                 + "\nThis plan is advice, not the contract: if it conflicts "
+                 + "\nThis report is guidance, not the contract: if it conflicts "
                    "with the question, acceptance or write scope above, the "
                    "contract wins.")
     tail += gates_obligation(gates)

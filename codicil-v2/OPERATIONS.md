@@ -40,13 +40,40 @@ the validated transitions. Every mutation takes an `--op-id`; reusing an
 op-id retries the same intent without double-applying.
 
 With `[roles.architect]` configured, the runner also runs an opportunistic
-scoping stage: whenever a tick would otherwise idle a slot, a short-lived
-architect session explores the checkout read-only and records an
-implementation plan for one proposed ticket (`codic ticket scope`). The plan
-is advice attached to the ticket — the implementer prompt carries it, the
-contract still wins — bound to the contract digest, so an amendment re-opens
-the ticket for scoping. It never blocks claiming, never touches verdicts, and
-is skipped entirely when no architect models are configured. A scope session
+qualification stage (issue #179): whenever a tick would otherwise idle a
+slot, a short-lived architect session investigates the checkout read-only -
+proportionally to the ticket's complexity - and records an explicit
+QUALIFICATION for one proposed ticket (`codic ticket qualify`). The report
+covers the files/functions/interfaces that matter, mechanisms to reuse, the
+implementation direction, the COMPLETE initial write scope, conflicting
+reservations, dependencies, integration gates, acceptance feasibility,
+required resources/environments, and the invariants and risks. The outcome
+is one of `qualified`, `self_sufficient`, `blocked_dependency`,
+`blocked_reservation`, `research_required`, `contract_correction`,
+`maintainer_decision`; a blocked outcome must name what would unblock it.
+The architect may fix what it finds through the existing `codic propose` /
+`codic ticket amend` paths, under the same standing-authority rules as
+everyone else.
+
+**Admission gate.** While an architect is configured and the project has not
+set `[qualification] required = false` in `capacity.toml`, a ticket is not
+implementation-claimable without a valid qualification for its CURRENT
+contract digest: `claim` refuses, `claim --next` skips it, `codic run`
+prints the block in its `blocked` report, and `codic doctor` lists every
+ticket waiting under `unqualified`. Only `qualified` and `self_sufficient`
+admit. A maintainer can override a block for one contract revision
+(`codic ticket qual-override <id> --by NAME --reason ...`); the override is
+bound to the digest and dies with the next amendment, like everything else.
+Qualification is also bound to the source revision investigated: commits
+that touch nothing in the ticket's scope do not invalidate it, but a commit
+through the scope does, and the ticket re-queues for revalidation. Blocked
+outcomes re-queue automatically when their condition verifiably clears (the
+conflicting reservation is gone; the blocking dependency is done). Without
+an architect configured - or with `required = false` - the stage degrades
+to the old advisory behavior: a plan for anything unscoped, never a gate.
+The plan reaches the implementer as guidance; the contract still wins.
+
+A qualification session
 starts in a fresh isolated clone of the repository (`.codic/state/reviews/`,
 removed when the session retires) — the operator checkout is an agent project
 pinned to whatever it first used, and a shared directory makes an interactive
@@ -55,7 +82,7 @@ declared `default_agent` alongside the role model, so an operator-level
 global default can never hijack the launch (#169). A launch failure is
 journalled as `scope.launch_failed` (visible in `codic status`) and printed -
 a dead architect must never look like an idle tick - and three consecutive
-failures on the same contract pause scoping for that ticket until an
+failures on the same contract pause qualification for that ticket until an
 amendment or `codic attempts clear` re-arms it.
 
 ```
@@ -79,6 +106,12 @@ codic ticket profile 1 deep               # execution profile (capability tier)
 codic ticket amend 1 --priority high      # prospective; active work is not preempted
 codic ticket amend 1 --profile deep       # prospective; supersedes escalation
 codic ticket amend 1 --accept "new scope" # invalidates bound verdicts
+codic ticket qualify 1 --by arch-1 --outcome qualified \
+     --guidance-file plan.md --source-revision SHA --contract 3f2a81c04d55
+                                          # the admission gate (#179); blocked
+                                          # outcomes require --reason
+codic ticket qual-override 1 --by ops --reason "accepted risk"
+                                          # maintainer-only, digest-bound
 ```
 `--file` ADDS to the declared scope (issue #175): an amendment naming new
 paths never silently drops the prior list - a rev that lost a file fenced

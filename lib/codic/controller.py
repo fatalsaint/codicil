@@ -211,6 +211,18 @@ class Controller:
                 raise Rejection(f"ticket {tid} blocked on {', '.join(map(str, missing))}")
             if t.status != "proposed":
                 raise Rejection(f"ticket {tid} is {t.status}, not claimable")
+            # #179: implementation admission requires a valid architectural
+            # qualification for the CURRENT contract digest (or a maintainer
+            # override), whenever the project has an architect and has not
+            # disabled the requirement. The runner additionally checks
+            # source-revision freshness before dispatch.
+            if self.capacity.qualification_enforced:
+                qwhy = planning.qualification_block(t)
+                if qwhy:
+                    raise Rejection(
+                        f"ticket {tid} is not implementation-eligible: {qwhy} "
+                        "(codic ticket qualify <id> --outcome ..., maintainer "
+                        "qual-override, or [qualification] required = false)")
             cap = laws.max_attempts(laws.load(self.f.laws_dir))
             if cap is not None and t.repairs >= cap:
                 raise Rejection(
@@ -452,6 +464,78 @@ class Controller:
             return payload, {"ticket": str(tid), "scoped": d[:12],
                              "guidance": payload.get("guidance", "")}
         return self._transact(op_id, "ticket.scoped", str(tid), actor, build)
+
+    def ticket_qualify(self, op_id, tid, *, by, outcome, guidance=None,
+                       reason=None, contract=None, source_revision=None,
+                       actor) -> Outcome:
+        """Record the architect's QUALIFICATION of a ticket (#179): an
+        explicit outcome bound to the contract digest and the source
+        revision investigated. Unlike ticket_scope (advisory enrichment,
+        kept for compatibility), this is the admission gate when the
+        project enforces qualification: only qualified/self_sufficient
+        admit; every other outcome is a named block a maintainer can see.
+        Structured proposals (deps, scope, research tickets) travel via
+        the existing propose/amend paths under their own authority rules -
+        qualification records the verdict, not side effects."""
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            if t.status != "proposed":
+                raise Rejection(f"{tid} is {t.status}; qualification applies "
+                                f"only to unclaimed proposed work")
+            if t.leased_to:
+                raise Rejection(f"{tid} is leased to {t.leased_to}; "
+                                f"qualification waits for the claim to end")
+            if str(t.contract.get("kind", "")) in ("acceptance", "validation"):
+                raise Rejection(f"{tid} is a {t.contract.get('kind')} ticket; "
+                                f"it is mechanical, not qualified")
+            o = str(outcome).strip()
+            if o not in planning.QUAL_OUTCOMES:
+                raise Rejection(f"unknown qualification outcome {o!r}; "
+                                f"expected one of {list(planning.QUAL_OUTCOMES)}")
+            d = contracts.digest(t.contract)
+            if contract and not d.startswith(str(contract)):
+                raise Rejection(f"contract changed under the architect: asked "
+                                f"{contract!r}, current is {d[:12]}; qualify "
+                                f"against the current revision")
+            if o not in planning.QUAL_ELIGIBLE and not str(reason or "").strip():
+                raise Rejection(f"outcome {o!r} must carry --reason: the block "
+                                f"has to name what would unblock it")
+            payload = {"by": str(by), "contract_digest": d, "outcome": o}
+            if str(reason or "").strip():
+                payload["reason"] = str(reason).strip()[:2000]
+            if source_revision:
+                payload["source_revision"] = str(source_revision)
+            if guidance is not None and str(guidance).strip():
+                payload["guidance"] = evstore.store(
+                    self.f.evidence_dir,
+                    str(guidance).strip()[:20000] + "\n")
+            return payload, {"ticket": str(tid), "outcome": o,
+                             "qualified": d[:12],
+                             "guidance": payload.get("guidance", "")}
+        return self._transact(op_id, "ticket.qualified", str(tid), actor, build)
+
+    def qual_override(self, op_id, tid, *, by, reason, actor) -> Outcome:
+        """Maintainer override (#179): admit implementation despite the
+        architect's block (or absence). Bound to the current contract
+        digest - an amendment invalidates it like everything else."""
+        def build(state: model.State):
+            if actor.get("role") != "maintainer":
+                raise Rejection("only a maintainer can override architectural "
+                                "qualification")
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            if t.status not in ("proposed",):
+                raise Rejection(f"{tid} is {t.status}; overrides apply to "
+                                f"proposed work")
+            if not str(reason or "").strip():
+                raise Rejection("an override must carry a reason")
+            return ({"by": str(by), "contract_digest": contracts.digest(t.contract),
+                     "reason": str(reason).strip()[:2000]},
+                    {"ticket": str(tid), "overridden": True})
+        return self._transact(op_id, "ticket.qual_override", str(tid), actor, build)
 
     def model_degraded(self, op_id, tid, *, session, model, requested,
                        effective, actor) -> Outcome:

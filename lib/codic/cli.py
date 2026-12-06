@@ -84,6 +84,26 @@ def cmd_ticket_scope(f: Codic, a) -> int:
                                 actor={"role": "architect", "id": str(a.by)}))
 
 
+def cmd_ticket_qualify(f: Codic, a) -> int:
+    c = Controller(f)
+    g = getattr(a, "guidance", "") or ""
+    if getattr(a, "guidance_file", ""):
+        g = Path(a.guidance_file).read_text(errors="replace")
+    return _emit(c.ticket_qualify(_op(a), a.id, by=a.by, outcome=a.outcome,
+                                  guidance=(g or None),
+                                  reason=(getattr(a, "reason", "") or None),
+                                  contract=(getattr(a, "contract", "") or None),
+                                  source_revision=(getattr(a, "source_revision", "")
+                                                   or None),
+                                  actor={"role": "architect", "id": str(a.by)}))
+
+
+def cmd_ticket_qual_override(f: Codic, a) -> int:
+    c = Controller(f)
+    return _emit(c.qual_override(_op(a), a.id, by=a.by, reason=a.reason,
+                                 actor=MAINT))
+
+
 def cmd_ticket_amend(f: Codic, a) -> int:
     c = Controller(f)
     q, acc, files, deps, prio = a.question, a.accept, a.file, a.blocked_by, a.priority
@@ -477,8 +497,13 @@ def cmd_fleet(f: Codic, a) -> int:
 
 
 def _ready_ids(c: Controller) -> list[str]:
-    from . import eligibility
-    return [t.id for t in eligibility.claimable(c.state())]
+    from . import eligibility, planning
+    ready = eligibility.claimable(c.state())
+    if c.capacity.qualification_enforced:
+        # #179: `claim --next` must not pick a ticket the claim gate will
+        # refuse; the unqualified stay visible on the board, off the queue.
+        ready = [t for t in ready if not planning.qualification_block(t)]
+    return [t.id for t in ready]
 
 
 def cmd_board(f: Codic, a) -> int:
@@ -1177,6 +1202,14 @@ def cmd_doctor(f: Codic, a) -> int:
     report["needs_planning"], _ = c.needs_planning(st)
     report["resources_quarantined"] = sorted(
         n for n, e in st.resource_ledger.items() if e.get("phase") == "quarantined")
+    if c.capacity.qualification_enforced:
+        # #179: proposed work waiting on qualification is an operational
+        # state an operator must be able to see without reading tickets.
+        from . import planning
+        report["unqualified"] = [
+            {"ticket": t.id, "reason": planning.qualification_block(t)}
+            for t in eligibility.claimable(st)
+            if planning.qualification_block(t)]
     print(json.dumps(report, sort_keys=True))
     return 1 if report["projection_drift"] else 0
 
@@ -1241,6 +1274,28 @@ def build_parser() -> argparse.ArgumentParser:
     tsc.add_argument("--contract", default="",
                      help="contract digest prefix the plan was written against")
     tsc.set_defaults(fn=cmd_ticket_scope)
+    tq = t.add_parser("qualify"); mut(tq)
+    tq.add_argument("id")
+    tq.add_argument("--by", required=True, help="architect session name")
+    tq.add_argument("--outcome", required=True,
+                    help="qualified | self_sufficient | blocked_dependency | "
+                         "blocked_reservation | research_required | "
+                         "contract_correction | maintainer_decision")
+    tq.add_argument("--guidance", default="", help="qualification report text")
+    tq.add_argument("--guidance-file", dest="guidance_file", default="")
+    tq.add_argument("--reason", default="",
+                    help="required for blocked outcomes: what would unblock")
+    tq.add_argument("--contract", default="",
+                    help="contract digest prefix the report was written against")
+    tq.add_argument("--source-revision", dest="source_revision", default="",
+                    help="source revision investigated (binding for "
+                         "interface-change revalidation)")
+    tq.set_defaults(fn=cmd_ticket_qualify)
+    tqo = t.add_parser("qual-override"); mut(tqo)
+    tqo.add_argument("id")
+    tqo.add_argument("--by", required=True, help="maintainer name")
+    tqo.add_argument("--reason", required=True)
+    tqo.set_defaults(fn=cmd_ticket_qual_override)
     tm = t.add_parser("move"); tm.add_argument("id"); tm.add_argument("state")
     tm.set_defaults(fn=cmd_ticket_move)
 
