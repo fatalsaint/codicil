@@ -284,6 +284,31 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
         except Rejection:
             pass
 
+    # 3b. #177: release ledger holders whose session is gone. worker.start
+    #     reserves holders; worker.end releases them only while the matching
+    #     reservation still exists, and step 3 only sweeps review/approve/
+    #     acceptance/implement reservations. A restart between start and end
+    #     (recovery completing via another path) leaves a holder with no
+    #     live session and no sweeping path - a permanent, silent block on
+    #     every window that drains the resource. A holder the ticket still
+    #     assigns is NOT swept: that session is starting or bounded by
+    #     step 2; only holders the ticket has moved on from are ghosts.
+    for name, e in list(state.resource_ledger.items()):
+        for holder, ht in list((e.get("holders") or {}).items()):
+            if holder in live:
+                continue
+            t = state.get(str(ht))
+            if t is not None and (t.session == holder or t.leased_to == holder):
+                continue
+            try:
+                out = c.resource_release(f"holder-sweep-{name}-{holder}", name,
+                                         session=holder, actor=ACTOR)
+                if not out.deduped:
+                    report.setdefault("holders_swept", []).append(
+                        f"{name}:{holder}")
+            except Rejection:
+                pass
+
     # 4. reconcile resource hook phases against the supervisor's actual result
     #    and the independent recovery deadline. A hook that reported success
     #    advances the phase; a failure or an expired deadline quarantines the
