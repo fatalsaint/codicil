@@ -281,6 +281,22 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             else:
                 backend.terminate(name)
                 report["stale_terminated"].append(name)
+        elif (kind == "scope" and t is not None and not t.held
+              and not t.quarantined
+              and t.status not in ("done", "cancelled")
+              # explicit None test: a proposed ticket's epoch is 0, which
+              # `or -1` would silently turn into a mismatch
+              and t.lease_epoch == (int(intent["lease_epoch"])
+                                    if intent.get("lease_epoch") is not None
+                                    else -1)):
+            # #189: the architect reads the ticket WITHOUT leasing it - the
+            # ticket stays proposed while scope runs, so the implementing
+            # branch below can never match and every live architect fell to
+            # the "wasted process" fallback and was killed one tick after
+            # launch. A live architect is the only process that can produce
+            # ticket.scoped: it is busy. A superseded epoch (claim/requeue
+            # after launch) still falls through to the fencing path below.
+            report["busy"].append(name)
         elif (t is not None and t.status == "implementing"
               and t.lease_epoch == int(intent.get("lease_epoch") or -1)):
             report["busy"].append(name)
@@ -316,6 +332,9 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             or (kind == "approve" and (t is None or t.status != "approval_ready"))
             or (kind == "acceptance" and (t is None or t.status != "implementing"))
             or (kind == "plan" and t is None)
+            or (kind == "scope" and (t is None
+                                     or t.status in ("done", "cancelled")
+                                     or t.scoped_digest == t.contract_digest))
         )
         if settled:
             backend.terminate(name)

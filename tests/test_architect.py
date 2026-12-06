@@ -26,6 +26,7 @@ from codic.journal import Journal  # noqa: E402
 from codic.fs import now_utc  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic.runner import Runner  # noqa: E402
+from codic.reconciler import reconcile  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -425,6 +426,29 @@ def t_implementer_prompt_renders_guidance(tmp):
     assert "READ-ONLY" in sp and "SCOPE_CMD" in sp
 
 
+def t_live_scope_session_survives_reconcile(tmp):
+    # #189: the busy classification only matched implementing tickets; a
+    # scope session does not lease its ticket (it stays proposed), so every
+    # live architect fell to the "wasted process" fallback and was
+    # terminated one tick after launch - scoping silently never happened.
+    f, c, r, ag = rig(tmp)
+    add(c, "A")
+    assert r._scope_tickets() == ["A"]
+    rep = reconcile(c, r.backend)
+    assert "arch-a" in rep["busy"], rep
+    assert ag.statuses["arch-a"] == "working", "live architect was killed"
+    # a superseded epoch (claim/requeue after launch) still fences: the
+    # read is of a contract state the ticket has moved on from
+    cl = c.claim("cl-A", "A", worker="w1", actor=IMPL)
+    c.attempt_fail("af-A", "A", worker="w1",
+                   lease_epoch=cl.result["lease_epoch"],
+                   reason="simulated loss", actor=IMPL)
+    rec_epoch = r.intents.by_session()["arch-a"]["lease_epoch"]
+    assert c.state().get("A").lease_epoch != rec_epoch
+    rep = reconcile(c, r.backend)
+    assert "arch-a" in rep["stale_terminated"], rep
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("scope one ticket at a time", t_scope_one_ticket_at_a_time),
@@ -443,6 +467,8 @@ if __name__ == "__main__":
          t_idle_without_scope_gets_correction_then_fences),
         ("implementer prompt renders guidance",
          t_implementer_prompt_renders_guidance),
+        ("live scope session survives reconcile (#189)",
+         t_live_scope_session_survives_reconcile),
     ]:
         check(name, fn)
     print()

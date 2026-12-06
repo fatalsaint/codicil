@@ -2986,7 +2986,8 @@ sys.exit(0 if ok else 1)
             pass
         self.intents.record(f"scope-{t.id}", kind="scope", ticket=t.id,
                             session=agent, cmd=[], cwd=str(scope_dir),
-                            env={"model": m, "worker": agent})
+                            env={"model": m, "worker": agent},
+                            lease_epoch=t.lease_epoch)
         return [t.id]
 
     def _plan(self) -> list[str]:
