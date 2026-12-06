@@ -659,6 +659,14 @@ the ticket during the backoff and says so in its blocked report. Five
 consecutive failures hold the ticket outright and open a `window-fail:<ticket>`
 maintainer decision; a successful window clears the streak.
 
+For devices whose workload needs a prepared precondition - an active run
+pointer, a loaded model - the resource can declare a cheap `pre_claim` hook
+(issue #186). The runner runs it before claiming any window ticket that
+requires the resource; when it fails, the ticket stays proposed with a blocked
+note naming the cause, and nothing is claimed, drained, or counted. Prepare
+the precondition and the ticket dispatches on its own - no maintainer race
+after every resume.
+
 `codic resource resume` on a quarantined resource does not clear the unsafe
 state. It launches `restore` + `health` under a fresh supervisor; the resource
 frees only on a verified result, otherwise it stays quarantined. A drain
