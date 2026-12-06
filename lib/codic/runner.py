@@ -677,6 +677,43 @@ sys.exit(0 if ok else 1)
                    if not any(planning.patterns_overlap(f, h) for h in scope)]
         return (producer, missing) if missing else None
 
+    def _qual_bypass_record(self, t) -> None:
+        """#181: record the bounded escape once per contract digest."""
+        d12 = contracts.digest(t.contract)[:12]
+        try:
+            out = self.c.qual_bypass(
+                f"qb-{t.id}-{d12}", t.id, by="runner",
+                reason=(f"qualification stage failed {self.GUARD_CAP} "
+                        "consecutive times on this contract (launch or "
+                        "protocol); admission proceeds unqualified - fix "
+                        "the architect route or amend the ticket"),
+                count=self.GUARD_CAP, actor=ARCH)
+            if not out.deduped:
+                print(f"qualification bypassed for ticket {t.id} ({d12}): "
+                      "admission proceeds unqualified; see ticket.qual_bypass",
+                      file=sys.stderr)
+        except Rejection:
+            pass   # already bypassed for this digest
+
+    def _finalize_refusal_note(self, t, clone, rc) -> str:
+        """#181: an orphan finalize refused because the clone HEAD is the
+        already-rejected commit means the agent produced no changes on top
+        of the rejection - say that, not the opaque rc-1 the submit guard
+        produces ('resubmits already-rejected revision')."""
+        head = ""
+        try:
+            r = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"],
+                               capture_output=True, text=True, timeout=10)
+            head = r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if head and head in model.rejected_revisions(t):
+            return ("agent produced no changes: the worktree HEAD is the "
+                    f"already-rejected commit {head[:12]} - fix the findings "
+                    "with real changes, or attempt-fail with the blocker")
+        return (f"finalize refused (rc {rc}); committed work may sit in the "
+                "attempt worktree")
+
     def _qual_source_moved(self, rev: str, head: str, t) -> bool:
         """#179: did the source move through files this ticket's scope
         touches between qualification and now? Unrelated commits must NOT
@@ -1515,9 +1552,8 @@ sys.exit(0 if ok else 1)
                         or t2.lease_epoch != t.lease_epoch:
                     continue      # recovery landed; the stale note drops below
                 notes[key] = {**(notes.get(key) or {}), "agent": sess,
-                              "reason": err or (
-                                  f"finalize refused (rc {rc}); committed work "
-                                  "may sit in the attempt worktree"),
+                              "reason": err or self._finalize_refusal_note(
+                                  t, clone, rc),
                               "at": _fmt(_parse(now_utc()))}
                 continue
             acts.append(f"orphan:{t.id}")
@@ -2684,6 +2720,22 @@ sys.exit(0 if ok else 1)
         condition has verifiably cleared, or a source revision that moved
         through the ticket's scope. Without enforcement it degrades to the
         old advisory behavior: scope anything unscoped."""
+        # #181: bounded visible escape, checked before anything else: a
+        # ticket whose qualification stage hit the guard cap (launch or
+        # protocol failures on this digest) would otherwise starve - the
+        # stage stopped retrying and the gate stopped admitting. Record
+        # the bypass (journalled, projected, doctor-visible) so admission
+        # proceeds unqualified instead of silently waiting forever.
+        if self.c.capacity.qualification_enforced:
+            for t in self.c.state().tickets.values():
+                if (t.status == "proposed" and not t.leased_to
+                        and str(t.contract.get("kind", "")) not in
+                        ("acceptance", "validation")
+                        and (t.qual_bypass or {}).get("digest")
+                        != contracts.digest(t.contract)
+                        and (self._stage_guarded("scope", t)
+                             or self._scope_blocked(t))):
+                    self._qual_bypass_record(t)
         if self.execution != "real" or self.agents is None:
             return []
         cap = self.c.capacity
