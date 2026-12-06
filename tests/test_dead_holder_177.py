@@ -178,11 +178,22 @@ def t_drain_block_decision(tmp):
     d = c.state().decisions.get("drain-block:45")
     assert d and d["status"] == "open", c.state().decisions
     assert "drain-blocked" in d["subject"] and "holder" in d["reason"]
-    # clearing removes the note; a second open is dedup-safe
+    # clearing removes the note AND resolves the decision (#185: producer-
+    # owned decisions are resolved by their producer when the condition
+    # clears); re-blocking opens a fresh generation
     r._drain_block_note("45", "")
     assert not json.loads(path.read_text()).get("45")
+    assert c.state().decisions["drain-block:45"]["status"] == "resolved", \
+        "clearing the block must resolve the decision"
     r._drain_block_note("45", "resource 'svc' still has 1 holder(s)")
-    assert c.state().decisions["drain-block:45"]["status"] == "open"
+    notes = json.loads(path.read_text())
+    # a distinct age bucket: the open op id is deduped per bucket
+    notes["45"]["first_seen"] = _fmt(
+        _parse(now_utc()) - timedelta(seconds=r.DRAIN_BLOCK_NOTICE_SECS + 605))
+    path.write_text(json.dumps(notes))
+    r._drain_block_note("45", "resource 'svc' still has 1 holder(s)")
+    d = c.state().decisions["drain-block:45"]
+    assert d["status"] == "open" and d["generation"] == 2, d
 
 
 if __name__ == "__main__":
