@@ -51,6 +51,7 @@ quota = "available"
 family = "c"
 provider = "p"
 cost = "free"
+agent_model = "local/pinned"
 [roles.implementer]
 models = ["cheap"]
 [integration]

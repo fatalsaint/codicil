@@ -42,10 +42,12 @@ quota = "available"
 family = "c"
 provider = "p"
 cost = "free"
+agent_model = "local/cheap"
 [models.arc]
 family = "af"
 provider = "p"
 cost = "free"
+agent_model = "local/arc"
 [roles.implementer]
 models = ["cheap"]
 [roles.reviewer]
@@ -89,6 +91,9 @@ def check(name, fn):
 class FakeAgents:
     def __init__(self, **statuses):
         self.statuses = dict(statuses)
+        self.cwds: dict[str, str] = {}
+        self.panes: dict[str, str] = {}   # pane_id -> cwd; panes OUTLIVE
+        self.closed_panes: list[str] = []  # agents unless closed (#192)
         self.prompts: list[tuple[str, str]] = []
         self.stopped: list[str] = []
         self.started: list[tuple[str, str, str, str]] = []
@@ -96,6 +101,8 @@ class FakeAgents:
     def start(self, name, kind, cwd, args=None, label=""):
         self.started.append((name, kind, str(cwd), label))
         self.statuses[name] = "working"
+        self.cwds[name] = str(cwd)
+        self.panes[f"pane-{name}"] = str(cwd)
         return f"%{len(self.started)}"
 
     def status(self, name):
@@ -113,6 +120,17 @@ class FakeAgents:
     def stop(self, name):
         self.stopped.append(name)
         self.statuses[name] = "gone"
+
+    def list(self):
+        return {n: {"cwd": self.cwds.get(n, "")}
+                for n, s in self.statuses.items() if s != "gone"}
+
+    def panes_with_cwd(self, prefix):
+        return [p for p, cwd in self.panes.items() if cwd.startswith(prefix)]
+
+    def close_pane(self, pane):
+        self.closed_panes.append(pane)
+        self.panes.pop(pane, None)
 
 
 class FakeBackend:

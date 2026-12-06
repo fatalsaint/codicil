@@ -98,6 +98,17 @@ off mid-read either: reconciliation classifies a scope session as busy while
 its ticket's lease epoch is unchanged (the session does not lease the ticket -
 the ticket stays proposed), and only a superseded epoch fences it (#189).
 
+The pin itself fails closed (#192). A model with no `agent_model` bound is a
+misconfiguration, not a license to launch unpinned: writing the clone config
+raises, and every launch path refuses the dispatch (journal-visible, with the
+reason in the blocked report) rather than starting a session that would
+resolve the operator's global config - the metered-fallback path. The same
+issue closed the orphan-pane hole: a pane that outlives its scope clone loses
+its project directory and silently inherits that global config, so before a
+re-dispatch deletes a scope clone, reconciliation stops the sessions on it
+and closes any pane whose cwd is inside it - panes are found by cwd prefix,
+because an orphan pane carries no reliable agent name.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship
