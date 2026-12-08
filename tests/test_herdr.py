@@ -264,6 +264,88 @@ def t_write_agent_model_config(tmp):
         assert "refusing to launch without a project pin" in str(e), e
 
 
+def t_boot_planner_gets_project_pin(tmp):
+    # #194: codic boot launches the planner pane through native_agent_args,
+    # which carries no --model for config-file launchers (cli_model=false).
+    # Without the per-project opencode.json the TUI drafted the plan on the
+    # operator's global (possibly metered) model with nothing surfacing it.
+    import json
+    from codic import cli, harness
+    from codic.controller import Controller
+    from codic.paths import Codic
+
+    cap_txt = """
+[pool]
+global = 1
+[providers.p]
+available = true
+quota = "available"
+[models.pm]
+family = "pf"
+provider = "p"
+cost = "free"
+agent_model = "local/planner#low"
+agent = "oc"
+[roles.planner]
+models = ["pm"]
+[coding_agents.oc]
+launch = ["opencode", "run"]
+cli_model = false
+extra_args = ["--auto"]
+default_agent = "ship"
+[integration]
+branch = "main"
+gates = []
+timeout_secs = 30
+"""
+    f = Codic(tmp / ".codic")
+    f.ensure()
+    f.capacity_path.write_text(cap_txt)
+    spec = tmp / "SPEC.md"
+    spec.write_text("# build a thing\n")
+    starts: list = []
+    pins: list = []
+
+    class FakeH:
+        def __init__(self, session="", workspace=""):
+            pass
+
+        def start(self, name, kind, cwd, args=None, label=""):
+            starts.append((name, kind, str(cwd), list(args or [])))
+            pin = Path(cwd) / "opencode.json"
+            pins.append(json.loads(pin.read_text()) if pin.exists() else None)
+
+        def prompt(self, name, text):
+            pass
+
+        def press_enter(self, name):
+            pass
+
+        def read(self, name, n):
+            return '```json\n{"add": []}\n```'
+
+        def get(self, name):
+            return {"agent_status": "exited"}
+
+        def stop(self, name):
+            pass
+
+    real_h = harness.HerdrAgents
+    harness.HerdrAgents = FakeH
+    try:
+        cli._plan_native(f, Controller(f), [spec])
+    finally:
+        harness.HerdrAgents = real_h
+    assert starts, "planner pane launched"
+    assert starts[0][3] == ["--auto"], "config launcher takes no --model arg"
+    cfg = pins[0]
+    assert cfg, "the planner base dir had no project pin: global fallback"
+    assert cfg["model"] == "local/planner", cfg
+    assert cfg["agent"]["ship"] == {"model": "local/planner",
+                                    "variant": "low"}, cfg
+    assert cfg["default_agent"] == "ship", cfg
+
+
 def t_press_enter(tmp):
     log = fake_herdr(tmp)
     from codic.harness import HerdrAgents
@@ -335,6 +417,7 @@ if __name__ == "__main__":
         ("backend scoping fails safe", t_backend_scoping_fails_safe),
         ("native agent args by kind", t_native_agent_args),
         ("agent model config carries the variant", t_write_agent_model_config),
+        ("boot planner gets project pin (#194)", t_boot_planner_gets_project_pin),
         ("explicit enter after prompt", t_press_enter),
         ("prompt submission contract", t_prompt_submission_contract),
     ]:

@@ -762,6 +762,12 @@ def _plan_native(f: Codic, c: Controller, specs: list[Path]) -> dict:
     base.mkdir(parents=True, exist_ok=True)
     for p in specs:
         shutil.copy2(p, base / Path(p).name)
+    if not cap.coding_agent(kind).get("cli_model"):
+        # #194: a config-file launcher takes no --model on the CLI; without
+        # this project pin the TUI resolves the operator's global config -
+        # a possibly metered model the fleet never provisioned. The plan
+        # would be drafted by the wrong model with nothing surfacing it.
+        agent_worker.write_agent_model(cap, base, model)
     h = HerdrAgents(session=str(cap.harness.get("herdr_session", "") or ""),
                     workspace=str(cap.harness.get("workspace", "") or "codic"))
     name = "planner-boot"

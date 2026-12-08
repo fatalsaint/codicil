@@ -1002,38 +1002,10 @@ sys.exit(0 if ok else 1)
 
     def _write_agent_model(self, cwd, model: str) -> None:
         """Give the interactive agent its role model via a per-clone config,
-        removed before the controller commits."""
-        real = self.c.capacity.agent_model(model)
-        if not real:
-            # Fail closed: without the project pin opencode resolves the
-            # operator's GLOBAL config, whose default agent can be a metered
-            # provider the fleet never provisioned (#169, #192). A missing
-            # pin is an infrastructure error, never a silent launch.
-            raise RuntimeError(
-                f"model {model!r} has no agent_model configured; refusing to "
-                "launch without a project pin (would fall back to the "
-                "operator's global model)")
-        # #169 root cause: pin the agent the launcher declares
-        # ([coding_agents.<kind>] default_agent, "build" if unset).
-        # Without a project-level default_agent, an operator's GLOBAL
-        # opencode config wins - a custom default (e.g. an "orchestrator"
-        # whose frontmatter model the fleet never provisioned) started
-        # every interactive session, which died within seconds.
-        kind = self.c.capacity.agent_kind(model)
-        agent = str(self.c.capacity.coding_agent(kind).get(
-            "default_agent") or "build")
-        name, _, variant = real.partition("#")
-        entry: dict = {"model": name}
-        if variant:
-            # The interactive OpenCode TUI ignores the `#variant` suffix
-            # on the top-level model string for some models and silently
-            # records the model default (Sol#high ran medium). The
-            # agent-scoped entry is what the TUI honors; keep the plain
-            # model at top level so headless paths are unaffected.
-            entry["variant"] = variant
-        cfg: dict = {"model": name, "agent": {agent: entry},
-                     "default_agent": agent}
-        (Path(cwd) / "opencode.json").write_text(json.dumps(cfg))
+        removed before the controller commits. Shared with the boot planner
+        (#194); fails closed on an unbound agent_model (#169, #192)."""
+        from . import agent_worker
+        agent_worker.write_agent_model(self.c.capacity, cwd, model)
 
     def _reconcile_scope_sessions(self, scope_tag: str) -> None:
         """Close leftover panes whose project was this scope clone.

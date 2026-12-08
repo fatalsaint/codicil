@@ -129,6 +129,35 @@ def native_agent_args(cap: Capacity, model: str) -> list[str]:
     return args
 
 
+def write_agent_model(cap: Capacity, cwd, model: str) -> None:
+    """Give an interactive agent its role model via a per-project config
+    (#169, #192, #194). Config-file launchers (cli_model false) take the
+    model nowhere else: without this file the TUI resolves the operator's
+    GLOBAL config - a possibly metered model the fleet never provisioned.
+    Fails closed: no bound agent_model means no pin, and an unpinned
+    interactive launch is the silent fallback this exists to prevent."""
+    real = str(cap.agent_model(model) or "")
+    if not real:
+        raise RuntimeError(
+            f"model {model!r} has no agent_model configured; refusing to "
+            "launch without a project pin (would fall back to the "
+            "operator's global model)")
+    kind = cap.agent_kind(model)
+    agent = str(cap.coding_agent(kind).get("default_agent") or "build")
+    name, _, variant = real.partition("#")
+    entry: dict = {"model": name}
+    if variant:
+        # The interactive OpenCode TUI ignores the `#variant` suffix on the
+        # top-level model string for some models and silently records the
+        # model default (Sol#high ran medium). The agent-scoped entry is
+        # what the TUI honors; keep the plain model at top level so
+        # headless paths are unaffected.
+        entry["variant"] = variant
+    cfg: dict = {"model": name, "agent": {agent: entry},
+                 "default_agent": agent}
+    (Path(cwd) / "opencode.json").write_text(json.dumps(cfg))
+
+
 def _run_agent(cap: Capacity, model: str, prompt: str, cwd: Path) -> tuple[int, str, str]:
     argv = _agent_argv(cap, model, prompt)
     # opencode resolves the project directory from the inherited PWD, not the
