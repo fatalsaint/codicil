@@ -481,9 +481,9 @@ def t_worker_run_log_lands_in_submission_evidence(tmp):
     (clone / "a.txt").write_text("B\n")
     (clone / ".codic-evidence.md").write_text(
         "gate: `make test` exit 0\nsuite: 42 passed\ncontainer: devbox-7\n")
-    rc = agent_worker.finalize_implement(f.root, repo, BIN, "1", epoch,
-                                         "w-1", "free", str(clone))
-    assert rc == 0, "finalize must submit"
+    rc, err = agent_worker.finalize_implement(f.root, repo, BIN, "1", epoch,
+                                              "w-1", "free", str(clone))
+    assert rc == 0, err
     t = c.state().get("1")
     assert t.status == "review_ready", t.status
     art = (f.evidence_dir / t.evidence).read_text()

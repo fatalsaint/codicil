@@ -138,9 +138,9 @@ def t_finalize_fetches_despite_branch_mismatch(tmp):
     git(clone, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "w")
     sha = git(clone, "rev-parse", "HEAD").stdout.strip()
     assert git(f.repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0
-    rc = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
-                            "T24", epoch, "w-T24", "cheap", str(clone))
-    assert rc == 0, rc
+    rc, err = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
+                                 "T24", epoch, "w-T24", "cheap", str(clone))
+    assert rc == 0, err
     assert git(f.repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, \
         "submitted commit must exist in the main repository"
     assert c.state().get("T24").status == "review_ready"
@@ -157,11 +157,13 @@ def t_failed_fetch_submits_nothing(tmp):
     before = worktree.fetch_into
     worktree.fetch_into = lambda *a, **k: False       # transport broken
     try:
-        rc = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
-                                "T24", epoch, "w-T24", "cheap", str(clone))
+        rc, err = finalize_implement(f.root, f.repo,
+                                     str(REPO / "bin" / "codic"),
+                                     "T24", epoch, "w-T24", "cheap",
+                                     str(clone))
     finally:
         worktree.fetch_into = before
-    assert rc == 0, rc
+    assert rc == 0, err
     t = c.state().get("T24")
     assert t.status == "proposed", t.status
     assert not t.commit, f"absent commit must not be recorded: {t.commit}"
@@ -183,10 +185,11 @@ def t_submission_gate_failure_blocks_submit(tmp):
     (clone / "src/a.py").parent.mkdir(parents=True, exist_ok=True)
     (clone / "src/a.py").write_text("work\n")
     (clone / ".codic-evidence.md").write_text("$ ./lint\nexit: 0\n")
-    rc = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
-                            "T24", epoch, "w-T24", "cheap", str(clone),
-                            sub_gates=["test ! -f src/a.py"], gate_timeout=30)
-    assert rc == 0, rc
+    rc, err = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
+                                 "T24", epoch, "w-T24", "cheap", str(clone),
+                                 sub_gates=["test ! -f src/a.py"],
+                                 gate_timeout=30)
+    assert rc == 0, err
     t = c.state().get("T24")
     assert t.status == "proposed", t.status
     assert not t.commit, f"gated tree must not be recorded: {t.commit}"
@@ -203,11 +206,11 @@ def t_submission_gate_attestation(tmp):
     clone = worktree.ensure(f.repo, "T24", epoch, "main")
     (clone / "src/a.py").parent.mkdir(parents=True, exist_ok=True)
     (clone / "src/a.py").write_text("work\n")
-    rc = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
-                            "T24", epoch, "w-T24", "cheap", str(clone),
-                            sub_gates=["test -f src/a.py", "true"],
-                            gate_timeout=30)
-    assert rc == 0, rc
+    rc, err = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
+                                 "T24", epoch, "w-T24", "cheap", str(clone),
+                                 sub_gates=["test -f src/a.py", "true"],
+                                 gate_timeout=30)
+    assert rc == 0, err
     t = c.state().get("T24")
     assert t.status == "review_ready", t.status
     text = (f.evidence_dir / t.evidence).read_text()

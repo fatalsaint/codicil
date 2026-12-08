@@ -812,6 +812,54 @@ sys.exit(0 if ok else 1)
         except Rejection:
             pass   # already bypassed for this digest
 
+    def _finalize_worker_outcome(self, name: str, intent: dict, t, tid: str,
+                                 epoch: int, worker: str, res) -> bool:
+        """#208: lifecycle removal must be atomic with a journalled outcome.
+        finalize_implement ran (its side effects already stripped the
+        launcher/evidence files); the attempt may only retire once a submit
+        or attempt-fail stands in the journal. A submit Rejection - the
+        verdict-dedup refusal hit impl-t01-a3 - used to vanish with the
+        attempt: ticket stranded implementing on a dead lease, no event, no
+        evidence, silent log. Transient refusals (lease moved under us)
+        retry next tick; a persistent refusal becomes attempt-fail(infra)
+        carrying the rejection text, plus worker.end, so the next attempt
+        gets the reason and the ticket moves on."""
+        rc, err = res
+        if rc == 0:
+            return True
+        if t is None:
+            return True   # ticket gone: nothing to journal onto
+        cur = self.c.state().get(tid)   # fresh projection: the CLI may have landed
+        if cur is None or cur.status != "implementing" \
+                or cur.lease_epoch != epoch:
+            return True    # the transition landed after all, or superseded
+        if err.startswith("journal error"):
+            # the only genuinely transient shape: the journal was busy or
+            # mid-write - keep the intent, try again next tick
+            print(f"finalize retry for ticket {tid} ({name}): {err[:200]}",
+                  file=sys.stderr)
+            return False
+        reason = ("infra: finalize submission refused: "
+                  + err.removeprefix("refused: ")[:1500])
+        try:
+            self.c.attempt_fail(f"af-fin-{tid}-{epoch}", tid, worker=worker,
+                                lease_epoch=epoch, reason=reason, actor=CONT)
+        except Rejection as exc:
+            # the fence itself refuses (quarantined/held): keep the intent
+            # and surface - never delete the only pointer (the #135 rule)
+            print(f"finalize outcome refused for ticket {tid} ({name}): "
+                  f"{exc}", file=sys.stderr)
+            self._orphan_note(t, name, f"finalize outcome refused: {exc}")
+            return False
+        print(f"finalize failed for ticket {tid} ({name}): {err[:200]}",
+              file=sys.stderr)
+        try:
+            self.c.worker_end(f"wend-{name}-{uuid.uuid4().hex[:8]}", name,
+                              actor=CONT)
+        except Rejection:
+            pass
+        return True
+
     def _finalize_refusal_note(self, t, clone, rc) -> str:
         """#181: an orphan finalize refused because the clone HEAD is the
         already-rejected commit means the agent produced no changes on top
@@ -1687,7 +1735,7 @@ sys.exit(0 if ok else 1)
                         acts.append(name)
                         continue
                     try:
-                        agent_worker.finalize_implement(
+                        res = agent_worker.finalize_implement(
                             self.c.f.root, self.c.f.repo, self.bin, tid, epoch,
                             str(env.get("worker") or f"w-{_slug(tid)}"),
                             str(env.get("model", "")), str(intent.get("cwd") or ""),
@@ -1698,9 +1746,16 @@ sys.exit(0 if ok else 1)
                     except Exception as e:  # noqa: BLE001
                         self._protocol_fail(
                             name, intent, t, f"controller finalize failed: {e}")
+                        acts.append(name)
                     else:
-                        self._retire_agent(name, intent)
-                    acts.append(name)
+                        # #208: retire only once a submit/attempt-fail is
+                        # journalled; a refused transition retries or
+                        # becomes attempt-fail(infra) with the CLI's text
+                        worker = str(env.get("worker") or f"w-{_slug(tid)}")
+                        if self._finalize_worker_outcome(
+                                name, intent, t, tid, epoch, worker, res):
+                            self._retire_agent(name, intent)
+                            acts.append(name)
                 continue
             if kind == "recover":
                 # Same controller-side finalize for an integration resolver:
@@ -1802,7 +1857,7 @@ sys.exit(0 if ok else 1)
                                               t.lease_epoch))
                 err = ""
                 try:
-                    rc = agent_worker.finalize_implement(
+                    rc, err = agent_worker.finalize_implement(
                         self.c.f.root, self.c.f.repo, self.bin, t.id,
                         t.lease_epoch,
                         str(t.leased_to or f"w-{_slug(t.id)}"),
@@ -1817,6 +1872,19 @@ sys.exit(0 if ok else 1)
                 if t2 is None or t2.status != "implementing" \
                         or t2.lease_epoch != t.lease_epoch:
                     continue      # recovery landed; the stale note drops below
+                if rc > 0:
+                    # #208: the sweep has no intent to retire, but the
+                    # refusal must still become a journalled outcome -
+                    # attempt-fail(infra) with the CLI's text - not just a
+                    # note file the operator has to find. rc < 0 is an
+                    # exception: the note stands and the sweep retries.
+                    if self._finalize_worker_outcome(
+                            sess, {"cwd": clone, "lease_epoch": t.lease_epoch},
+                            t2, t.id, t.lease_epoch,
+                            str(t2.leased_to or f"w-{_slug(t.id)}"),
+                            (rc, err)):
+                        notes.pop(key, None)
+                        continue
                 notes[key] = {**(notes.get(key) or {}), "agent": sess,
                               "reason": err or self._finalize_refusal_note(
                                   t, clone, rc),

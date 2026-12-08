@@ -159,6 +159,21 @@ swept like any other session kind, which also frees the stale
 reservation that used to block the recover stage's re-dispatch, and
 `codic doctor` lists recover zombies under `leaked_workers`.
 
+Idle collection is atomic with a journalled outcome (#208): when an
+implementer pane goes idle, the runner finalizes the attempt and retires
+the session only once a `ticket.submit` or `attempt.fail` stands in the
+journal. A refused submit (the CLI's fence text, e.g. `resubmits
+already-rejected revision`) becomes `attempt.fail` with an
+`infra:`-prefixed reason carrying that text, plus `worker.end`, so the
+ticket returns to `proposed` with the reason visible instead of
+stranding on a dead lease. A journal-busy error keeps the launch intent
+and retries next tick; a quarantined or held ticket refuses the outcome
+record, and there the intent is kept as the only pointer to the
+worktree. Operator note: a rejected revision is deduped by the verdict
+guard, so an evidence-only fix (amending nothing, re-submitting the same
+commit) can never land - the fix needs a NEW commit sha on top of the
+rejection before the resubmit is accepted.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship
