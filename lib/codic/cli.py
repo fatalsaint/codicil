@@ -279,7 +279,9 @@ def cmd_run(f: Codic, a) -> int:
         from .harness import AgentBackend
         hc = c.capacity.harness
         be = AgentBackend(session=str(hc.get("herdr_session", "")),
-                          workspace=str(hc.get("workspace", "codic")))
+                          workspace=str(hc.get("workspace", "codic")),
+                          start_timeout_secs=int(
+                              hc.get("start_timeout_secs", 60) or 60))
         merge = GitMergeBackend(f.repo)
     else:
         be = backend_mod.get_backend(backend_name, f)
@@ -769,7 +771,9 @@ def _plan_native(f: Codic, c: Controller, specs: list[Path]) -> dict:
         # would be drafted by the wrong model with nothing surfacing it.
         agent_worker.write_agent_model(cap, base, model)
     h = HerdrAgents(session=str(cap.harness.get("herdr_session", "") or ""),
-                    workspace=str(cap.harness.get("workspace", "") or "codic"))
+                    workspace=str(cap.harness.get("workspace", "") or "codic"),
+                    start_timeout_secs=int(
+                        cap.harness.get("start_timeout_secs", 60) or 60))
     name = "planner-boot"
     h.start(name, kind, str(base),
             args=agent_worker.native_agent_args(cap, model))

@@ -31,9 +31,14 @@ def validate_name(name: str) -> str:
 
 
 class HerdrAgents:
-    def __init__(self, session: str = "", workspace: str = "codic"):
+    def __init__(self, session: str = "", workspace: str = "codic",
+                 start_timeout_secs: int = 60):
         self.session = session
         self.workspace = workspace or "codic"
+        # #203: a fresh recovery worktree can take longer than a minute to
+        # bring the TUI up (cold model cache, large tree); the hardcoded
+        # 60s readiness turned slow starts into silent launch failures.
+        self.start_timeout_secs = max(5, int(start_timeout_secs or 60))
         self._ws: str | None = None
 
     def available(self) -> bool:
@@ -142,10 +147,10 @@ class HerdrAgents:
         if not pane:
             raise HarnessError("herdr tab create returned no root pane")
         argv = ["agent", "start", name, "--kind", kind, "--pane", pane,
-                "--timeout", "60000"]
+                "--timeout", str(self.start_timeout_secs * 1000)]
         if args:
             argv += ["--", *args]
-        self._json(argv, timeout=120)
+        self._json(argv, timeout=self.start_timeout_secs + 60)
         return pane
 
     def prompt(self, name: str, text: str, wait_ready: float = 90.0) -> None:
@@ -228,8 +233,10 @@ class AgentBackend:
 
     name = "herdr"
 
-    def __init__(self, session: str = "", workspace: str = "codic"):
-        self.agents = HerdrAgents(session=session, workspace=workspace)
+    def __init__(self, session: str = "", workspace: str = "codic",
+                 start_timeout_secs: int = 60):
+        self.agents = HerdrAgents(session=session, workspace=workspace,
+                                  start_timeout_secs=start_timeout_secs)
 
     def available(self) -> bool:
         return self.agents.available()
