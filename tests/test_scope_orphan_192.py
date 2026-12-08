@@ -224,6 +224,11 @@ def t_orphan_pane_closed_before_recreate(tmp):
     r._retire_agent(name, r.intents.by_session()[name])
     assert not Path(scope_dir).exists(), "clone retired with the intent"
     assert ag.panes, "pane outlives the clone"
+    # the slot is still reserved by the dead session - in production the
+    # reconcile sweep releases it before the scope phase runs (#195);
+    # worker_start would refuse the reused session name until then
+    from codic.reconciler import reconcile
+    reconcile(c, r.backend)
     assert r._scope_tickets() == ["A"], "re-dispatch proceeds"
     assert f"pane-{name}" in ag.closed_panes, \
         f"orphan pane not closed: {ag.closed_panes}"

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import uuid
 from pathlib import Path
 
 from datetime import timedelta
@@ -40,6 +41,32 @@ from .fs import now_utc
 from .intents import Intents
 
 ACTOR = {"role": "controller", "id": "reconcile"}
+
+# reservation kinds the dead-session sweep may release (#173, #195)
+SWEEP_KINDS = ("review", "approve", "acceptance", "implement", "scope")
+
+
+def sweepable(state, session: str, r: dict, live) -> bool:
+    """Would the dead-session sweep release this reservation? Shared with
+    `codic doctor` (#195) so an operator sees exactly the slots the runner
+    would release - no more, no less.
+
+    Ownership, not guessing: the ticket's current assignment is the proof.
+    A live lease on THIS session keeps the slot (step 2 bounds it, and a
+    worker merely starting or holding pre-exec is never cut off); a slot
+    whose ticket moved on - reassigned session, or no longer implementing -
+    is a ghost and must go."""
+    kind = r.get("kind")
+    if kind not in SWEEP_KINDS:
+        return False
+    if session in live:
+        return False
+    if kind == "implement":
+        t = state.get(str(r.get("ticket") or ""))
+        if (t is not None and t.status == "implementing"
+                and t.session == session):
+            return False
+    return True
 
 # #178: consecutive window failures back off exponentially and stop at the
 # cap with a hold + decision. The churn this replaces was unbounded: nine
@@ -383,23 +410,19 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
     #    expires it, so a worker that is starting or waiting on pre-exec is
     #    never cut off.
     for session, r in list(state.reservations.items()):
+        # #195: scope sessions hold a role slot but never lease their
+        # ticket, so no lease machinery releases them; qualification,
+        # a crash, or a fenced protocol failure must all end at this
+        # sweep when the session is not live.
+        if not sweepable(state, session, r, live):
+            continue
         kind = r.get("kind")
-        if kind not in ("review", "approve", "acceptance", "implement"):
-            continue
-        if session in live:
-            continue
-        if kind == "implement":
-            # Ownership, not guessing: the ticket's current assignment is the
-            # proof. A live lease on THIS session keeps the slot (step 2
-            # bounds it, and a worker merely starting or holding pre-exec is
-            # never cut off); a slot whose ticket moved on - reassigned
-            # session, or no longer implementing - is a ghost and must go.
-            t = state.get(str(r.get("ticket") or ""))
-            if (t is not None and t.status == "implementing"
-                    and t.session == session):
-                continue
         try:
-            c.worker_end(f"wend-{session}", session, actor=ACTOR)
+            # scope session names are reused across re-qualifications: a
+            # stable op id would dedup the second release into a leak (#195)
+            opid = (f"wend-{session}-{uuid.uuid4().hex[:8]}"
+                    if kind == "scope" else f"wend-{session}")
+            c.worker_end(opid, session, actor=ACTOR)
         except Rejection:
             pass
 

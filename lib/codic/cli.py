@@ -1221,6 +1221,26 @@ def cmd_doctor(f: Codic, a) -> int:
         report["qual_bypassed"] = sorted(
             t.id for t in st.tickets.values()
             if (t.qual_bypass or {}).get("digest") == contracts.digest(t.contract))
+    # #195: a worker.start with no worker.end whose session is gone is a
+    # leaked role slot. The runner's reconcile self-heals these while it
+    # runs; a stopped runner leaks silently and a restart cannot help -
+    # usage is recomputed from the durable ledger. Surface exactly what
+    # the sweep would release. Omitted when no backend is reachable.
+    backend_name = str(c.capacity.harness.get("backend", ""))
+    if backend_name in ("herdr", "mock"):
+        try:
+            from . import backend as backend_mod
+            be = backend_mod.get_backend(backend_name, f)
+            if be.available():
+                from .reconciler import sweepable
+                live = set(be.list_sessions())
+                report["leaked_workers"] = [
+                    {"session": s, "role": r.get("role", ""),
+                     "kind": r.get("kind", ""), "ticket": r.get("ticket", "")}
+                    for s, r in sorted(st.reservations.items())
+                    if sweepable(st, s, r, live)]
+        except Exception:  # noqa: BLE001 - best effort; never fail doctor
+            pass
     print(json.dumps(report, sort_keys=True))
     return 1 if report["projection_drift"] else 0
 

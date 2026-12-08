@@ -111,6 +111,19 @@ re-dispatch deletes a scope clone, reconciliation stops the sessions on it
 and closes any pane whose cwd is inside it - panes are found by cwd prefix,
 because an orphan pane carries no reliable agent name.
 
+A qualification releases its architect role slot the moment it lands:
+`worker.end` is recorded when the qualification is journalled and the
+session retires, and reconciliation sweeps any scope reservation whose
+session is no longer live - a crash or a fenced failure leaks nothing, and
+a restart cannot resurrect a leak because the sweep reads the durable
+ledger (#195). Scope op ids are unique per launch because the session
+name is deterministic (`arch-<ticket>`): a stable id would dedup the
+re-dispatch's `worker_start` and run the architect uncounted against
+`roles.architect.limit`, or dedup the second `worker_end` right back into
+a leak. `codic doctor` reports `leaked_workers` - reservations the sweep
+would release while the session is gone - so a stopped runner's leak is
+visible instead of a silent deadlock at limit 1.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship
