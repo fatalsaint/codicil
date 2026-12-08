@@ -279,9 +279,9 @@ def t_granted_path_passes_submission(tmp):
     f, c = git_rig(tmp)
     epoch, clone = clone_with(tmp, f, c, "A", ["src/A.py", "src/executor.rs"])
     req(c, "A", epoch, addp=["src/executor.rs"])
-    rc = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
-                            "A", epoch, "w-A", "cheap", str(clone))
-    assert rc == 0, rc
+    rc, err = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
+                                 "A", epoch, "w-A", "cheap", str(clone))
+    assert rc == 0, err
     t = c.state().get("A")
     assert t.status == "review_ready", (t.status, t.projection())
 
@@ -289,9 +289,9 @@ def t_granted_path_passes_submission(tmp):
 def t_ungoverned_path_still_fails(tmp):
     f, c = git_rig(tmp)
     epoch, clone = clone_with(tmp, f, c, "A", ["src/A.py", "src/executor.rs"])
-    rc = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
-                            "A", epoch, "w-A", "cheap", str(clone))
-    assert rc == 0, rc      # attempt-fail lands fine; the verdict is the state
+    rc, err = finalize_implement(f.root, f.repo, str(REPO / "bin" / "codic"),
+                                 "A", epoch, "w-A", "cheap", str(clone))
+    assert rc == 0, err      # attempt-fail lands fine; the verdict is the state
     t = c.state().get("A")
     assert t.status == "proposed", t.status
     from codic.journal import Journal

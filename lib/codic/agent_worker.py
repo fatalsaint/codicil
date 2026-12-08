@@ -960,12 +960,17 @@ def finalize_resolution(root, repo, binp, tid, integrator, workdir, impl,
 
 def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
                        base="main", sub_gates=None,
-                       gate_timeout: int = 300) -> int:
+                       gate_timeout: int = 300) -> tuple:
     """Build the implementer submission from the clone after the agent's turn
     has settled (Herdr lifecycle, never a marker file): commit it, enforce
     write scope, bring the commit into the repo, and submit. The resulting
     transition is the submission; a failure to produce work is a substantive
-    attempt failure, the only class eligible for escalation."""
+    attempt failure, the only class eligible for escalation.
+
+    Returns (rc, stderr). #208: the caller must not retire the attempt until
+    a transition is journalled, so the refusal text travels with the code -
+    a submit Rejection that only printed to a swallowed subprocess' stderr
+    vanished together with the attempt (impl-t01-a3)."""
     clone = Path(clone)
     (clone / "opencode.json").unlink(missing_ok=True)
     # The worker's own run log: commands, results, exit statuses, tested
@@ -982,22 +987,26 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
         _g(clone, "commit", "-q", "-m", f"ticket {tid}")
     sha = _g(clone, "rev-parse", "HEAD").stdout.strip()
     tip = _g(repo, "rev-parse", "main").stdout.strip()
+    def out(cp):
+        return cp.returncode, (cp.stderr or "").strip()[:2000]
+
     if not sha or sha == tip:
         # Work-product failure: the attempt produced nothing usable. This is
         # the substantive class eligible for bounded profile escalation.
-        return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",
-                       str(epoch), "--reason", "agent produced no changes",
-                       "--substantive", op=f"af-{tid}-{epoch}").returncode
+        return out(_cli_at(root, binp, "attempt-fail", tid, "--worker", worker,
+                           "--epoch", str(epoch), "--reason",
+                           "agent produced no changes",
+                           "--substantive", op=f"af-{tid}-{epoch}"))
     if not worktree.fetch_into(Path(repo), clone, sha):
         # Infrastructure failure, not work product: a sha the main repo has
         # never seen passes scope verification (the clone has the objects)
         # and then poisons the next claim's worktree (#140). Fail the
         # attempt with explicit evidence; record no submission.
-        return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker,
-                       "--epoch", str(epoch), "--reason",
-                       f"infra: commit {sha} never reached the main repository "
-                       "(clone fetch failed)",
-                       op=f"af-fetch-{tid}-{epoch}").returncode
+        return out(_cli_at(root, binp, "attempt-fail", tid, "--worker", worker,
+                           "--epoch", str(epoch), "--reason",
+                           f"infra: commit {sha} never reached the main repository "
+                           "(clone fetch failed)",
+                           op=f"af-fetch-{tid}-{epoch}"))
     t = _ticket_at(root, binp, tid)
     # Cumulative scope: for a repair the diff against the commit's own parent
     # hides paths the rejected implementation introduced.
@@ -1006,9 +1015,10 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
                                  base=base)
     if viol:
         # Work-product failure: the attempt violated its write scope.
-        return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker, "--epoch",
-                       str(epoch), "--reason", f"write-scope violation: {viol}",
-                       "--substantive", op=f"af-{tid}-{epoch}").returncode
+        return out(_cli_at(root, binp, "attempt-fail", tid, "--worker", worker,
+                           "--epoch", str(epoch),
+                           "--reason", f"write-scope violation: {viol}",
+                           "--substantive", op=f"af-{tid}-{epoch}"))
     # Issue #148: run.md is written while the agent works; a result recorded
     # before the last edit silently describes a different tree. The fast,
     # deterministic gates a project names in [integration].submission_gates
@@ -1028,14 +1038,15 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
         if isinstance(block, str):
             ev += "\n\n" + block
         else:   # (reason, excerpt): a gate failed - record no submission
-            return _cli_at(root, binp, "attempt-fail", tid, "--worker", worker,
-                           "--epoch", str(epoch), "--substantive",
-                           "--reason",
-                           f"submission gate failed: {block[0]}\n{block[1]}"[:4000],
-                           op=f"af-gate-{tid}-{epoch}").returncode
-    return _cli_at(root, binp, "submit", tid, "--worker", worker, "--epoch", str(epoch),
-                   "--commit", sha, "--evidence", ev,
-                   op=f"submit-{tid}-{epoch}").returncode
+            return out(_cli_at(root, binp, "attempt-fail", tid, "--worker",
+                               worker, "--epoch", str(epoch), "--substantive",
+                               "--reason",
+                               f"submission gate failed: {block[0]}\n{block[1]}"[:4000],
+                               op=f"af-gate-{tid}-{epoch}"))
+    return out(_cli_at(root, binp, "submit", tid, "--worker", worker,
+                       "--epoch", str(epoch),
+                       "--commit", sha, "--evidence", ev,
+                       op=f"submit-{tid}-{epoch}"))
 
 
 def _submission_gates(clone: Path, gates: list[str], sha: str,

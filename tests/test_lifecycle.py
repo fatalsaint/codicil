@@ -436,7 +436,7 @@ def t_worker_idle_grace_builds_submission(tmp):
         seen.append((tid, ep, worker, model))
         c.submit(f"su-{tid}", tid, worker=worker, lease_epoch=ep,
                  commit="ca", evidence="e1", actor=IMPL)
-        return 0
+        return 0, ""
     agent_worker.finalize_implement = fake
     try:
         r._lc_write("impl-a1-a1", {"idle_since": past(5)})
