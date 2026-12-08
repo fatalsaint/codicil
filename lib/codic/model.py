@@ -270,6 +270,15 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
     escalation override, never fencing active work by itself."""
     old_digest = t.contract_digest
     old_deps = list(t.deps)
+    # #210: resources and the device obligation are NOT in the digest
+    # (identity stays question/acceptance/files/role), so an amendment
+    # that only declares a device re-hashed to the same digest and
+    # invalidated nothing: the ticket kept its lane-less lease and the
+    # operator's `--resource gpu0` was a silent no-op. A change in the
+    # execution requirements fences and requeues exactly like a content
+    # change - the next claim reserves the lane.
+    old_res = sorted(str(r) for r in (t.contract.get("resources") or []))
+    old_dev = bool(t.contract.get("requires_device"))
     invalidate = digest != old_digest or (
         deps is not None and list(deps) != old_deps)
     t.contract = contract
@@ -285,7 +294,10 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
         t.profile = str(profile)
         t.profile_active = ""
     t.contract_history.append({"rev": int(rev), "digest": digest, "at": at, "by": by})
-    if invalidate:
+    req_exec = (
+        sorted(str(r) for r in (contract.get("resources") or [])) != old_res
+        or bool(contract.get("requires_device")) != old_dev)
+    if invalidate or req_exec:
         t.review = {}
         if t.status in ("implementing", "review_ready", "approval_ready",
                         "merge_ready", "merging"):
@@ -345,7 +357,11 @@ def apply(state: State, ev: Event) -> State:
                 "role": p.get("charge_role") or t.role,
                 "model": t.model, "provider": t.provider,
                 "resources": list(t.resources), "ticket": t.id,
-                "kind": p.get("kind", "implement")}
+                "kind": p.get("kind", "implement"),
+                # #210: worker.end reads the reservation's restore map;
+                # without it a claim-held device freed straight to free
+                # and the restore/health hooks never ran
+                "restore": dict(p.get("resource_restore", {}))}
             resources.reserve(state.resource_ledger, t.resources, t.session, t.id)
         t.attempts += 1
         t.updated_at = at
@@ -749,6 +765,11 @@ def apply(state: State, ev: Event) -> State:
         e["sup"] = p["session"]
         e["deadline"] = p["deadline"]
         e["reason"] = ""
+        # #210: acquisition round counter. The supervisor name is fixed
+        # per resource+phase (sup-<name>-acq), so reconcile's result ops
+        # deduped against the PREVIOUS round's op id: the second holder
+        # of a resource never reached ready and got quarantined.
+        e["gen"] = int(e.get("gen", 0)) + 1
     elif ev.type == "resource.ready":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["phase"] = resources.READY
@@ -762,6 +783,7 @@ def apply(state: State, ev: Event) -> State:
                 e["phase"] = resources.DRAINING
                 e["sup"] = p.get("sup") or p["session"]
                 e["deadline"] = p["deadline"]
+                e["gen"] = int(e.get("gen", 0)) + 1   # #210, see acquire
             else:
                 e["phase"] = resources.FREE
                 e["sup"] = None
@@ -771,6 +793,7 @@ def apply(state: State, ev: Event) -> State:
         e["phase"] = resources.DRAINING
         e["sup"] = p["session"]
         e["deadline"] = p["deadline"]
+        e["gen"] = int(e.get("gen", 0)) + 1   # #210, see acquire
     elif ev.type == "resource.free":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["phase"] = resources.FREE

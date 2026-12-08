@@ -50,6 +50,20 @@ def _plus(seconds: int) -> str:
     return _fmt(_parse(now_utc()) + timedelta(seconds=int(seconds)))
 
 
+def _ticket_resources(t) -> list[str]:
+    """Effective resource obligations of a ticket: the claim-pinned
+    reservation plus anything the contract declares (#210). A post-claim
+    amendment adds contract.resources without touching the denormalized
+    t.resources copy, so any stage that launches work on the device must
+    read the union - the window lane used to run lane-less exactly
+    because only the claim copy was consulted."""
+    out = [str(r) for r in (t.resources or [])]
+    for r in (t.contract.get("resources") or []):
+        if str(r) not in out:
+            out.append(str(r))
+    return out
+
+
 def _submission_landed(t, kind: str) -> bool:
     """True when the authoritative journal transition for this stage exists:
     implementer `submit` (ticket left implementing forward), reviewer
@@ -528,7 +542,10 @@ sys.exit(0 if ok else 1)
         from . import resources as res_mod
         state = self.c.state()
         env = intent.get("env") or {}
-        resources = [str(r) for r in (t.resources or [])]
+        # #210: read the contract too - a post-claim amendment declared
+        # the device on the contract while the claim copy stayed empty,
+        # and the acceptance window ran lane-less.
+        resources = _ticket_resources(t)
         drains = [str(d) for d in (env.get("drains") or [])]
         ok, _why = res_mod.drains_clear(state.resource_ledger, drains)
         if not ok:
@@ -1203,50 +1220,111 @@ sys.exit(0 if ok else 1)
                 continue
             agent = session
             launcher_model = out.result.get("model")
-            try:
-                if not launcher_model:
-                    raise RuntimeError("no model selected for a real agent")
-                # Fresh project directory per launch: opencode pins a project
-                # to the model chosen on first use, so a reused clone keeps a
-                # stale (often global) model even after opencode.json changes.
-                worktree.remove(self.c.f.repo, t.id, epoch)
-                base = implementation_base(t, self.target)
-                clone = worktree.ensure(self.c.f.repo, t.id, epoch, base)
-                self._write_agent_model(clone, launcher_model)
-                kind = cap.agent_kind(launcher_model)
-                self.agents.start(agent, kind, str(clone),
-                                  args=agent_worker.native_agent_args(cap,
-                                                                      launcher_model),
-                                  label=_tab_label(t, "implement"))
-                self.agents.prompt(agent, agent_worker.implement_prompt(
-                    t.id, t.projection(), self._laws_text(),
-                    gates=list(cap.integration_gates),
-                    guidance=self._guidance_text(t),
-                    attempt_fail_cmd=self._submission_command(
-                        "worker", t, name=f"w-{slug}", epoch=epoch),
-                    scope_cmd=(f"{sys.executable} {self.bin} --codic "
-                               f"{self.c.f.root} scope request {t.id} "
-                               f"--worker w-{slug} --epoch {epoch} "
-                               f"--add <path> --op-id scope-{t.id}-<n>")))
-                if cap.coding_agent(kind).get("submit_enter"):
-                    self.agents.press_enter(agent)
-            except Exception as e:  # noqa: BLE001
+            if not launcher_model:
                 try:
-                    self.c.attempt_fail(f"af-{t.id}-{attempt}", t.id, worker=f"w-{slug}",
-                                        lease_epoch=epoch, reason=f"agent launch: {e}",
-                                        actor=IMPL)
+                    self.c.attempt_fail(
+                        f"af-{t.id}-{attempt}", t.id, worker=f"w-{slug}",
+                        lease_epoch=epoch,
+                        reason="agent launch: no model selected for a real agent",
+                        actor=IMPL)
                 except Rejection:
                     pass
-                self._launch_failed(t.id, f"agent launch: {e}")
+                self._launch_failed(t.id, "no model selected for a real agent")
                 continue
-            self.intents.record(f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
-                                session=agent, cmd=[], cwd=str(clone),
-                                env={"model": launcher_model, "commit": "",
-                                     "worker": f"w-{slug}", "base": base},
-                                lease_epoch=epoch)
-            self._launch_ok(t.id)
-            launched.append(t.id)
+            # #210: a device ticket must not start its pane before the
+            # lane's pre-exec hooks have brought the device up (the live
+            # failure: the pane stopped and restored the serving container
+            # itself, outside the ledger). Claim reserves the resource;
+            # the hooks run under their supervisor; this pass defers the
+            # pane, and _resources starts it once the lane reports ready.
+            res = out.result.get("resources") or []
+            if any(cap.resource_hooks(r).get("pre_exec") for r in res) \
+                    and not self._lane_ready(res):
+                self.intents.record(
+                    f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
+                    session=session, cmd=[],
+                    cwd=str(worktree.path_for(self.c.f.repo, t.id, epoch)),
+                    env={"model": launcher_model, "commit": "",
+                         "worker": f"w-{slug}",
+                         "base": implementation_base(t, self.target),
+                         "attempt": str(attempt),
+                         "pending_resource": "1"},
+                    lease_epoch=epoch)
+                self._launch_ok(t.id)
+                launched.append(t.id)
+                continue
+            if self._start_implement_agent(t, epoch, attempt, agent,
+                                           launcher_model, f"w-{slug}"):
+                launched.append(t.id)
         return launched
+
+    def _lane_ready(self, res: list[str]) -> bool:
+        """#210: a resource with pre-exec hooks is only workable once the
+        hooks ran for its holders (phase ready); `free` means nobody has
+        brought it up yet. A hookless resource is workable whenever it is
+        not mid-acquisition/draining/quarantined."""
+        led = self.c.state().resource_ledger
+        for r in res:
+            ph = led.get(r, {}).get("phase", "free")
+            if self.c.capacity.resource_hooks(r).get("pre_exec"):
+                if ph != "ready":
+                    return False
+            elif ph not in ("ready", "free"):
+                return False
+        return True
+
+    def _start_implement_agent(self, t, epoch: int, attempt: int,
+                               session: str, launcher_model: str,
+                               worker: str) -> bool:
+        """Prepare the attempt worktree and launch the implementer pane.
+        Shared by immediate dispatch and the device-deferred start in
+        _resources (#210); the launch intent is re-recorded without the
+        pending marker so lifecycle reconciliation owns the pane from here."""
+        from . import agent_worker, worktree
+        cap = self.c.capacity
+        try:
+            # Fresh project directory per launch: opencode pins a project
+            # to the model chosen on first use, so a reused clone keeps a
+            # stale (often global) model even after opencode.json changes.
+            worktree.remove(self.c.f.repo, t.id, epoch)
+            base = implementation_base(t, self.target)
+            clone = worktree.ensure(self.c.f.repo, t.id, epoch, base)
+            self._write_agent_model(clone, launcher_model)
+            kind = cap.agent_kind(launcher_model)
+            self.agents.start(session, kind, str(clone),
+                              args=agent_worker.native_agent_args(cap,
+                                                                  launcher_model),
+                              label=_tab_label(t, "implement"))
+            self.agents.prompt(session, agent_worker.implement_prompt(
+                t.id, t.projection(), self._laws_text(),
+                gates=list(cap.integration_gates),
+                guidance=self._guidance_text(t),
+                attempt_fail_cmd=self._submission_command(
+                    "worker", t, name=worker, epoch=epoch),
+                scope_cmd=(f"{sys.executable} {self.bin} --codic "
+                           f"{self.c.f.root} scope request {t.id} "
+                           f"--worker {worker} --epoch {epoch} "
+                           f"--add <path> --op-id scope-{t.id}-<n>")))
+            if cap.coding_agent(kind).get("submit_enter"):
+                self.agents.press_enter(session)
+        except Exception as e:  # noqa: BLE001
+            try:
+                self.c.attempt_fail(f"af-{t.id}-{attempt}", t.id, worker=worker,
+                                    lease_epoch=epoch, reason=f"agent launch: {e}",
+                                    actor=IMPL)
+            except Rejection:
+                pass
+            self._launch_failed(t.id, f"agent launch: {e}")
+            return False
+        op = f"launch-{t.id}-{attempt}"
+        self.intents.remove(op)   # clears any pending_resource marker
+        self.intents.record(op, kind="worker", ticket=t.id,
+                            session=session, cmd=[], cwd=str(clone),
+                            env={"model": launcher_model, "commit": "",
+                                 "worker": worker, "base": base},
+                            lease_epoch=epoch)
+        self._launch_ok(t.id)
+        return True
 
     def _dispatch_reviews_native(self) -> list[str]:
         from . import agent_worker, worktree
@@ -1482,6 +1560,8 @@ sys.exit(0 if ok else 1)
             if intent.get("kind") not in ("worker", "review", "approve",
                                           "acceptance", "recover", "scope"):
                 continue
+            if str((intent.get("env") or {}).get("pending_resource") or "") == "1":
+                continue   # #210: clone not prepared yet; probe at real start
             note = notes.get(name) or {}
             if note.get("done"):
                 continue
@@ -1576,6 +1656,12 @@ sys.exit(0 if ok else 1)
             tid = str(intent.get("ticket") or "")
             t = state.get(tid)
             env = intent.get("env") or {}
+            if str(env.get("pending_resource") or "") == "1":
+                # #210: the pane does not exist yet - dispatch claimed the
+                # ticket and _resources starts it once the device lane's
+                # pre-exec hooks complete. Never fence a session that was
+                # never launched; the lease deadline stays the backstop.
+                continue
             epoch = int(intent.get("lease_epoch") or 0)
             if _submission_landed(t, kind) and not (
                     kind == "scope" and t is not None
@@ -2418,8 +2504,13 @@ sys.exit(0 if ok else 1)
                     continue
                 deadline = _plus(cap.resource_recovery_deadline(name))
                 try:
-                    c.resource_acquire(f"racq-{name}-{deadline}", name,
-                                       session=window, deadline=deadline, actor=RES)
+                    # #210: the op id must be scoped to the holder, not
+                    # the deadline window: two holders acquiring the same
+                    # resource in the same minute deduped against each
+                    # other and the second never acquired.
+                    c.resource_acquire(f"racq-{name}-{window}-{deadline}",
+                                       name, session=window, deadline=deadline,
+                                       actor=RES)
                     self.sup.launch_window(
                         window, pre=hooks.get("pre_exec") or [],
                         workload=str(env.get("workload", "")),
@@ -2434,11 +2525,14 @@ sys.exit(0 if ok else 1)
             hooks = cap.resource_hooks(name).get("pre_exec") or []
             if not hooks:
                 continue
+            sess = sorted(e["holders"])[0]
             sup = f"sup-{name}-acq"
             deadline = _plus(cap.resource_recovery_deadline(name))
             try:
-                c.resource_acquire(f"racq-{name}-{deadline}", name, session=sup,
-                                   deadline=deadline, actor=RES)
+                # #210: holder-scoped op id (see window branch above);
+                # the deadline keeps a retry after resource_failed fresh.
+                c.resource_acquire(f"racq-{name}-{sess}-{deadline}", name,
+                                   session=sup, deadline=deadline, actor=RES)
                 self.sup.launch(sup, hooks,
                                 timeout=cap.resource_recovery_deadline(name))
                 acts.append(f"acquire:{name}")
@@ -2455,9 +2549,26 @@ sys.exit(0 if ok else 1)
             intent = by_sess.get(t.session)
             if not intent or intent.get("kind") in ("window", "acceptance-run"):
                 continue        # driven by the supervisor, not a worker
-            res = t.resources or []
+            res = _ticket_resources(t)
             ready = all(state.resource_ledger.get(r, {}).get("phase") in
                         ("ready", "free") for r in res)
+            ienv = intent.get("env") or {}
+            if self.execution == "real" and self.agents is not None:
+                # #210: a native dispatch deferred behind device pre-exec
+                # starts here, once the hooks have brought the lane up.
+                # Any other native pane is dispatch's business, not this
+                # pass's (the interactive backend has no raw launch).
+                if str(ienv.get("pending_resource") or "") != "1":
+                    continue
+                if not self._lane_ready(res):
+                    continue
+                if self._start_implement_agent(
+                        t, int(intent.get("lease_epoch") or t.lease_epoch),
+                        int(ienv.get("attempt") or (t.attempts + 1)),
+                        t.session, str(ienv.get("model") or ""),
+                        str(ienv.get("worker") or f"w-{_slug(t.id)}")):
+                    acts.append(f"launch:{t.id}")
+                continue
             needs_pre = any(cap.resource_hooks(r).get("pre_exec") for r in res)
             if not needs_pre:
                 # An ordinary (non-deferred) dead worker is not this pass's

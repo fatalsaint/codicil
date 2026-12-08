@@ -40,10 +40,22 @@ def digest(contract: dict) -> str:
 
 
 def store(root_contracts: Path, ticket_id: str, contract: dict) -> str:
-    """Persist the contract body immutably; return its digest."""
+    """Persist the contract body; return its digest.
+
+    #210: the digest projects only the identity fields (question,
+    acceptance, files, role), so an amendment that changes only an
+    execution requirement (resources) re-hashes to the same digest.
+    The body must still follow the latest revision: skipping the write
+    because the digest path exists left the stored contract silently
+    stale while the journal carried the new one."""
     d = digest(contract)
     path = root_contracts / str(ticket_id) / f"{d}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        path.write_text(json.dumps(contract, sort_keys=True, indent=1) + "\n")
+    body = json.dumps(contract, sort_keys=True, indent=1) + "\n"
+    try:
+        stale = path.read_text() != body
+    except OSError:
+        stale = True
+    if stale:
+        path.write_text(body)
     return d

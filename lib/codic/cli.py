@@ -70,7 +70,9 @@ def cmd_ticket_add(f: Codic, a) -> int:
                               kind=getattr(a, "kind", "") or "",
                               workload=getattr(a, "workload", "") or "",
                               workload_timeout=getattr(a, "workload_timeout", 0) or 0,
-                              profile=getattr(a, "profile", None)))
+                              profile=getattr(a, "profile", None),
+                              requires_device=getattr(a, "requires_device",
+                                                      False)))
 
 
 def cmd_ticket_scope(f: Codic, a) -> int:
@@ -125,7 +127,9 @@ def cmd_ticket_amend(f: Codic, a) -> int:
                                 kind=getattr(a, "kind", None),
                                 workload=getattr(a, "workload", None),
                                 workload_timeout=getattr(a, "workload_timeout", None),
-                                profile=prof))
+                                profile=prof,
+                                requires_device=getattr(a, "requires_device",
+                                                        None)))
 
 
 def cmd_ticket_profile(f: Codic, a) -> int:
@@ -1283,6 +1287,10 @@ def build_parser() -> argparse.ArgumentParser:
     ta.add_argument("--profile", default=None,
                     help="execution profile name (default: profile.default)")
     ta.add_argument("--resource", action="append", help="required managed resource")
+    ta.add_argument("--requires-device", dest="requires_device",
+                    action="store_true", default=False,
+                    help="contract needs the device lane ([harness] "
+                         "device_resource) for its whole attempt (#210)")
     ta.add_argument("--kind", default="", help="validation for a supervised window")
     ta.add_argument("--workload", default="", help="validation workload command")
     ta.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=0)
@@ -1291,6 +1299,12 @@ def build_parser() -> argparse.ArgumentParser:
     tam.add_argument("id"); tam.add_argument("--question"); tam.add_argument("--accept")
     tam.add_argument("--file", action="append"); tam.add_argument("--blocked-by", action="append")
     tam.add_argument("--resource", action="append")
+    tam.add_argument("--requires-device", dest="requires_device",
+                     action="store_const", const=True, default=None,
+                     help="declare the device obligation (#210)")
+    tam.add_argument("--no-requires-device", dest="requires_device",
+                     action="store_const", const=False,
+                     help="drop the device obligation (#210)")
     tam.add_argument("--kind", default=None); tam.add_argument("--workload", default=None)
     tam.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=None)
     tam.add_argument("--amend-file", dest="amend_file", default="")

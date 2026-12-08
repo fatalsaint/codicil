@@ -174,6 +174,21 @@ guard, so an evidence-only fix (amending nothing, re-submitting the same
 commit) can never land - the fix needs a NEW commit sha on top of the
 rejection before the resubmit is accepted.
 
+Device work runs on the lane (#210): a ticket that needs the device
+declares it on the contract - `--resource gpu0` or `--requires-device`
+(the flag resolves to `[harness] device_resource` at claim) - and the
+exclusive resource then serializes attempts, drains stay
+non-preemptive, and the resource's hooks wrap the pane: pre-exec runs
+before the implementer pane starts (dispatch defers the launch until
+the lane reports ready), restore/health run when the attempt releases
+it, and `codic resources` shows the device held for the whole attempt.
+Declaring the obligation takes effect immediately: an amendment that
+changes resources or the device flag requeues the lane-less lease, the
+next claim reserves the lane, and the acceptance window reads the
+contract too, not just the claim-time copy. The operator stopgap -
+draining gpu0 while device panes are alive - is no longer needed; with
+the lane holding, a drain would only block the device tickets' claims.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship
