@@ -35,7 +35,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import attloop, blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, planning, worktree
+from . import attloop, blockers, cache_gc, contracts, eligibility, fs, laws, model, objectives as obj_mod, planning, worktree
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -342,6 +342,7 @@ class Runner:
         report["scheduled"] = self._schedule()
         report["acceptance_run"] = self._acceptance_execution()
         report["resources"] = self._resources()
+        report["cache_gc"] = self._cache_gc()
         report["budgets"] = self._budgets()
         self._blocked.pop("review", None)
         report["reviewed"] = self._dispatch_reviews()
@@ -3413,6 +3414,29 @@ sys.exit(0 if ok else 1)
             env["CODIC_MODEL"] = model or ""
         env.update(ticket_extra)
         return env
+
+    def _cache_gc(self) -> list[str]:
+        """#211: garbage-collect the fleet's build cache. The build wrapper
+        keys one cargo target dir per worktree path and nothing removed
+        them: the cache filled /home and killed the runner mid-journal.
+        Periodically delete target dirs whose worktree no longer exists
+        (live worktrees are enumerated, never decoded back), keep dirs
+        touched inside the grace window, and LRU-trim to the cap as the
+        backstop."""
+        cap = self.c.capacity
+        root = cap.cache_root
+        if not root:
+            return []
+        now = time.time()
+        if now - getattr(self, "_cache_gc_at", 0.0) < cap.cache_gc_interval_secs():
+            return []
+        self._cache_gc_at = now
+        try:
+            return cache_gc.sweep(Path(root), self.c.f.state,
+                                  max_bytes=cap.cache_max_bytes(),
+                                  grace_secs=cap.cache_grace_secs())
+        except OSError:
+            return []
 
     def _budgets(self) -> list[str]:
         """Spend-cap enforcement (SPEC M4): record actual usage from the
