@@ -558,18 +558,26 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                                   else "supervisor died without a result")
                 continue
             res = supervisor.result(sup) if sup else None
+            # #210: the supervisor name repeats every round
+            # (sup-<name>-acq/-rel), so the result ops must carry the
+            # journalled round id or the second round dedups against the
+            # first and the resource never transitions.
+            rnd = f"{e.get('gen', 0)}"
             if res is not None:
                 if res.get("ok"):
                     if phase == "acquiring":
-                        c.resource_ready(f"rready-{name}-{sup}", name, actor=ACTOR)
+                        c.resource_ready(f"rready-{name}-{sup}-{rnd}", name,
+                                         actor=ACTOR)
                     else:
-                        c.resource_free(f"rfree-{name}-{sup}", name, actor=ACTOR,
+                        c.resource_free(f"rfree-{name}-{sup}-{rnd}", name,
+                                        actor=ACTOR,
                                         resume=bool(e.get("verify")))
                     if sup:
                         supervisor.clear(sup)
                 else:
-                    c.resource_quarantine(f"rq-{name}-{sup}", name,
-                                          reason=f"hook failed for {name}", actor=ACTOR)
+                    c.resource_quarantine(f"rq-{name}-{sup}-{rnd}", name,
+                                          reason=f"hook failed for {name}",
+                                          actor=ACTOR)
                 continue
             alive = supervisor.live(sup) if sup else False
             if expired or not alive:
@@ -579,6 +587,6 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                     supervisor.terminate(sup)
                 why = ("recovery deadline exceeded" if expired
                        else "supervisor died without a result")
-                c.resource_quarantine(f"rq-{name}-{sup or 'x'}", name,
+                c.resource_quarantine(f"rq-{name}-{sup or 'x'}-{rnd}", name,
                                       reason=f"{why} for {name}", actor=ACTOR)
     return report

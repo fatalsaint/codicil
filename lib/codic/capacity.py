@@ -481,6 +481,14 @@ class Capacity:
     def resource_hooks(self, name: str) -> dict:
         return dict(self.resources.get(name, {}).get("hooks", {}))
 
+    @property
+    def device_resource(self) -> str:
+        """#210: the fleet's device lane - the resource a contract with
+        `requires_device` must hold for its whole attempt. Declared once
+        in capacity.toml ([harness] device_resource = "gpu0") so the
+        contract names the obligation, not the machine."""
+        return str(self.harness.get("device_resource") or "")
+
     def resource_drains(self, name: str) -> list[str]:
         """Resources a window on this resource must suspend and drain first."""
         return [str(r) for r in self.resources.get(name, {}).get("drains", [])]

@@ -147,7 +147,8 @@ class Controller:
                    resources=None, kind="", workload="",
                    workload_timeout=0, gate_for="", scope_digest="",
                    spec="", commands=None, attempt=0,
-                   acceptance_timeout=0, profile=None) -> Outcome:
+                   acceptance_timeout=0, profile=None,
+                   requires_device=False) -> Outcome:
         contract = {"question": question, "acceptance": acceptance,
                     "files": list(files), "role": role,
                     "resources": list(resources or []), "kind": str(kind or ""),
@@ -159,6 +160,17 @@ class Controller:
                     "commands": list(commands or []),
                     "attempt": int(attempt or 0),
                     "acceptance_timeout": int(acceptance_timeout or 0)}
+        # #210: the device obligation rides the contract. Stored only when
+        # set so existing tickets' digests and journals stay stable.
+        if requires_device:
+            contract["requires_device"] = True
+        if contract.get("requires_device"):
+            dev = self.capacity.device_resource
+            if not dev or dev not in self.capacity.resources:
+                raise Rejection(
+                    "requires_device needs [harness] device_resource naming "
+                    "a defined [resources.*] lane (refusing a device ticket "
+                    "that no lane can serialize)")
         if kind == "validation":
             if not contract["workload"]:
                 raise Rejection("a validation ticket needs a workload command")
@@ -247,6 +259,14 @@ class Controller:
                 for r in ticket_res:
                     if r not in res:
                         res.append(r)
+            if bool(t.contract.get("requires_device")):
+                # #210: the contract-level device obligation resolves to
+                # the fleet's configured lane, so the exclusive resource
+                # serializes the attempt, the hooks wrap it and the ledger
+                # tells the truth while a pane holds the device.
+                dev = self.capacity.device_resource
+                if dev and dev not in res:
+                    res.append(dev)
             sel_model = model_id
             usage = usage_from(state) if self.capacity.enabled else None
             if self.capacity.enabled and (not is_window or is_acceptance):
@@ -1490,7 +1510,7 @@ class Controller:
                      files=None, deps=None, priority=None, actor,
                      resources=None, kind=None, workload=None,
                      workload_timeout=None, profile=None,
-                     replace_files=False) -> Outcome:
+                     replace_files=False, requires_device=None) -> Outcome:
         """Amend a ticket contract. A maintainer may always amend; any other
         actor needs standing in-scope amendment authority (policy.toml), else
         the amendment is refused as an out-of-authority decision. The new
@@ -1507,7 +1527,8 @@ class Controller:
         rejection demanded. Replacing the list is explicit: replace_files."""
         if (question is None and acceptance is None and files is None
                 and deps is None and resources is None and kind is None
-                and workload is None and workload_timeout is None):
+                and workload is None and workload_timeout is None
+                and requires_device is None):
             if priority is not None and profile is None:
                 return self.set_priority(op_id, tid, priority=priority, actor=actor)
             if profile is not None and priority is None:
@@ -1553,6 +1574,18 @@ class Controller:
                              else str(t.contract.get("workload", ""))),
                 "workload_timeout": (int(workload_timeout) if workload_timeout is not None
                                      else int(t.contract.get("workload_timeout", 0) or 0))}
+            # #210: the device obligation, tri-state amend (None keeps,
+            # True/False sets). Key absent when false keeps old digests.
+            rd = (requires_device if requires_device is not None
+                  else bool(t.contract.get("requires_device")))
+            if rd:
+                dev = self.capacity.device_resource
+                if not dev or dev not in self.capacity.resources:
+                    raise Rejection(
+                        "requires_device needs [harness] device_resource "
+                        "naming a defined [resources.*] lane (refusing a "
+                        "device ticket that no lane can serialize)")
+                contract["requires_device"] = True
             if contract["kind"] == "validation":
                 if not contract["workload"] or not contract["resources"]:
                     raise Rejection("a validation ticket needs a workload and a resource")
