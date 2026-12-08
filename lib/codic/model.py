@@ -775,6 +775,21 @@ def apply(state: State, ev: Event) -> State:
         e["phase"] = resources.READY
         e["sup"] = None
         e["deadline"] = ""
+    elif ev.type == "resource.busy":
+        # #210 addendum: hook exit 6 - a payload window owns the device.
+        # Back off for retry: acquisition returns to free (the acquire
+        # pass re-runs when the lock drops); restoration keeps draining
+        # with the supervisor cleared (the release pass relaunches).
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["reason"] = p.get("reason", "")
+        if e["phase"] == resources.ACQUIRING:
+            e["phase"] = resources.FREE
+            e["sup"] = None
+            e["deadline"] = ""
+        else:
+            # keep the deadline: the busy retry is bounded by the drain's
+            # original recovery deadline, not reset by each relaunch
+            e["sup"] = ""
     elif ev.type == "resource.release":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["holders"].pop(p["session"], None)

@@ -189,6 +189,18 @@ contract too, not just the claim-time copy. The operator stopgap -
 draining gpu0 while device panes are alive - is no longer needed; with
 the lane holding, a drain would only block the device tickets' claims.
 
+Single window ownership (#210 addendum): a payload that runs its own
+drain/workload/restore window owns the device for its duration; the
+harness hooks refuse while that window is live (host-side lock, hook
+exit 6). Exit 6 is a busy signal, not a failure: the reconciler backs
+off and retries - an acquisition returns to free so the acquire pass
+re-runs once the lock drops, a restore keeps draining and relaunches
+under the drain's original recovery deadline. A live payload window is
+never quarantined; a payload that holds the device past the deadline
+quarantines the lane ("payload window held past the deadline"), and a
+dead payload releases the lock with its process, so recovery still
+completes.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship

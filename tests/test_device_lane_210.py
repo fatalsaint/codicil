@@ -77,9 +77,10 @@ gates = []
 timeout_secs = 30
 [resources.gpu0]
 exclusive = true
+{deadline}
 [resources.gpu0.hooks]
-pre_exec = ["touch {tmp}/pre_exec.done"]
-restore = ["touch {tmp}/restore.done"]
+pre_exec = ["if [ -e {tmp}/window.lock ]; then exit 6; fi; touch {tmp}/pre_exec.done"]
+restore = ["if [ -e {tmp}/window.lock ]; then exit 6; fi; touch {tmp}/restore.done"]
 health = ["touch {tmp}/health.done"]
 """
 
@@ -152,12 +153,14 @@ class HerdrBackend:
         self.agents.stop(name)
 
 
-def make_f(tmp: Path, device=True) -> Codic:
+def make_f(tmp: Path, device=True, deadline_secs=None) -> Codic:
     f = Codic(tmp / ".codic")
     f.ensure()
     f.capacity_path.write_text(CAP_TMPL.format(
         tmp=str(tmp),
-        device='device_resource = "gpu0"' if device else ""))
+        device='device_resource = "gpu0"' if device else "",
+        deadline=(f"recovery_deadline_secs = {int(deadline_secs)}"
+                  if deadline_secs else "")))
     git(f.repo, "init", "-q")
     git(f.repo, "branch", "-M", "main")
     (f.repo / "a.py").write_text("base\n")
@@ -167,8 +170,8 @@ def make_f(tmp: Path, device=True) -> Codic:
     return f
 
 
-def rig(tmp: Path, device=True):
-    f = make_f(tmp, device=device)
+def rig(tmp: Path, device=True, deadline_secs=None):
+    f = make_f(tmp, device=device, deadline_secs=deadline_secs)
     c = Controller(f)
     ag = Agents()
     r = Runner(c, HerdrBackend(ag), cwd=str(f.repo), bin_path=BIN)
@@ -340,6 +343,67 @@ def t_worker_end_runs_restore(tmp):
         f"worker.end freed the device without restoration: {phase(c)}"
     assert settle(r, tmp, until=lambda: phase(c) == "free"), phase(c)
     assert (tmp / "restore.done").exists() and (tmp / "health.done").exists()
+
+
+# -- single window ownership (addendum comment: payload window vs harness) ------
+
+def t_payload_window_busy_retries_acquire(tmp):
+    # the live race: the sweep payload holds its own drain/workload/
+    # restore window (host lock); the harness pre-exec must back off
+    # (exit 6 -> busy -> retry), never quarantine, and acquire once the
+    # payload's window closes
+    f, c, r, ag = rig(tmp)
+    (tmp / "window.lock").write_text("payload owns the device\n")
+    add(c, "A", resources=["gpu0"])
+    r.tick()
+    assert c.state().get("A").status == "implementing"
+    for _ in range(6):
+        time.sleep(0.03)
+        r.tick()
+        assert phase(c) != "quarantined", \
+            "a live payload window must not quarantine the lane"
+        assert ag.started == [], "pane waits behind the payload window"
+    (tmp / "window.lock").unlink()
+    assert settle(r, tmp, until=lambda: bool(ag.started)), \
+        f"lane never came up after the window closed: {phase(c)}"
+    assert phase(c) == "ready", phase(c)
+
+
+def t_payload_window_busy_retries_restore(tmp):
+    # release-side: restore exits 6 while the payload window is live;
+    # the lane keeps draining and retrying until the window closes
+    f, c, r, ag = rig(tmp)
+    add(c, "A", resources=["gpu0"])
+    r.tick()
+    assert settle(r, tmp, until=lambda: ag.started == ["impl-a-a1"])
+    (tmp / "window.lock").write_text("payload still sweeping\n")
+    t = c.state().get("A")
+    c.submit("su-A", "A", worker="w-a", lease_epoch=t.lease_epoch,
+             commit="cafe0000", evidence="e1", actor=IMPL)
+    assert phase(c) == "draining", phase(c)
+    for _ in range(6):
+        time.sleep(0.03)
+        r.tick()
+        assert phase(c) == "draining", \
+            f"busy restore must keep draining, not {phase(c)}"
+    (tmp / "window.lock").unlink()
+    assert settle(r, tmp, until=lambda: phase(c) == "free"), phase(c)
+    assert (tmp / "restore.done").exists()
+
+
+def t_busy_past_deadline_quarantines(tmp):
+    # the retry is bounded: a payload that never releases the lock past
+    # the recovery deadline fences the lane (never assume success)
+    f, c, r, ag = rig(tmp, deadline_secs=1)
+    add(c, "A", resources=["gpu0"])
+    r.tick()
+    assert settle(r, tmp, until=lambda: ag.started == ["impl-a-a1"])
+    (tmp / "window.lock").write_text("payload wedged\n")
+    t = c.state().get("A")
+    c.submit("su-A", "A", worker="w-a", lease_epoch=t.lease_epoch,
+             commit="cafe0000", evidence="e1", actor=IMPL)
+    assert settle(r, tmp, until=lambda: phase(c) == "quarantined"), \
+        f"busy past the deadline must quarantine: {phase(c)}"
 
 
 if __name__ == "__main__":

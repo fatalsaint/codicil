@@ -109,6 +109,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "worker.end":       {"session": True},
     "resource.acquire":   {"resource": True, "session": True, "deadline": True},
     "resource.ready":     {"resource": True},
+    "resource.busy":      {"resource": True, "reason": True},
     "resource.release":   {"resource": True, "session": True, "deadline": False,
                            "sup": False},
     "resource.restore":   {"resource": True, "session": True, "deadline": True},
