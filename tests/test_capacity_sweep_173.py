@@ -204,6 +204,7 @@ def t_dead_implement_reservation_swept(tmp):
     assert "impl-a-a1" in st.reservations and "impl-a-a2" in st.reservations
     assert st.get("A").session == "impl-a-a2"
     rep = reconcile(c, r.backend)
+    rep = reconcile(c, r.backend)   # #198: two observations confirm the loss
     st = c.state()
     assert "impl-a-a1" not in st.reservations, \
         "a ghost implement slot must be swept (#173)"

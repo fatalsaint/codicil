@@ -1232,6 +1232,7 @@ def cmd_doctor(f: Codic, a) -> int:
             from . import backend as backend_mod
             be = backend_mod.get_backend(backend_name, f)
             if be.available():
+                from .intents import Intents
                 from .reconciler import sweepable
                 live = set(be.list_sessions())
                 report["leaked_workers"] = [
@@ -1239,6 +1240,16 @@ def cmd_doctor(f: Codic, a) -> int:
                      "kind": r.get("kind", ""), "ticket": r.get("ticket", "")}
                     for s, r in sorted(st.reservations.items())
                     if sweepable(st, s, r, live)]
+                # #198: the mirror invariant - every live controller-owned
+                # session must hold a ledger slot. A session with a launch
+                # intent, alive in the backend, and no reservation runs
+                # uncounted against role, model, provider and global limits
+                # (the replayed-worker_start shape). A pane that outlived
+                # its retired intent shows here too - briefly during
+                # teardown, permanently when teardown failed.
+                owned = set(Intents(f.intents_dir).by_session())
+                report["uncounted_sessions"] = sorted(
+                    s for s in live if s in owned and s not in st.reservations)
         except Exception:  # noqa: BLE001 - best effort; never fail doctor
             pass
     print(json.dumps(report, sort_keys=True))

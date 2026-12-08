@@ -37,7 +37,7 @@ from pathlib import Path
 from datetime import timedelta
 
 from .controller import Controller, Rejection, _fmt, _parse
-from .fs import now_utc
+from .fs import atomic_write, now_utc
 from .intents import Intents
 
 ACTOR = {"role": "controller", "id": "reconcile"}
@@ -67,6 +67,34 @@ def sweepable(state, session: str, r: dict, live) -> bool:
                 and t.session == session):
             return False
     return True
+
+
+def _miss_path(f, who: str, session: str) -> Path:
+    return f.state / "lifecycle" / f"miss-{who}-{session}.json"
+
+
+def miss_bump(f, session: str, who: str = "sweep") -> int:
+    """Count consecutive observations (per observer) that did NOT see the
+    session. #198: one transient harness failure - an agent-get error or a
+    partial session list - must neither fence live work nor release a live
+    session's slot; release and fencing require two consecutive failed
+    observations. Returns the new count."""
+    p = _miss_path(f, who, session)
+    try:
+        n = int(json.loads(p.read_text()))
+    except (OSError, ValueError):
+        n = 0
+    n += 1
+    p.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(p, json.dumps(n))
+    return n
+
+
+def miss_clear(f, session: str, who: str = "sweep") -> None:
+    try:
+        _miss_path(f, who, session).unlink()
+    except OSError:
+        pass
 
 # #178: consecutive window failures back off exponentially and stop at the
 # cap with a hold + decision. The churn this replaces was unbounded: nine
@@ -410,21 +438,30 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
     #    expires it, so a worker that is starting or waiting on pre-exec is
     #    never cut off.
     for session, r in list(state.reservations.items()):
+        if session in live:
+            miss_clear(c.f, session)
+            continue
         # #195: scope sessions hold a role slot but never lease their
         # ticket, so no lease machinery releases them; qualification,
         # a crash, or a fenced protocol failure must all end at this
         # sweep when the session is not live.
         if not sweepable(state, session, r, live):
             continue
+        # #198: a single transient harness error must not release the
+        # slot of a session that is actually working - confirm the loss
+        # on a second consecutive pass before recording worker.end.
+        if miss_bump(c.f, session) < 2:
+            continue
         kind = r.get("kind")
         try:
-            # scope session names are reused across re-qualifications: a
-            # stable op id would dedup the second release into a leak (#195)
-            opid = (f"wend-{session}-{uuid.uuid4().hex[:8]}"
-                    if kind == "scope" else f"wend-{session}")
-            c.worker_end(opid, session, actor=ACTOR)
+            # op ids are unique per release: session names are reused
+            # across re-dispatch, and a stable op id would dedup the
+            # second worker_end right back into a leak (#195, #198)
+            c.worker_end(f"wend-{session}-{uuid.uuid4().hex[:8]}",
+                         session, actor=ACTOR)
         except Rejection:
             pass
+        miss_clear(c.f, session)
 
     # 3b. #177: release ledger holders whose session is gone. worker.start
     #     reserves holders; worker.end releases them only while the matching

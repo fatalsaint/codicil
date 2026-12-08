@@ -319,6 +319,7 @@ def t_dead_intent_fences_once(tmp):
     f, c, r, ag = rig(tmp, **{"rev-a-123456": "gone"})
     review_ready(c, r, ag, tmp)
     key = r._guard_key("review", c.state().get("A"))
+    r._finalize_agents()   # #198: first observation, no action yet
     acts = r._finalize_agents()
     assert "rev-a-123456" in acts
     assert r._guards_read()[key] == 1
@@ -344,6 +345,7 @@ def t_guarded_dead_intent_retires_without_refence(tmp):
     import json
     from codic import fs
     fs.atomic_write(r._guards_path(), json.dumps(guards))
+    r._finalize_agents()   # #198: first observation, no action yet
     acts = r._finalize_agents()
     assert "rev-a-123456" in acts
     assert r._guards_read()[key] == 273, "retire-only must not touch the guard"
@@ -407,6 +409,7 @@ def t_unexpected_exit_fences_promptly(tmp):
     r.intents.record("launch-A-1", kind="worker", ticket="A",
                      session="impl-a1-a1", cmd=[], cwd=str(tmp / "clone"),
                      env={"model": "cheap", "commit": ""}, lease_epoch=epoch)
+    r._finalize_agents()   # #198: first observation, no action yet
     acts = r._finalize_agents()
     t = c.state().get("A")
     assert acts == ["impl-a1-a1"]
@@ -470,6 +473,7 @@ def t_stale_submission_is_refused(tmp):
                      session="impl-a1-a1", cmd=[], cwd=str(tmp / "clone"),
                      env={"model": "cheap", "commit": ""}, lease_epoch=epoch)
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     # the dead agent's late submission for the fenced epoch cannot land
     try:
         c.submit("su-late", "A", worker="w-a", lease_epoch=epoch,
