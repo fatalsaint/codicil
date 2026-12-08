@@ -831,6 +831,23 @@ sys.exit(0 if ok else 1)
         return (f"finalize refused (rc {rc}); committed work may sit in the "
                 "attempt worktree")
 
+    def _scope_revalidation(self, t) -> bool:
+        """#199: the source-moved revalidation candidate, exactly the
+        dispatch branch in _scope_tickets. The contract digest does NOT
+        move when only HEAD moves, so the scope landed predicate stays
+        true while revalidation is pending: retiring that pane on the
+        next tick re-dispatches it forever - the revision never updates
+        while its session never survives a tick."""
+        if not self.c.capacity.qualification_enforced:
+            return False
+        q = t.qualification or {}
+        if not q or q.get("digest") != contracts.digest(t.contract):
+            return False
+        head = self._head()
+        rev = str(q.get("revision", ""))
+        return bool(planning.qualification_block(t) == "" and rev and head
+                    and rev != head and self._qual_source_moved(rev, head, t))
+
     def _qual_source_moved(self, rev: str, head: str, t) -> bool:
         """#179: did the source move through files this ticket's scope
         touches between qualification and now? Unrelated commits must NOT
@@ -1498,7 +1515,12 @@ sys.exit(0 if ok else 1)
             t = state.get(tid)
             env = intent.get("env") or {}
             epoch = int(intent.get("lease_epoch") or 0)
-            if _submission_landed(t, kind):
+            if _submission_landed(t, kind) and not (
+                    kind == "scope" and t is not None
+                    and self._scope_revalidation(t)):
+                # #199: a revalidation candidate is NOT landed - the pane
+                # must survive to record the new revision, or dispatch and
+                # release loop every tick
                 if kind == "recover" and intent.get("cwd"):
                     from . import worktree as _wt
                     _wt.cleanup(str(intent.get("cwd")))
