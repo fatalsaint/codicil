@@ -575,9 +575,28 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                     if sup:
                         supervisor.clear(sup)
                 else:
+                    # #210 addendum: exit 6 means a payload window holds
+                    # the device - the ticket's own drain/workload/restore
+                    # sequence is the single owner right now. Back off and
+                    # retry; never quarantine a live payload window.
+                    results = res.get("results") or []
+                    busy = bool(results) and results[-1].get("rc") == 6
+                    if busy and expired:
+                        # the payload held the window past the recovery
+                        # deadline: fence it, never assume success
+                        why = "payload window held past the deadline"
+                    elif busy:
+                        if sup:
+                            supervisor.clear(sup)
+                        c.resource_busy(
+                            f"rbusy-{name}-{sup}-{rnd}", name,
+                            reason="payload window holds the device (exit 6)",
+                            actor=ACTOR)
+                        continue
+                    else:
+                        why = f"hook failed for {name}"
                     c.resource_quarantine(f"rq-{name}-{sup}-{rnd}", name,
-                                          reason=f"hook failed for {name}",
-                                          actor=ACTOR)
+                                          reason=why, actor=ACTOR)
                 continue
             alive = supervisor.live(sup) if sup else False
             if expired or not alive:

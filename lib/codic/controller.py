@@ -902,6 +902,25 @@ class Controller:
             return {"resource": resource}, {"resource": resource, "phase": "ready"}
         return self._transact(op_id, "resource.ready", None, actor, build)
 
+    def resource_busy(self, op_id, resource, *, reason, actor) -> Outcome:
+        """#210 addendum: a hook exited 6 - a payload window holds the
+        device right now (the ticket's own drain/workload/restore
+        sequence owns it; the operator's host-side lock makes the hooks
+        refuse). Single window ownership: the harness backs off and
+        retries instead of failing or quarantining. An acquisition
+        returns to free so the acquire pass re-runs once the lock drops;
+        a restore keeps draining with the supervisor cleared so the
+        release pass relaunches. A dead payload releases the lock with
+        the process, and the recovery deadline still bounds the wait."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            if e["phase"] not in (res_mod.ACQUIRING, res_mod.DRAINING):
+                raise Rejection(
+                    f"resource {resource!r} is {e['phase']}, not acquiring/draining")
+            return ({"resource": resource, "reason": str(reason or "")},
+                    {"resource": resource, "phase": e["phase"]})
+        return self._transact(op_id, "resource.busy", None, actor, build)
+
     def resource_release(self, op_id, resource, *, session, deadline=None, sup=None,
                          actor) -> Outcome:
         """A holder finishes. If it is the last and the resource needs

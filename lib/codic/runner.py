@@ -2530,7 +2530,7 @@ sys.exit(0 if ok else 1)
             deadline = _plus(cap.resource_recovery_deadline(name))
             try:
                 # #210: holder-scoped op id (see window branch above);
-                # the deadline keeps a retry after resource_failed fresh.
+                # the deadline keeps a retry after resource_busy fresh.
                 c.resource_acquire(f"racq-{name}-{sess}-{deadline}", name,
                                    session=sup, deadline=deadline, actor=RES)
                 self.sup.launch(sup, hooks,
@@ -2591,10 +2591,18 @@ sys.exit(0 if ok else 1)
                 hooks = (cap.resource_hooks(name).get("restore") or []) + \
                         (cap.resource_hooks(name).get("health") or [])
                 sup = f"sup-{name}-rel"
-                deadline = _plus(cap.resource_recovery_deadline(name))
+                # #210 addendum: a busy retry relaunches under the drain's
+                # original deadline, so the wait stays bounded; a fresh
+                # drain gets a new one
+                deadline = str(e.get("deadline") or "") or \
+                    _plus(cap.resource_recovery_deadline(name))
                 try:
-                    c.resource_restore(f"rrst-{name}-{deadline}", name, session=sup,
-                                       deadline=deadline, actor=RES)
+                    # gen-scoped: busy relaunches reuse the deadline, so
+                    # the op id must vary per round (each applied restore
+                    # bumps gen)
+                    c.resource_restore(
+                        f"rrst-{name}-{deadline}-{int(e.get('gen', 0))}",
+                        name, session=sup, deadline=deadline, actor=RES)
                     self.sup.launch(sup, hooks,
                                     timeout=cap.resource_recovery_deadline(name))
                     acts.append(f"restore:{name}")
