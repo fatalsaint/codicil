@@ -252,6 +252,48 @@ def t_unrelated_head_move_does_not_dispatch(tmp):
     assert len(ag.started) == 1, ag.started
 
 
+def t_blocked_dependency_deps_cleared_pane_survives(tmp):
+    # #202: the qual_requalify dispatch branch - blocked_dependency whose
+    # deps have merged. The contract never changed, so the #199 gate
+    # missed it and the pane retired next tick: same storm, new trigger.
+    f, c, r, ag = rig(tmp)
+    add(c, "B")
+    add(c, "A")
+    c.amend_ticket("dep-A", "A", deps=["B"], actor=MAINT)
+    c.ticket_qualify("qB", "B", by="arch-b", outcome="qualified", actor=ARCH)
+    # B reaches done the mechanical way: claim, submit, accept, approve,
+    # merge - the fleet's real path
+    cl = c.claim("cl-B", "B", worker="w-B", actor=MAINT, session="impl-b")
+    c.submit("su-B", "B", worker="w-B",
+             lease_epoch=cl.result["lease_epoch"], commit="c1",
+             evidence="ev", actor=MAINT)
+    c.verdict("vd-B", "B", decision="accept", reviewer="rv", review_of="c1",
+              model_id="arc", findings=["ok"], actor=MAINT)
+    c.approve("ap-B", "B", decision="accept", approver="ap", review_of="c1",
+              findings=["ok"], model_id="arc", actor=MAINT)
+    c.merge_start("ms-B", "B", actor=MAINT)
+    c.merge_complete("mc-B", "B", merge_commit="m1", actor=MAINT)
+    assert c.state().get("B").status == "done", c.state().get("B").status
+    # A qualified blocked_dependency at the current digest; the dep is
+    # done, so qual_requalify is true and the dispatch branch fires
+    c.ticket_qualify("qA-block", "A", by="arch-a", outcome="blocked_dependency",
+                     reason="waiting on B", actor=ARCH)
+    # deps done -> qual_requalify true -> dispatch; the tick that used to
+    # kill the pane must leave it alive
+    assert r._scope_tickets() == ["A"], "deps-cleared revalidation dispatches"
+    name = ag.started[-1][0]
+    rep = r.tick()
+    assert name not in rep["finalized"], rep["finalized"]
+    assert name in r.intents.by_session(), "the revalidation pane survives"
+    # re-qualification ends it
+    c.ticket_qualify("qA-done", "A", by=name, outcome="qualified",
+                     actor=ARCH)
+    acts = r._finalize_agents()
+    assert name in acts, acts
+    assert [s for s, res in c.state().reservations.items()
+            if res.get("kind") == "scope"] == []
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("t_"):
