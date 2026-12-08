@@ -98,11 +98,13 @@ off mid-read either: reconciliation classifies a scope session as busy while
 its ticket's lease epoch is unchanged (the session does not lease the ticket -
 the ticket stays proposed), and only a superseded epoch fences it (#189).
 
-The pin itself fails closed (#192). A model with no `agent_model` bound is a
-misconfiguration, not a license to launch unpinned: writing the clone config
-raises, and every launch path refuses the dispatch (journal-visible, with the
-reason in the blocked report) rather than starting a session that would
-resolve the operator's global config - the metered-fallback path. The same
+The pin itself fails closed (#192) and covers every interactive launch,
+including the boot planner's temporary pane (#194). A model with no
+`agent_model` bound is a misconfiguration, not a license to launch unpinned:
+writing the clone config raises, and every launch path refuses the dispatch
+(journal-visible, with the reason in the blocked report) rather than starting
+a session that would resolve the operator's global config - the
+metered-fallback path. The same
 issue closed the orphan-pane hole: a pane that outlives its scope clone loses
 its project directory and silently inherits that global config, so before a
 re-dispatch deletes a scope clone, reconciliation stops the sessions on it
