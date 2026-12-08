@@ -142,6 +142,15 @@ is older than HEAD is revalidating, so the scope session is NOT landed
 even though the digest matches - it survives until the new revision is
 journalled, instead of being retired and re-dispatched every tick.
 
+A failed integrator launch is bounded and visible (#203): the failure
+prints (`recover launch failed ...`), lands in the blocked report, and
+counts against the recover guard - at the cap the stage stops
+re-claiming until an evidence change or `codic attempts clear` re-arms
+it, so `resolve_epoch` cannot storm while nothing launches. The herdr
+agent-start readiness wait is `[harness] start_timeout_secs` (default
+60): a cold model cache or large recovery worktree that needs longer
+gets it configured instead of failing silently.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship

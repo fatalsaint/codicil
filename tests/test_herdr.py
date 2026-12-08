@@ -307,7 +307,7 @@ timeout_secs = 30
     pins: list = []
 
     class FakeH:
-        def __init__(self, session="", workspace=""):
+        def __init__(self, session="", workspace="", start_timeout_secs=60):
             pass
 
         def start(self, name, kind, cwd, args=None, label=""):

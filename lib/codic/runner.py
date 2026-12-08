@@ -1287,7 +1287,11 @@ sys.exit(0 if ok else 1)
                         env={"model": model})))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                # #203: never silent - a swallowed launch error looked
+                # like an idle tick while the stage re-dispatched
+                print(f"review launch failed for ticket {t.id} ({agent}): "
+                      f"{e!r}", file=sys.stderr)
                 # only ever the agent's own review worktree: reviewdir may
                 # have fallen back to cwd (the operator's checkout), and
                 # deleting THAT destroys the repo (#192 test caught it)
@@ -1386,7 +1390,11 @@ sys.exit(0 if ok else 1)
                         env={"model": model})))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                # #203: never silent - a swallowed launch error looked
+                # like an idle tick while the stage re-dispatched
+                print(f"approve launch failed for ticket {t.id} ({agent}): "
+                      f"{e!r}", file=sys.stderr)
                 # only ever the agent's own review worktree: reviewdir may
                 # have fallen back to cwd (the operator's checkout), and
                 # deleting THAT destroys the repo (#192 test caught it)
@@ -2747,6 +2755,20 @@ sys.exit(0 if ok else 1)
             del notes[tid]
             self._lc_write("mergeinfra", notes)
 
+    def _recover_launch_failed(self, t, agent: str, exc: Exception) -> None:
+        """#203: a failed integrator launch was swallowed silently and the
+        next tick re-claimed - T07 burned resolve_epoch 475 with zero log
+        lines while RECOVER_CAP (bound to attempts, which no launch
+        failure increments) never fired. Count the failure against the
+        recover guard (bounded, re-armed by an evidence change or
+        `codic attempts clear`), print it like the scope stage, and
+        surface it in the blocked report."""
+        print(f"recover launch failed for ticket {t.id} ({agent}): {exc!r}",
+              file=sys.stderr)
+        self._guard_bump("recover", t)
+        self._blocked_note("recover", t.id,
+                           Rejection(f"integrator launch failed: {exc!r}"))
+
     def _recover(self) -> list[str]:
         """Dispatch integration resolvers (issue #142). Real execution only:
         resolution needs a live agent on a conflict worktree; in mock/test
@@ -2820,12 +2842,13 @@ sys.exit(0 if ok else 1)
                 conflicts = [p for p in subprocess.run(
                     ["git", "-C", str(recdir), "ls-files", "-u"],
                     capture_output=True, text=True).stdout.splitlines() if p.strip()]
-            except Exception:  # noqa: BLE001 - infra; retry next tick
+            except Exception as e:  # noqa: BLE001 - infra, but never silent
                 try:
                     self.c.worker_end(f"wend-{agent}-{epoch}", agent,
                                       actor=INTEG)
                 except Rejection:
                     pass
+                self._recover_launch_failed(t, agent, e)
                 continue
             if clean:
                 # The target already reconciles cleanly: commit the merge and
@@ -2850,13 +2873,14 @@ sys.exit(0 if ok else 1)
                     integrator=agent))
                 if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
                     self.agents.press_enter(agent)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 - never silent (#203)
                 worktree.cleanup(recdir)
                 try:
                     self.c.worker_end(f"wend-{agent}-{epoch}", agent,
                                       actor=INTEG)
                 except Rejection:
                     pass
+                self._recover_launch_failed(t, agent, e)
                 continue
             self.intents.record(f"recover-{t.id}-r{epoch}", kind="recover",
                                 ticket=t.id, session=agent, cmd=[],
