@@ -136,6 +136,12 @@ nor fences its live work. `codic doctor` checks the mirror invariant as
 `uncounted_sessions`: a live session with a launch intent and no
 reservation.
 
+Source-moved revalidation (#179) keeps its pane (#199): a ticket
+qualified at the current contract digest whose qualification revision
+is older than HEAD is revalidating, so the scope session is NOT landed
+even though the digest matches - it survives until the new revision is
+journalled, instead of being retired and re-dispatched every tick.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship
