@@ -843,6 +843,12 @@ sys.exit(0 if ok else 1)
         q = t.qualification or {}
         if not q or q.get("digest") != contracts.digest(t.contract):
             return False
+        # #202: the other revalidation branch - a blocked outcome whose
+        # blocking condition has verifiably cleared (deps merged,
+        # reservation free). The contract never changed either, so
+        # without this the pane retired next tick exactly like #199.
+        if planning.qual_requalify(self.c.state(), t):
+            return True
         head = self._head()
         rev = str(q.get("revision", ""))
         return bool(planning.qualification_block(t) == "" and rev and head
