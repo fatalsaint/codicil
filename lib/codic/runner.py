@@ -42,7 +42,7 @@ from .controller import Controller, Rejection, _fmt, _parse
 from .fs import now_utc, sha256_bytes
 from .intents import Intents
 from .merge import GitMergeBackend, MockMergeBackend
-from .reconciler import reconcile
+from .reconciler import reconcile, miss_bump, miss_clear
 from .supervisor import Supervisor
 
 
@@ -582,7 +582,8 @@ sys.exit(0 if ok else 1)
         if self._stage_guarded("acceptance", t):
             return False
         try:
-            self.c.worker_start(f"wstart-{agent}", agent, role=t.role,
+            self.c.worker_start(f"wstart-{agent}-{uuid.uuid4().hex[:8]}",
+                                agent, role=t.role,
                                 ticket=t.id, kind="acceptance", model=model,
                                 resources=[], actor=INTEG)
         except Rejection:
@@ -600,7 +601,8 @@ sys.exit(0 if ok else 1)
         if self.execution == "real" and self.agents is not None:
             from . import agent_worker
             if not model:
-                self.c.worker_end(f"wend-{agent}", agent, actor=INTEG)
+                self.c.worker_end(f"wend-{agent}-{uuid.uuid4().hex[:8]}",
+                                  agent, actor=INTEG)
                 return False
             kind = self.c.capacity.agent_kind(model)
             try:
@@ -618,7 +620,9 @@ sys.exit(0 if ok else 1)
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
                 try:
-                    self.c.worker_end(f"wend-{agent}", agent, actor=INTEG)
+                    self.c.worker_end(
+                        f"wend-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                        actor=INTEG)
                 except Rejection:
                     pass
                 return False
@@ -1213,10 +1217,12 @@ sys.exit(0 if ok else 1)
                               "capacity; holding the review"))
                 continue   # hold: no independent reviewer capacity
             try:
-                self.c.worker_start(f"wstart-{agent}", agent, role="reviewer",
-                                    ticket=t.id, kind="review", model=model,
-                                    resources=self._worker_resources("reviewer", model),
-                                    actor=REV)
+                self.c.worker_start(
+                    f"wstart-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                    role="reviewer",
+                    ticket=t.id, kind="review", model=model,
+                    resources=self._worker_resources("reviewer", model),
+                    actor=REV)
             except Rejection as exc:
                 self._blocked_note("review", t.id, exc)
                 continue
@@ -1232,7 +1238,9 @@ sys.exit(0 if ok else 1)
             except Exception as e:  # noqa: BLE001 - #192: no pin, no launch
                 worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 try:
-                    self.c.worker_end(f"wend-{agent}", agent, actor=REV)
+                    self.c.worker_end(
+                        f"wend-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                        actor=REV)
                 except Rejection:
                     pass
                 self._blocked_note("review", t.id, Rejection(str(e)))
@@ -1262,7 +1270,9 @@ sys.exit(0 if ok else 1)
                 # deleting THAT destroys the repo (#192 test caught it)
                 worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 try:
-                    self.c.worker_end(f"wend-{agent}", agent, actor=REV)
+                    self.c.worker_end(
+                        f"wend-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                        actor=REV)
                 except Rejection:
                     pass
                 continue
@@ -1309,10 +1319,12 @@ sys.exit(0 if ok else 1)
                 self._approver_held(t)
                 continue
             try:
-                self.c.worker_start(f"wstart-{agent}", agent, role="approver",
-                                    ticket=t.id, kind="approve", model=model,
-                                    resources=self._worker_resources("approver", model),
-                                    actor=APP)
+                self.c.worker_start(
+                    f"wstart-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                    role="approver",
+                    ticket=t.id, kind="approve", model=model,
+                    resources=self._worker_resources("approver", model),
+                    actor=APP)
             except Rejection as exc:
                 self._blocked_note("approve", t.id, exc)
                 continue
@@ -1328,7 +1340,9 @@ sys.exit(0 if ok else 1)
             except Exception as e:  # noqa: BLE001 - #192: no pin, no launch
                 worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 try:
-                    self.c.worker_end(f"wend-{agent}", agent, actor=APP)
+                    self.c.worker_end(
+                        f"wend-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                        actor=APP)
                 except Rejection:
                     pass
                 self._blocked_note("approve", t.id, Rejection(str(e)))
@@ -1355,7 +1369,9 @@ sys.exit(0 if ok else 1)
                 # deleting THAT destroys the repo (#192 test caught it)
                 worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
                 try:
-                    self.c.worker_end(f"wend-{agent}", agent, actor=APP)
+                    self.c.worker_end(
+                        f"wend-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                        actor=APP)
                 except Rejection:
                     pass
                 continue
@@ -1524,6 +1540,8 @@ sys.exit(0 if ok else 1)
                 acts.append(name)
                 continue
             st = self.agents.status(name)
+            if st != "gone":
+                miss_clear(self.c.f, name, who="finalize")
             if (st != "gone" and kind in ("worker", "acceptance")
                     and t is not None and t.status == "implementing"
                     and epoch == t.lease_epoch):
@@ -1542,6 +1560,12 @@ sys.exit(0 if ok else 1)
                 except Rejection:
                     pass
             if st == "gone":
+                if miss_bump(self.c.f, name, who="finalize") < 2:
+                    # #198: one transient agent-get failure must not fence
+                    # live work - and a fenced-then-respawned session is
+                    # exactly how an uncounted pane was born. Confirm the
+                    # loss on the next tick before protocol failure.
+                    continue
                 if t is not None and self._stage_guarded(kind, t):
                     # Already fenced and guarded: retire the dead intent, do
                     # not re-fence. Re-fencing here inflated the guard every
@@ -1886,6 +1910,10 @@ sys.exit(0 if ok else 1)
             except Exception:  # noqa: BLE001 - never block retirement
                 pass
         self._lc_clear(name)
+        # #198: the gone-observation counters are keyed by session name;
+        # a re-dispatch under the same name must start from zero
+        miss_clear(self.c.f, name, who="finalize")
+        miss_clear(self.c.f, name, who="sweep")
 
     def _unsubmitted_commit(self, intent: dict) -> str:
         """A commit ahead of the attempt's base in the intent's clone (''
@@ -2149,7 +2177,8 @@ sys.exit(0 if ok else 1)
         for n, it in list(self.intents.by_session().items()):
             if str(it.get("ticket") or "") == t.id and it.get("kind") == kind:
                 try:
-                    self.c.worker_end(f"wend-{n}", n, actor=actor)
+                    self.c.worker_end(f"wend-{n}-{uuid.uuid4().hex[:8]}",
+                                      n, actor=actor)
                 except Rejection:
                     pass
                 if self.agents is not None:
@@ -2383,10 +2412,12 @@ sys.exit(0 if ok else 1)
                               "capacity; holding the review"))
                 continue
             try:
-                self.c.worker_start(f"wstart-{session}", session, role="reviewer",
-                                    ticket=t.id, kind="review", model=model,
-                                    resources=self._worker_resources("reviewer", model),
-                                    actor=REV)
+                self.c.worker_start(
+                    f"wstart-{session}-{uuid.uuid4().hex[:8]}", session,
+                    role="reviewer",
+                    ticket=t.id, kind="review", model=model,
+                    resources=self._worker_resources("reviewer", model),
+                    actor=REV)
             except Rejection as exc:
                 self._blocked_note("review", t.id, exc)
                 continue
@@ -2438,10 +2469,12 @@ sys.exit(0 if ok else 1)
                 self._approver_held(t)
                 continue
             try:
-                self.c.worker_start(f"wstart-{session}", session, role="approver",
-                                    ticket=t.id, kind="approve", model=model,
-                                    resources=self._worker_resources("approver", model),
-                                    actor=APP)
+                self.c.worker_start(
+                    f"wstart-{session}-{uuid.uuid4().hex[:8]}", session,
+                    role="approver",
+                    ticket=t.id, kind="approve", model=model,
+                    resources=self._worker_resources("approver", model),
+                    actor=APP)
             except Rejection as exc:
                 self._blocked_note("approve", t.id, exc)
                 continue
@@ -3080,7 +3113,8 @@ sys.exit(0 if ok else 1)
                "CODIC_BIN": self.bin, "CODIC_CONTROL": self.control,
                "CODIC_PLAN_SIG": sig, "CODIC_PLAN_CONTEXT": context}
         try:
-            self.c.worker_start(f"wstart-planner-{sig[:8]}", "planner", role="planner",
+            self.c.worker_start(f"wstart-planner-{uuid.uuid4().hex[:8]}",
+                                "planner", role="planner",
                                 ticket="", kind="plan", model=None, actor=REV)
         except Rejection:
             return []
@@ -3109,7 +3143,9 @@ sys.exit(0 if ok else 1)
                 return ["planner"]
             except OSError:
                 try:
-                    self.c.worker_end(f"wend-planner-{sig[:8]}", "planner", actor=REV)
+                    self.c.worker_end(
+                        f"wend-planner-{uuid.uuid4().hex[:8]}", "planner",
+                        actor=REV)
                 except Rejection:
                     pass
                 return []

@@ -214,6 +214,7 @@ def t_gone_no_work_gets_turn(tmp):
     intent(r, clone, base, epoch)
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     assert "corr-a-e1" in ag.started, ag.started
     assert not [e for e in events(f) if e.type == "attempt.fail"]
     assert c.state().get("A").status == "implementing"
@@ -225,8 +226,10 @@ def t_gone_after_turn_has_distinguishing_reason(tmp):
     intent(r, clone, base, epoch)
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()                                  # turn dispatched
+    r._finalize_agents()                                  # #198: confirmed
     ag.statuses["corr-a-e1"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()                                  # #198: confirmed
     fails = [e for e in events(f) if e.type == "attempt.fail"]
     assert len(fails) == 1, fails
     reason = fails[0].payload["reason"]
@@ -242,6 +245,7 @@ def t_no_turn_when_lease_nearly_gone(tmp):
     intent(r, clone, base, epoch)
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     assert ag.started == []
     fails = [e for e in events(f) if e.type == "attempt.fail"]
     assert len(fails) == 1
@@ -276,6 +280,7 @@ def t_evidence_only_change_is_the_shape(tmp):
     (Path(clone) / "opencode.json").write_text('{"model": "x"}\n')
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     assert "corr-a-e1" in ag.started, ag.started
     assert not [e for e in events(f) if e.type == "attempt.fail"]
 
@@ -360,14 +365,17 @@ def t_new_attempt_may_be_corrected_again(tmp):
     intent(r, clone, base, epoch)
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()                        # turn spent on e1
+    r._finalize_agents()                        # #198: confirmed
     ag.statuses["corr-a-e1"] = "gone"
     r._finalize_agents()                        # e1 burned -> proposed
+    r._finalize_agents()                        # #198: confirmed
     epoch2 = int(c.claim("cl-A-2", "A", worker="w-a2", actor=IMPL)
                  .result["lease_epoch"])
     intent(r, clone, base, epoch2, session="w-a2",
            env_extra={"worker": "w-a2"})
     ag.statuses["w-a2"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()                        # #198: confirmed
     assert f"corr-a-e{epoch2}" in ag.started, ag.started   # bounded per attempt
 
 
@@ -377,9 +385,11 @@ def t_corrections_prune_with_attempts(tmp):
     intent(r, clone, base, epoch)
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     assert f"A|e{epoch}" in read_corrections(f)
     ag.statuses["corr-a-e1"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: confirmed
     # a later corrective dispatch prunes stale attempt marks
     epoch2 = int(c.claim("cl-A-2", "A", worker="w-a2", actor=IMPL)
                  .result["lease_epoch"])
@@ -387,6 +397,7 @@ def t_corrections_prune_with_attempts(tmp):
            env_extra={"worker": "w-a2"})
     ag.statuses["w-a2"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: confirmed
     notes = read_corrections(f)
     assert "A|e1" not in notes and f"A|e{epoch2}" in notes, notes
 

@@ -183,6 +183,7 @@ def t_live_session_renews_lease(tmp):
     # a gone session gets no renewal; it gets the protocol failure
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     t = c.state().get("A")
     assert t.status == "proposed", t.status
 
@@ -207,6 +208,7 @@ def t_gone_with_commit_records_orphan(tmp):
     intent(r, cwd, base, epoch)
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     t = c.state().get("A")
     assert t.orphaned["commit"] == sha, t.orphaned
     assert t.orphaned["lease_epoch"] == epoch
@@ -233,6 +235,7 @@ def t_orphan_survives_lease_expiry(tmp):
                    actor={"role": "controller", "id": "reconcile"})
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()          # fence refuses attempt.fail; the work lands
+    r._finalize_agents()          # #198: confirmed
     t = c.state().get("A")
     assert t.orphaned["commit"] == sha, t.orphaned
     orph = [e for e in events(f) if e.type == "work.orphaned"]
@@ -257,6 +260,7 @@ def t_missing_clone_never_crashes(tmp):
     intent(r, str(tmp / "gone-dir"), "0" * 40, epoch)
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     assert c.state().get("A").orphaned == {}
     assert c.state().get("A").status == "proposed"
 
@@ -268,6 +272,7 @@ def t_replay_survives(tmp):
     intent(r, cwd, base, epoch)
     ag.statuses["w-a"] = "gone"
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     fresh = Controller(f)
     assert fresh.state().get("A").orphaned["commit"] == sha
 

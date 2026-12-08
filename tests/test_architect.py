@@ -422,6 +422,7 @@ def t_idle_without_scope_gets_correction_then_fences(tmp):
         ag.statuses.pop("arch-a", None)
         ag.statuses["arch-a"] = "gone"
         r._finalize_agents()
+        r._finalize_agents()         # #198: two observations confirm
     assert [v for k, v in r._guards_read().items()
             if k.startswith("scope:A")] == [3], r._guards_read()
     assert r._scope_tickets() == []

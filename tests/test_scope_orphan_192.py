@@ -226,8 +226,10 @@ def t_orphan_pane_closed_before_recreate(tmp):
     assert ag.panes, "pane outlives the clone"
     # the slot is still reserved by the dead session - in production the
     # reconcile sweep releases it before the scope phase runs (#195);
-    # worker_start would refuse the reused session name until then
+    # worker_start would refuse the reused session name until then.
+    # #198: two consecutive observations confirm the loss.
     from codic.reconciler import reconcile
+    reconcile(c, r.backend)
     reconcile(c, r.backend)
     assert r._scope_tickets() == ["A"], "re-dispatch proceeds"
     assert f"pane-{name}" in ag.closed_panes, \

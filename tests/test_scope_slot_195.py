@@ -229,19 +229,22 @@ def t_dead_scope_session_swept_by_reconcile(tmp):
     op = str(r.intents.by_session()[name].get("op_id") or "")
     r.intents.remove(op)
     reconcile(c, r.backend)
+    reconcile(c, r.backend)   # #198: two consecutive observations confirm
     assert scope_sessions(c) == [], \
         f"dead scope session leaked its slot: {c.state().reservations}"
 
 
 def t_crashed_scope_requalifies_same_tick(tmp):
-    # the crash path end to end: reconcile sweeps the slot, finalize
-    # retires the dead intent (a refused worker_end must not strand it),
-    # and the scope phase re-dispatches - all in one tick
+    # the crash path end to end: two ticks confirm the loss (#198), then
+    # reconcile sweeps the slot, finalize retires the dead intent (a
+    # refused worker_end must not strand it), and the scope phase
+    # re-dispatches
     f, c, r, ag = rig(tmp)
     add(c, "A")
     assert r._scope_tickets() == ["A"]
     name = ag.started[0][0]
     ag.statuses[name] = "gone"
+    r.tick()
     r.tick()
     assert len(ag.started) == 2, ag.started   # session name is deterministic
     assert scope_sessions(c) == [name], \

@@ -163,6 +163,7 @@ def t_refused_transition_keeps_intent_and_surfaces(tmp):
     r.intents.record("launch-A-1", kind="worker", ticket="A",
                      session="impl-a-a1", cmd=[], cwd=str(tmp / "clone"),
                      env={"worker": "w-ghost"}, lease_epoch=epoch)
+    r._finalize_agents()   # #198: first observation, no action yet
     acts = r._finalize_agents()
     assert "impl-a-a1" in acts
     t = c.state().get("A")
@@ -192,6 +193,7 @@ def t_accepted_transition_retires_intent(tmp):
                      session="impl-a-a1", cmd=[], cwd=str(tmp / "clone"),
                      env={}, lease_epoch=epoch)
     r._finalize_agents()
+    r._finalize_agents()   # #198: two observations confirm the loss
     t = c.state().get("A")
     assert t.status == "proposed", t.status          # fenced normally
     assert not r.intents.read()

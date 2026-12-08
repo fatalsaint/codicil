@@ -124,6 +124,18 @@ a leak. `codic doctor` reports `leaked_workers` - reservations the sweep
 would release while the session is gone - so a stopped runner's leak is
 visible instead of a silent deadlock at limit 1.
 
+Every dispatch op id carries a per-launch nonce, start and end alike
+(#198): session names are reused, and a name-derived op id lets journal
+dedup replay a released dispatch's cached `worker.start` - the runner
+takes the replay for a granted slot and launches a pane with no ledger
+entry, uncounted against role, model, provider and global limits. A
+session is also only declared dead after two consecutive failed
+observations (the sweep and the finalize fence keep separate counters),
+so one transient harness error neither releases a working session's slot
+nor fences its live work. `codic doctor` checks the mirror invariant as
+`uncounted_sessions`: a live session with a launch intent and no
+reservation.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship
