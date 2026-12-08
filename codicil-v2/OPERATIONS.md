@@ -151,6 +151,14 @@ agent-start readiness wait is `[harness] start_timeout_secs` (default
 60): a cold model cache or large recovery worktree that needs longer
 gets it configured instead of failing silently.
 
+An integration resolution ends the integrator's slot (#206):
+`resolution_submit` releases the held resources, and the runner records
+`worker.end` when the ticket leaves `integration_conflict` - a conflict
+no longer burns a provider seat permanently. A dead `int-<tid>` pane is
+swept like any other session kind, which also frees the stale
+reservation that used to block the recover stage's re-dispatch, and
+`codic doctor` lists recover zombies under `leaked_workers`.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship

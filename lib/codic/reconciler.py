@@ -42,8 +42,9 @@ from .intents import Intents
 
 ACTOR = {"role": "controller", "id": "reconcile"}
 
-# reservation kinds the dead-session sweep may release (#173, #195)
-SWEEP_KINDS = ("review", "approve", "acceptance", "implement", "scope")
+# reservation kinds the dead-session sweep may release (#173, #195, #206)
+SWEEP_KINDS = ("review", "approve", "acceptance", "implement", "scope",
+               "recover")
 
 
 def sweepable(state, session: str, r: dict, live) -> bool:
@@ -66,6 +67,9 @@ def sweepable(state, session: str, r: dict, live) -> bool:
         if (t is not None and t.status == "implementing"
                 and t.session == session):
             return False
+    # recover needs no ownership exception: a dead int-<tid> pane means
+    # the recover stage replaces the resolver next tick, and the stale
+    # reservation would only block the re-dispatch's worker_start (#206)
     return True
 
 

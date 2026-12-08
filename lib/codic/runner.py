@@ -1538,6 +1538,19 @@ sys.exit(0 if ok else 1)
                 if kind == "recover" and intent.get("cwd"):
                     from . import worktree as _wt
                     _wt.cleanup(str(intent.get("cwd")))
+                if kind == "recover":
+                    # #206: resolution_submit releases the held resources
+                    # but not the slot - every conflict permanently burned
+                    # a provider seat (int-t44 held a qwen slot 4h after
+                    # T44 merged; the single-qwen approver route starved).
+                    # Unique op id: int-<tid> is reused across recovery
+                    # rounds, a stable id dedups the second release.
+                    try:
+                        self.c.worker_end(
+                            f"wend-{name}-{uuid.uuid4().hex[:8]}", name,
+                            actor=INTEG)
+                    except Rejection:
+                        pass
                 if kind == "scope":
                     # #195: nothing else releases a scope reservation - the
                     # architect never leases its ticket, and the sweep below
