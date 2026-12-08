@@ -201,6 +201,21 @@ quarantines the lane ("payload window held past the deadline"), and a
 dead payload releases the lock with its process, so recovery still
 completes.
 
+The build cache is garbage collected (#211): the fleet's build wrapper
+keys one cargo target dir per worktree path under
+`[harness] cache_root`/target, and nothing used to remove them - the
+cache filled the disk and killed the runner mid-journal. The runner
+sweeps periodically (`cache_gc_interval_secs`, default 300): live
+worktree dirs under `state/` are encoded with the wrapper's key rule and
+their cache dirs kept; every other target dir older than
+`cache_grace_secs` (default 3600, which protects builds started outside
+Codicil) is deleted - a merged ticket's clone is journalled and removed
+by the merge backend, orphaning its cache dir on the same sweep.
+`cache_max_bytes` adds an LRU backstop (oldest first; a trimmed live dir
+is a rebuild, never a correctness loss). Only dirs under `target/` are
+touched; the shared registry/caches beside it are never pruned. An empty
+or absent `cache_root` disables the sweep.
+
 ```
 codic ticket add 1 --title T --role implementer --question Q --accept A \
      --file src/a.py --blocked-by 0 --objective ship

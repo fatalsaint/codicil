@@ -489,6 +489,25 @@ class Capacity:
         contract names the obligation, not the machine."""
         return str(self.harness.get("device_resource") or "")
 
+    # -- build-cache GC (#211) --------------------------------------------
+    @property
+    def cache_root(self) -> str:
+        """The fleet's build cache root (the dir holding ``target/`` keyed
+        by worktree path). Empty disables the GC sweep."""
+        return str(self.harness.get("cache_root") or "")
+
+    def cache_max_bytes(self) -> int:
+        """LRU backstop for the cache; 0 means no cap."""
+        return int(self.harness.get("cache_max_bytes", 0) or 0)
+
+    def cache_grace_secs(self) -> int:
+        """A cache dir touched more recently than this is never deleted
+        (external builds touch their target dir continuously)."""
+        return int(self.harness.get("cache_grace_secs", 3600) or 3600)
+
+    def cache_gc_interval_secs(self) -> int:
+        return int(self.harness.get("cache_gc_interval_secs", 300) or 300)
+
     def resource_drains(self, name: str) -> list[str]:
         """Resources a window on this resource must suspend and drain first."""
         return [str(r) for r in self.resources.get(name, {}).get("drains", [])]
