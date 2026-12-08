@@ -30,6 +30,7 @@ import shlex
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
@@ -1485,6 +1486,21 @@ sys.exit(0 if ok else 1)
                 if kind == "recover" and intent.get("cwd"):
                     from . import worktree as _wt
                     _wt.cleanup(str(intent.get("cwd")))
+                if kind == "scope":
+                    # #195: nothing else releases a scope reservation - the
+                    # architect never leases its ticket, and the sweep below
+                    # did not know the kind. With limit 1 the fleet
+                    # deadlocked after ONE qualification: admission requires
+                    # qualification, qualification required the leaked slot.
+                    # The op id is unique per release: re-qualification
+                    # reuses the session name, and a stable op id would
+                    # dedup the second worker_end right back into a leak.
+                    try:
+                        self.c.worker_end(
+                            f"wend-{name}-{uuid.uuid4().hex[:8]}", name,
+                            actor=ARCH)
+                    except Rejection:
+                        pass
                 self._retire_agent(name, intent)
                 acts.append(name)
                 continue
@@ -1941,8 +1957,20 @@ sys.exit(0 if ok else 1)
                                     reason=f"protocol failure: {why_r}",
                                     actor=CONT)
             elif kind != "worker":
-                actor = {"review": REV, "approve": APP}.get(kind, INTEG)
-                self.c.worker_end(f"wend-{name}", name, actor=actor)
+                actor = {"review": REV, "approve": APP,
+                         "scope": ARCH}.get(kind, INTEG)
+                opid = (f"wend-{name}-{uuid.uuid4().hex[:8]}"
+                        if kind == "scope" else f"wend-{name}")
+                try:
+                    self.c.worker_end(opid, name, actor=actor)
+                except Rejection:
+                    if kind != "scope":
+                        raise
+                    # #195: a refused scope worker_end means the slot is
+                    # already gone - the reconcile sweep released it this
+                    # same tick. The dead intent must still retire, or the
+                    # one-scope-at-a-time check blocks re-qualification
+                    # forever.
             # else: dead worker on a superseded ticket; nothing to fence.
         except Rejection:
             # superseded by a concurrent transition - or the ticket is still
@@ -2963,7 +2991,14 @@ sys.exit(0 if ok else 1)
         if self.agents.live(agent):
             return []
         try:
-            self.c.worker_start(f"wstart-{agent}", agent, role="architect",
+            # The op id must be unique per launch: a re-qualification after
+            # a worker_end shares the deterministic session name, and a
+            # stable op id would dedup the worker_start - the architect
+            # would run WITHOUT holding a slot, uncounted against the limit
+            # (#195). A crash between here and agents.start self-heals: the
+            # orphaned slot is not live, so the reconcile sweep releases it.
+            self.c.worker_start(f"wstart-{agent}-{uuid.uuid4().hex[:8]}",
+                                agent, role="architect",
                                 ticket=t.id, kind="scope", model=m,
                                 resources=[], actor=ARCH)
         except Rejection:
@@ -3004,7 +3039,12 @@ sys.exit(0 if ok else 1)
             except Exception:  # noqa: BLE001 - journal best-effort
                 pass
             try:
-                self.c.worker_end(f"wend-{agent}", agent, actor=ARCH)
+                # unique op id: the session name is reused across retries,
+                # and a deduped worker_end leaks the slot - select_model
+                # then returns None and the bounded retries starve silently
+                # (#195)
+                self.c.worker_end(f"wend-{agent}-{uuid.uuid4().hex[:8]}",
+                                  agent, actor=ARCH)
             except Rejection:
                 pass
             return []
