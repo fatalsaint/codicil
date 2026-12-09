@@ -287,6 +287,22 @@ class Runner:
     def _blocked_note(self, phase: str, tid, exc: Exception) -> None:
         self._blocked[phase] = f"ticket {tid}: {exc}"
 
+    def _admission_paused(self) -> bool:
+        """#217: re-read admission at the dispatch point (fresh journal
+        replay), not only at claim or tick start: a pause committed earlier
+        in the same tick must block every later dispatch phase. The
+        controller's worker_start gate is the authoritative backstop; this
+        is the visible early return. Pause means "no new reservations,
+        current holders finish" - stage-chained launches (review->approve,
+        approve->merge, conflict->integrator) included; finalize, settle and
+        recovery of in-flight work are never gated here."""
+        if self.c.state().admission == "running":
+            self._blocked.pop("admission", None)
+            return False
+        self._blocked["admission"] = ("admission paused: no new launches, "
+                                      "in-flight sessions finish")
+        return True
+
     def _approver_held(self, t) -> None:
         """#185: an approval_ready ticket with no selectable approver model
         used to vanish into the `held` list with no journal trace - live
@@ -1329,6 +1345,8 @@ sys.exit(0 if ok else 1)
 
     def _dispatch_reviews_native(self) -> list[str]:
         from . import agent_worker, worktree
+        if self._admission_paused():
+            return []
         state = self.c.state()
         cap = self.c.capacity
         launched: list[str] = []
@@ -1439,6 +1457,8 @@ sys.exit(0 if ok else 1)
 
     def _dispatch_approvals_native(self) -> list[str]:
         from . import agent_worker, worktree
+        if self._admission_paused():
+            return []
         state = self.c.state()
         cap = self.c.capacity
         launched: list[str] = []
@@ -2615,6 +2635,8 @@ sys.exit(0 if ok else 1)
     def _dispatch_reviews(self) -> list[str]:
         if self.execution == "real" and self.agents is not None:
             return self._dispatch_reviews_native()
+        if self._admission_paused():
+            return []
         state = self.c.state()
         cap = self.c.capacity
         launched, held = [], []
@@ -2673,6 +2695,8 @@ sys.exit(0 if ok else 1)
     def _dispatch_approvals(self) -> list[str]:
         if self.execution == "real" and self.agents is not None:
             return self._dispatch_approvals_native()
+        if self._admission_paused():
+            return []
         state = self.c.state()
         cap = self.c.capacity
         launched, held = [], []
@@ -2824,7 +2848,13 @@ sys.exit(0 if ok else 1)
                 self.c.merge_start(f"ms-{t.id}-{t.commit[:8]}", t.id, actor=MERGE)
             except Rejection:
                 continue
-        # 2. integrate every merging ticket; verify against actual external state
+        # 2. integrate every merging ticket; verify against actual external
+        #    state. #217: the integration run is new work - a pause
+        #    committed before this point defers it (the merge_start
+        #    transition above is bookkeeping that launches nothing, and
+        #    in-flight merge intents settle through finalize regardless).
+        if self._admission_paused():
+            return merged
         state = self.c.state()
         merging = [t for t in state.tickets.values()
                    if t.status == "merging" and t.commit and not t.held]
@@ -2977,6 +3007,8 @@ sys.exit(0 if ok else 1)
         resolver sees the actual conflicted tree produced by merging the
         accepted implementation into the CURRENT target head."""
         if self.execution != "real" or self.agents is None:
+            return []
+        if self._admission_paused():
             return []
         from . import agent_worker, worktree
         state = self.c.state()
@@ -3260,6 +3292,8 @@ sys.exit(0 if ok else 1)
         # stage stopped retrying and the gate stopped admitting. Record
         # the bypass (journalled, projected, doctor-visible) so admission
         # proceeds unqualified instead of silently waiting forever.
+        if self._admission_paused():
+            return []    # #217: the architect launch is new work
         if self.c.capacity.qualification_enforced:
             for t in self.c.state().tickets.values():
                 if (t.status == "proposed" and not t.leased_to
@@ -3389,6 +3423,8 @@ sys.exit(0 if ok else 1)
         uses, only on genuine exhaustion and only once per distinct state."""
         if self.execution != "real":
             return []
+        if self._admission_paused():
+            return []    # #217: the planner launch is new work
         state = self.c.state()
         needs, sig = self.c.needs_planning(state)
         if not needs or self.backend.live("planner"):
