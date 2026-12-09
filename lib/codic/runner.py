@@ -276,16 +276,23 @@ class Runner:
             # agent_worker prompt builders read these; bind them for in-process use.
             os.environ.setdefault("CODIC_ROOT", str(c.f.root))
             os.environ.setdefault("CODIC_BIN", str(self.bin))
-        # #173: latest dispatch rejection per phase. A dispatch loop that
-        # swallows a Rejection silently froze the fleet (zero progress, zero
-        # output); the blocker now rides the tick report and the run log.
-        self._blocked: dict[str, str] = {}
+        # #173: dispatch rejections per phase, one note per blocked ticket
+        # (#221). A dispatch loop that swallows a Rejection silently froze
+        # the fleet (zero progress, zero output); the blockers now ride the
+        # tick report and the run log. Notes accumulate per phase: a single
+        # phase-keyed slot let the last rejected ticket mask every earlier
+        # one in the same tick, so an urgent rejection left zero trace.
+        self._blocked: dict[str, list[str]] = {}
         # #185: consecutive ticks an approval_ready ticket waited because
         # no approver model was selectable; >1 opens a decision.
         self._appr_holds: dict[str, int] = {}
 
     def _blocked_note(self, phase: str, tid, exc: Exception) -> None:
-        self._blocked[phase] = f"ticket {tid}: {exc}"
+        # #221: accumulate distinct notes per phase instead of overwriting.
+        note = f"ticket {tid}: {exc}"
+        notes = self._blocked.setdefault(phase, [])
+        if note not in notes:
+            notes.append(note)
 
     def _admission_paused(self) -> bool:
         """#217: re-read admission at the dispatch point (fresh journal
@@ -299,8 +306,8 @@ class Runner:
         if self.c.state().admission == "running":
             self._blocked.pop("admission", None)
             return False
-        self._blocked["admission"] = ("admission paused: no new launches, "
-                                      "in-flight sessions finish")
+        self._blocked["admission"] = ["admission paused: no new launches, "
+                                      "in-flight sessions finish"]
         return True
 
     def _approver_held(self, t) -> None:
@@ -370,7 +377,8 @@ class Runner:
         report["scoped"] = self._scope_tickets()
         report["planned"] = self._plan()
         report["decisions"] = self._sync_decisions()
-        report["blocked"] = dict(self._blocked)
+        report["blocked"] = {ph: "\n".join(notes)
+                             for ph, notes in self._blocked.items()}
         return report
 
     def run(self, *, interval: float = 1.0, max_ticks: int = 0) -> None:
@@ -386,10 +394,14 @@ class Runner:
             blocked = self.tick().get("blocked") or {}
             if blocked != getattr(self, "_shown_blocked", {}):
                 # #173: log a blocker once when it appears (and once when the
-                # phase is clear again), never every tick.
+                # phase is clear again), never every tick. #221: a phase can
+                # carry several blocked tickets; print one line per note so no
+                # rejection is masked by a later one in the same phase.
                 self._shown_blocked = dict(blocked)
                 for ph, why in sorted(blocked.items()):
-                    print(f"blocked [{ph}]: {why}")
+                    for line in str(why).split("\n"):
+                        if line:
+                            print(f"blocked [{ph}]: {line}")
                 if not blocked:
                     print("dispatch unblocked")
             ticks += 1

@@ -268,10 +268,12 @@ assessment slots (review/approve/acceptance) and implementation slots whose
 ownership has ended (dead session, no intent matching the live lease epoch;
 issue #173), and expires `implementing` tickets even when a crashed path
 cleared their lease deadline, so no ticket can sit unclaimable forever.
-A dispatch refusal is never silent: each tick that rejects work prints
-`blocked [<phase>]: ticket <id>: <reason>` (and `dispatch unblocked` when
-the phase moves again); the same map rides the tick report as `blocked`,
-describing the current tick only. One refusal is checked before the claim
+A dispatch refusal is never silent: each tick that rejects work prints one
+`blocked [<phase>]: ticket <id>: <reason>` line per refused ticket (#221 -
+a phase can carry several, and an earlier rejection is no longer masked by
+a later one), and `dispatch unblocked` when the phase moves again; the same
+map rides the tick report as `blocked`, describing the current tick only.
+One refusal is checked before the claim
 even happens: a repair ticket citing a producer commit (the rejected commit
 whose findings it must fix) is qualified against that commit's actual diff
 (`git show --name-only`) - while the producer touches paths outside the
