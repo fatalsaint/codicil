@@ -1264,11 +1264,17 @@ class Controller:
                 # A reviewer reject is by construction a substantive failure
                 # of the work product; bounded profile escalation applies to
                 # the NEXT attempt, never preempting anything active.
+                # #223: do NOT clip each finding to a short prefix. Review
+                # findings open with a gate-verification preamble, so a prefix
+                # clip lands inside it and hides the real objection. Keep the
+                # full findings (bounded downstream by _escalation's cap) and
+                # reference the verdict event so the complete text is traceable.
                 esc = self._escalation(
                     t, "review-reject",
-                    "; ".join(str(x)[:120] for x in (findings or []))
+                    "; ".join(str(x) for x in (findings or []))
                     or "reviewer rejected without findings")
                 if esc:
+                    esc["source_op"] = op_id
                     payload["escalation"] = esc
                     result["profile_escalated"] = esc
             return payload, result
@@ -1307,11 +1313,14 @@ class Controller:
             status = "merge_ready" if decision == "accept" else "proposed"
             result = {"ticket": str(tid), "status": status}
             if decision != "accept":
+                # #223: keep the full findings (no prefix clip) and reference
+                # the approval event; see the verdict path for rationale.
                 esc = self._escalation(
                     t, "approval-reject",
-                    "; ".join(str(x)[:120] for x in (findings or []))
+                    "; ".join(str(x) for x in (findings or []))
                     or "approver rejected without findings")
                 if esc:
+                    esc["source_op"] = op_id
                     payload["escalation"] = esc
                     result["profile_escalated"] = esc
             return payload, result
