@@ -280,6 +280,21 @@ attempt would otherwise burn a write-scope violation while performing the
 correct repair. `codic ticket amend <id> --file <path>` closes the gap
 (issue #175).
 
+Pause holds at the dispatch point (#217): `worker_start` re-reads
+admission inside its transaction, so a `codic pause` committed before the
+call blocks it the same tick - the fleet race was pause -> verdict ->
+approver start in three consecutive events. Every dispatch phase
+(review, approve, recover, qualification, planning, and the merge
+integration run) re-reads admission at its head too, so pause means what
+it says: no new reservations, current holders finish. Stage-chained
+launches (review->approve, approve->merge, conflict->integrator) are
+suppressed while paused; finalize, settle, dead-slot sweeps and resource
+recovery are never gated, and `worker_end` always lands. Killing a
+worker while paused no longer loops through crashed re-dispatch: the
+re-launch waits for `codic start`. The blocked report carries
+`admission: admission paused: no new launches, in-flight sessions
+finish` while suspended.
+
 ### Write reservations
 
 The ticket contract's file list is a planning estimate, not an ownership

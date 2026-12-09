@@ -813,6 +813,16 @@ class Controller:
         fresh replayed ledger, so a launch cannot exceed a limit or double-hold
         an exclusive resource."""
         def build(state: model.State):
+            # #217: admission is re-read HERE, inside the transaction, not
+            # only at claim or tick start. A pause committed before this
+            # call blocks it the same tick: the fleet race was pause
+            # (seq 2319) -> verdict (2320) -> approver start (2321), where
+            # the dispatch phase had read nothing since before the pause.
+            # Pause means "no new reservations, current holders finish"
+            # (fleet.pause); every pane launch is a reservation.
+            if state.admission != "running":
+                raise Rejection(f"admission is {state.admission}; "
+                                "no new worker reservations")
             if session in state.reservations:
                 raise Rejection(f"session {session!r} already holds a slot")
             # The ticket's execution profile also bounds non-claim workers
