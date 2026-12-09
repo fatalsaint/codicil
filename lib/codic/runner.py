@@ -2484,11 +2484,20 @@ sys.exit(0 if ok else 1)
                     f"--role integrator --op accept-{tid}-{epoch}")
         if kind == "scope":
             d12 = contracts.digest(t.contract)[:12]
+            # A requalification is a NEW record even when the contract
+            # digest is unchanged: the source moved past the qualified
+            # revision (#179), or a blocked outcome's blocker cleared
+            # (#202). A stable q-{tid}-{d12} op id made the second
+            # dispatch a dedup replay - exit 0, nothing journalled, the
+            # ticket deadlocked (#219). Embed a per-dispatch uuid: a
+            # retry of the SAME emitted command still dedups (idempotent),
+            # but every re-dispatch is a fresh record.
             return (f"{py} {binp} --codic {root} ticket qualify {tid} "
                     f"--by {name} --outcome qualified|self_sufficient "
                     f"--guidance-file <path-to-plan-file> "
                     f"--source-revision {self._head()} "
-                    f"--contract {d12} --op q-{tid}-{d12}")
+                    f"--contract {d12} "
+                    f"--op q-{tid}-{d12}-{uuid.uuid4().hex[:8]}")
         return ""
 
     # -- resources: acquire, deferred launch, restore, release ------------
