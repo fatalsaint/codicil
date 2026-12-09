@@ -159,6 +159,18 @@ swept like any other session kind, which also frees the stale
 reservation that used to block the recover stage's re-dispatch, and
 `codic doctor` lists recover zombies under `leaked_workers`.
 
+A stale resolver slot cannot storm the re-claim (#215): the recover
+path owns its `int-<tid>` session name, so before re-dispatching it
+releases any reservation that name still holds (a refused launch, a
+failed auto-resolution, or a crash between `worker.start` and
+`recover_claim` leaves a slot with no pane and no intent to free it).
+The slot is also reserved BEFORE the re-claim, so a refused launch
+never consumes a `resolve_epoch` - the claim only lands once the launch
+can proceed, and every failure between claim and recorded intent ends
+the slot and counts against the recover guard. The clean auto-merge path
+(no pane, no intent) ends the slot itself. T15's 161-epoch storm cannot
+recur: epochs advance only with launches.
+
 Idle collection is atomic with a journalled outcome (#208): when an
 implementer pane goes idle, the runner finalizes the attempt and retires
 the session only once a `ticket.submit` or `attempt.fail` stands in the

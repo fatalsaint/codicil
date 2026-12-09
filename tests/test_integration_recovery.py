@@ -131,16 +131,18 @@ class Agents:
         self.started: dict[str, str] = {}
         self.prompts: dict[str, str] = {}
         self.labels: dict[str, str] = {}
+        self.statuses: dict[str, str] = {}
 
     def start(self, name, kind, cwd, args=None, label=""):
         self.started[name] = cwd
         self.labels[name] = label
+        self.statuses[name] = "idle"
 
     def prompt(self, name, text):
         self.prompts[name] = text
 
     def status(self, name):
-        return "idle" if name in self.started else "gone"
+        return self.statuses.get(name, "idle" if name in self.started else "gone")
 
     def live(self, name):
         return name in self.started
@@ -429,6 +431,68 @@ def t_recovery_cap_raises_decision(tmp):
     assert "int-t24" not in agents.started
 
 
+# -- H: a stale resolver slot cannot storm the re-claim (#215) -----------------
+
+def _conflict_t24(f, c):
+    impl = conflicting_pair(f.repo, "T24")
+    add_approved(c, "T24", impl, ["same.txt"])
+    c.merge_start("ms-1", "T24", actor=MAINT)
+    c.integration_conflict("ic-1", "T24", classification="conflict",
+                           reason="merge conflict", conflict_paths=["same.txt"],
+                           actor=MAINT)
+
+
+def t_stale_slot_released_before_reclaim(tmp):
+    # the storm: the previous attempt reserved the int- slot but died
+    # before any intent existed (refused launch, failed auto-resolution).
+    # Pre-fix every tick: claim (epoch+1) -> launch refused "already holds
+    # a slot" -> note -> repeat; T15 burned 161 epochs in 30 min and no
+    # cap engaged. The recover path owns its session name: it releases
+    # the stale reservation, and the slot is reserved BEFORE the re-claim
+    # so a refused launch can never consume a resolve_epoch.
+    f, c = rig(tmp)
+    _conflict_t24(f, c)
+    c.recover_claim("rc-1", "T24", integrator="int-t24", actor=INTEG)
+    c.worker_start("ws-1", "int-t24", role="integrator", ticket="T24",
+                   kind="recover", actor=INTEG)      # leaked: no pane
+    agents = Agents()
+    r = Runner(c, NativeBackend(agents), cwd=str(f.repo),
+               bin_path=str(REPO / "bin" / "codic"))
+    r.tick()
+    assert "int-t24" in agents.started, \
+        f"stale slot wedged recovery: {r._blocked.get('recover')}"
+    t = c.state().get("T24")
+    assert t.integration["resolve_epoch"] == 3, \
+        f"exactly one re-claim past the leaked epoch 2, got {t.integration['resolve_epoch']}"
+    assert "int-t24" in c.state().reservations, \
+        "the launched resolver must hold exactly one slot"
+    # the resolver is mid-turn (conflict unresolved): the finalize pass
+    # must leave it alone, and dispatch must not re-claim over a live pane
+    agents.statuses["int-t24"] = "working"
+    r.tick()
+    r.tick()
+    assert c.state().get("T24").integration["resolve_epoch"] == 3, \
+        "a live resolver must not re-claim: the epoch is stable"
+
+
+def t_crash_between_events_self_heals(tmp):
+    # crash landed between worker.start and recover_claim: the slot is
+    # held but the ledger names no resolver, so the path cannot know the
+    # holder is its own. Pre-fix: claim (epoch+1) -> refused -> storm.
+    # Post-fix the wake-release clears the slot and the launch proceeds.
+    f, c = rig(tmp)
+    _conflict_t24(f, c)
+    c.worker_start("ws-1", "int-t24", role="integrator", ticket="T24",
+                   kind="recover", actor=INTEG)
+    agents = Agents()
+    r = Runner(c, NativeBackend(agents), cwd=str(f.repo),
+               bin_path=str(REPO / "bin" / "codic"))
+    r.tick()
+    assert "int-t24" in agents.started, \
+        f"orphan slot wedged recovery: {r._blocked.get('recover')}"
+    assert c.state().get("T24").integration["resolve_epoch"] == 2
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("conflict preserves acceptance", t_conflict_preserves_acceptance),
@@ -438,6 +502,8 @@ if __name__ == "__main__":
         ("restart and stale lease", t_restart_and_stale_lease),
         ("target advance reworks resolution", t_target_advance_reworks_resolution),
         ("recovery cap raises decision", t_recovery_cap_raises_decision),
+        ("stale slot released before reclaim", t_stale_slot_released_before_reclaim),
+        ("crash between events self heals", t_crash_between_events_self_heals),
     ]:
         check(name, fn)
     print()

@@ -3016,16 +3016,28 @@ sys.exit(0 if ok else 1)
                               "integration recovery"))
                 continue    # no eligible integrator capacity: operational hold
             base_head = self._head()
+            # #215: the recover path owns its int- session name. An attempt
+            # that died between worker_start and a recorded intent (refused
+            # launch, failed auto-resolution, a crash between the two
+            # events) leaves the slot reserved with no pane and no intent
+            # to release it; re-claiming then refused on its own stale
+            # reservation every tick, burning a resolve_epoch per tick
+            # while no cap engaged. Release the stale reservation first;
+            # the op id is unique because a crash can leak the same epoch
+            # twice and a deduped release would re-wedge the stage.
+            if agent in state.reservations:
+                try:
+                    self.c.worker_end(f"wwake-{agent}-{uuid.uuid4().hex[:8]}",
+                                      agent, actor=INTEG)
+                except Rejection:
+                    pass
+            # #215: reserve the slot BEFORE re-claiming: a refused launch
+            # must not consume a resolve_epoch (claim -> refuse -> re-claim
+            # was the storm). The claim only lands once the launch can
+            # proceed, so every re-claim is a re-claim with a launch.
             try:
-                out = self.c.recover_claim(
-                    f"rc-{t.id}-{int(integ.get('resolve_epoch') or 0) + 1}",
-                    t.id, integrator=agent, base=base_head, actor=INTEG)
-            except Rejection as exc:
-                self._blocked_note("recover", t.id, exc)
-                continue
-            epoch = int(out.result["resolve_epoch"])
-            try:
-                self.c.worker_start(f"wstart-{agent}-{epoch}", agent,
+                self.c.worker_start(f"wstart-{agent}-{uuid.uuid4().hex[:8]}",
+                                    agent,
                                     role="integrator", ticket=t.id,
                                     kind="recover", model=m,
                                     resources=self._worker_resources(role, m),
@@ -3033,6 +3045,19 @@ sys.exit(0 if ok else 1)
             except Rejection as exc:
                 self._blocked_note("recover", t.id, exc)
                 continue
+            try:
+                out = self.c.recover_claim(
+                    f"rc-{t.id}-{int(integ.get('resolve_epoch') or 0) + 1}",
+                    t.id, integrator=agent, base=base_head, actor=INTEG)
+            except Rejection as exc:
+                try:
+                    self.c.worker_end(f"wend-{agent}-{uuid.uuid4().hex[:8]}",
+                                      agent, actor=INTEG)
+                except Rejection:
+                    pass
+                self._blocked_note("recover", t.id, exc)
+                continue
+            epoch = int(out.result["resolve_epoch"])
             tag = f"{_slug(t.id)}-r{epoch}"
             try:
                 worktree.cleanup(worktree.recover_path(self.c.f.repo, tag))
@@ -3058,8 +3083,22 @@ sys.exit(0 if ok else 1)
                     self.c.f.root, self.c.f.repo, self.bin, t.id, agent,
                     str(recdir), impl, base_head, conflicts)
                 worktree.cleanup(recdir)
+                # #215: this path has no pane and no intent, so nothing
+                # else releases the resolver's slot: end it here, or the
+                # next tick re-claims against its own stale reservation.
+                try:
+                    self.c.worker_end(f"wend-{agent}-{epoch}", agent,
+                                      actor=INTEG)
+                except Rejection:
+                    pass
                 if ok:
                     launched.append(t.id)
+                else:
+                    # a failed auto-resolution is a protocol failure:
+                    # bounded by the recover guard, never silent (#203)
+                    self._recover_launch_failed(
+                        t, agent,
+                        Rejection(note or "auto-resolution failed"))
                 continue
             try:
                 self.agents.start(agent, cap.agent_kind(m), str(recdir),
