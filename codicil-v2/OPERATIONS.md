@@ -201,6 +201,19 @@ contract too, not just the claim-time copy. The operator stopgap -
 draining gpu0 while device panes are alive - is no longer needed; with
 the lane holding, a drain would only block the device tickets' claims.
 
+Fences stop dispatch and abort unstarted windows (#225, 2026-12-11): a
+quarantined or held ticket never gets a deferred pane launched behind the
+fence, and a fence landing while its device window is open but the workload
+has not started releases the lane into draining immediately - restore/health
+run and the lane frees only on a verified restoration, which is the path
+that lowers the device-side `window.open` marker. Ops no longer needs a
+manual `gpu-restore.sh` after fencing a ticket mid-window. A qualification
+pane that lingers past its own submit and the claim it fed is a benign
+handoff: scope sessions never hold leases (#189), so the reconciler
+terminates the stale pane quietly and the fresh claim is NOT quarantined
+(the false-positive `stale worker session ...; lease superseded` fence is
+gone). A genuine second live lease-holder still fences.
+
 Single window ownership (#210 addendum): a payload that runs its own
 drain/workload/restore window owns the device for its duration; the
 harness hooks refuse while that window is live (host-side lock, hook

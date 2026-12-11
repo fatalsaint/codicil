@@ -799,6 +799,16 @@ def apply(state: State, ev: Event) -> State:
                 e["sup"] = p.get("sup") or p["session"]
                 e["deadline"] = p["deadline"]
                 e["gen"] = int(e.get("gen", 0)) + 1   # #210, see acquire
+            elif p.get("drain"):
+                # #225: fence abort of an opened-but-unrun window. The
+                # reconciler's verdict is that restoration is REQUIRED (the
+                # pre-exec hook already raised the device-side window
+                # marker) while no supervisor is attached: drain now, let
+                # the restore/health pass run the hooks and free only on a
+                # verified result. Mirrors the worker.end drain branch.
+                e["phase"] = resources.DRAINING
+                e["sup"] = None
+                e["deadline"] = ""
             else:
                 e["phase"] = resources.FREE
                 e["sup"] = None

@@ -111,7 +111,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "resource.ready":     {"resource": True},
     "resource.busy":      {"resource": True, "reason": True},
     "resource.release":   {"resource": True, "session": True, "deadline": False,
-                           "sup": False},
+                           "sup": False, "drain": False},
     "resource.restore":   {"resource": True, "session": True, "deadline": True},
     "resource.free":      {"resource": True, "resume": False},
     "resource.quarantine": {"resource": True, "reason": True},

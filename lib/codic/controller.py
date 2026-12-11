@@ -932,16 +932,20 @@ class Controller:
         return self._transact(op_id, "resource.busy", None, actor, build)
 
     def resource_release(self, op_id, resource, *, session, deadline=None, sup=None,
-                         actor) -> Outcome:
+                         drain=False, actor) -> Outcome:
         """A holder finishes. If it is the last and the resource needs
         restoration, enter draining (capacity stays held, fenced) and run the
-        restore/health supervisor; otherwise free it now."""
+        restore/health supervisor; otherwise free it now. ``drain`` is the
+        caller-side verdict for a fence abort (#225): restoration is required
+        while no supervisor exists yet, so enter draining unverified and let
+        the restore/health pass bring the lane down before freeing."""
         def build(state: model.State):
             e = res_mod.entry(state.resource_ledger, resource)
             if session not in e["holders"]:
                 raise Rejection(f"session {session!r} does not hold {resource!r}")
             return ({"resource": resource, "session": session,
-                     "deadline": deadline or "", "sup": sup or ""},
+                     "deadline": deadline or "", "sup": sup or "",
+                     "drain": bool(drain)},
                     {"resource": resource})
         return self._transact(op_id, "resource.release", None, actor, build)
 
