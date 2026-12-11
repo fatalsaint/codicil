@@ -372,7 +372,15 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             # after its own submit/fail (ticket no longer implementing) is
             # benign: terminate, do not quarantine.
             backend.terminate(name)
-            contested = t is not None and t.status == "implementing"
+            # #225: `contested` means a SECOND lease-holder is live. A scope
+            # session never leases its ticket (#189), so a qualification pane
+            # lingering past its own submit and the claim it fed is a benign
+            # handoff, not contested ownership. Fencing here quarantined the
+            # innocent live implementer (ninox T49: qualified 5124, claimed
+            # 5125, quarantined 5127 by arch-t49 while the lease had just
+            # transferred cleanly).
+            contested = (t is not None and t.status == "implementing"
+                         and kind != "scope")
             if tid and contested:
                 _quarantine(c, tid, name, f"stale worker session {name}; lease superseded")
                 report["stale_quarantined"].append(name)
@@ -525,6 +533,40 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             continue
         _clear_window_failures(c, tid_w)
         report.setdefault("streaks_cleared", []).append(tid_w)
+
+    # 3e. #225: a fence that lands on a ticket whose device window opened
+    #     behind the deferred pre-exec launch must abort that window. The
+    #     launch pass refuses a pane behind a fence, and nothing else ever
+    #     releases the holder: the ledger sat `ready` with the device-side
+    #     window marker raised (fail-closed) until ops ran gpu-restore by
+    #     hand. Release the holder with the ticket's own restore verdict so
+    #     the drain runs the restore/health hooks - the path that completes
+    #     restoration AND lowers the marker - and frees only on a verified
+    #     result. Only a window whose workload never started is aborted
+    #     (pending_resource still on the intent); a launched payload owns
+    #     the device through its own sequence and traps.
+    st = c.state()   # fresh: the sweep above may have just committed a fence
+    intents_now = Intents(c.f.intents_dir).by_session()
+    for name, e in list(st.resource_ledger.items()):
+        if e.get("phase") != "ready":
+            continue
+        for holder, ht in list((e.get("holders") or {}).items()):
+            t = st.get(str(ht))
+            if t is None or not t.quarantined or t.session != holder:
+                continue
+            it = intents_now.get(holder) or {}
+            if str((it.get("env") or {}).get("pending_resource") or "") != "1":
+                continue
+            try:
+                out = c.resource_release(
+                    f"fence-abort-{name}-{holder}", name, session=holder,
+                    drain=bool((t.resource_restore or {}).get(name)),
+                    actor=ACTOR)
+                if not out.deduped:
+                    report.setdefault("windows_aborted", []).append(
+                        f"{name}:{holder}")
+            except Rejection:
+                pass
 
     # 4. reconcile resource hook phases against the supervisor's actual result
     #    and the independent recovery deadline. A hook that reported success

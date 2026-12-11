@@ -2582,9 +2582,13 @@ sys.exit(0 if ok else 1)
                 pass
 
         # 2. launch workers deferred behind pre-exec readiness, highest
-        #    effective priority first.
+        #    effective priority first. #225: dispatch holds at a fence - no
+        #    new pane behind a quarantine or a hold. Submit refuses there
+        #    anyway, and launching would re-arm the device window that
+        #    reconcile aborted two lines of the tick earlier.
         waiting = [t for t in state.tickets.values()
-                   if t.status == "implementing" and t.session]
+                   if t.status == "implementing" and t.session
+                   and not t.quarantined and not t.held]
         for t in eligibility.priority_order(state, waiting):
             if self.backend.live(t.session):
                 continue
@@ -2592,8 +2596,6 @@ sys.exit(0 if ok else 1)
             if not intent or intent.get("kind") in ("window", "acceptance-run"):
                 continue        # driven by the supervisor, not a worker
             res = _ticket_resources(t)
-            ready = all(state.resource_ledger.get(r, {}).get("phase") in
-                        ("ready", "free") for r in res)
             ienv = intent.get("env") or {}
             if self.execution == "real" and self.agents is not None:
                 # #210: a native dispatch deferred behind device pre-exec
@@ -2620,7 +2622,11 @@ sys.exit(0 if ok else 1)
                 # called _launch for every dead worker and crashed on the
                 # interactive backend which has no raw launch.)
                 continue
-            if not ready:
+            # #225: fresh-read the ledger (via _lane_ready, as the native
+            # branch does): the pass-top snapshot still said `free` while
+            # step 1 was acquiring this very tick, so a deferred worker
+            # launched alongside its still-running pre-exec hooks.
+            if not self._lane_ready(res):
                 continue
             if self._launch(t.session, intent["cmd"], intent.get("env") or {}):
                 acts.append(f"launch:{t.id}")
