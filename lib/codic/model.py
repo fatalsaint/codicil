@@ -279,6 +279,7 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
     # change - the next claim reserves the lane.
     old_res = sorted(str(r) for r in (t.contract.get("resources") or []))
     old_dev = bool(t.contract.get("requires_device"))
+    old_eo = bool(t.contract.get("evidence_only"))
     invalidate = digest != old_digest or (
         deps is not None and list(deps) != old_deps)
     t.contract = contract
@@ -296,7 +297,12 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
     t.contract_history.append({"rev": int(rev), "digest": digest, "at": at, "by": by})
     req_exec = (
         sorted(str(r) for r in (contract.get("resources") or [])) != old_res
-        or bool(contract.get("requires_device")) != old_dev)
+        or bool(contract.get("requires_device")) != old_dev
+        # #242: the verification-only obligation is an execution requirement
+        # too. An accepted zero-diff verdict must not survive silently under
+        # a retracted flag: the flip fences, invalidates the verdict and
+        # requeues, exactly like the #210 device-obligation change.
+        or bool(contract.get("evidence_only")) != old_eo)
     if invalidate or req_exec:
         t.review = {}
         if t.status in ("implementing", "review_ready", "approval_ready",

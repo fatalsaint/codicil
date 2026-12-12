@@ -433,6 +433,34 @@ with no task (#169):
   (ticket, lease epoch); a second silence fails the attempt with a reason
   that distinguishes it from a crash.
 
+**2026-12-12 (#242): verification-only contracts (`ticket add --evidence-only`).**
+Some tickets exist to *record verification*: the base tree already satisfies
+the functional acceptance and the work product is the run-log evidence. The
+no-work guard gave such contracts no satisfiable submission path - the live
+fleet burned 3 attempts of `agent produced no changes` on one (T51) until
+ops amended the contract purely to force a nonzero diff. With the flag, a
+submission at the current tip with zero tree changes is accepted when the
+run log (`.codic-evidence.md`) is non-empty; an empty run log still fails
+with a reason that names the missing evidence. The corrective #159 turn is
+skipped for that shape, the implementer prompt says the tree may stay
+clean, and re-verification of the same revision with a new run log is not
+refused as a resubmission (for this kind the evidence IS the work). The
+integration machinery is unchanged and already supports it: an ancestor
+candidate runs the gates against the current target before the integration
+counts as verified (#142) - zero work is recognized by ancestry, so the
+guarantee holds even when another ticket merges mid-attempt. The flag is a
+maintainer-authority contract obligation: flipping it in either direction
+(amend `--evidence-only` / `--no-evidence-only`) is an execution-obligation
+change - it fences active work, invalidates the verdict and requeues, like
+the #210 device obligation - so an accepted zero-diff verdict can never
+silently survive under a retracted flag. After a rejection the ticket
+requeues and re-verifies the same revision with a better run log: for this
+kind the evidence is the work, so that resubmission is not refused, and the
+#175 producer-divergence gate (whose pointer would be whatever commit
+happened to be main's tip) exempts the contract. The `done` transition
+keeps the durable merge verification consistent: a completion naming
+anything other than the verified merge is refused as stale.
+
 Fencing is a **protocol failure, not an engineering verdict**: the implementer
 stage requeues via a non-substantive `attempt.fail` (no profile escalation);
 review and approval simply release their slot for re-dispatch; a gate requeues

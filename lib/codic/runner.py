@@ -786,6 +786,15 @@ sys.exit(0 if ok else 1)
         against ground truth BEFORE dispatch (the scope analogue of
         effective-variant verification); the divergence is a visible block,
         not a spent attempt."""
+        if t.contract.get("evidence_only"):
+            # #242: a verification-only contract submits zero tree changes,
+            # so the producer pointer (after any rejection: whatever commit
+            # happened to be main's tip) can never "diverge" from a scope it
+            # does not touch - the write-scope violation this gate prevents
+            # is unreachable for this shape. Without this the designed
+            # re-verification lifecycle dead-locks behind a meaningless
+            # "amend the file list" note after every rejection.
+            return None
         producer = ""
         for x in (t.findings or []):
             if isinstance(x, dict) and x.get("rejected_commit"):
@@ -1922,7 +1931,10 @@ sys.exit(0 if ok else 1)
                             base=self.target,
                             sub_gates=list(
                                 self.c.capacity.integration_submission_gates),
-                            gate_timeout=self.c.capacity.integration_timeout)
+                            gate_timeout=self.c.capacity.integration_timeout,
+                            allow_zero_diff=bool(t is not None and
+                                                 t.contract.get(
+                                                     "evidence_only")))
                     except Exception as e:  # noqa: BLE001
                         self._protocol_fail(
                             name, intent, t, f"controller finalize failed: {e}")
@@ -2044,7 +2056,9 @@ sys.exit(0 if ok else 1)
                         str(t.model or ""), clone, base=self.target,
                         sub_gates=list(
                             self.c.capacity.integration_submission_gates),
-                        gate_timeout=self.c.capacity.integration_timeout)
+                        gate_timeout=self.c.capacity.integration_timeout,
+                        allow_zero_diff=bool(
+                            t.contract.get("evidence_only")))
                 except Exception as e:  # noqa: BLE001 - surfaced, retried next tick
                     rc, err = -1, str(e)
                 state = self.c.state()
@@ -2362,6 +2376,15 @@ sys.exit(0 if ok else 1)
         # (#128 prompt, #159 mechanism): only `.codic-evidence.md` changed.
         # `opencode.json` too (observed in the sampler e2e: every native
         # clone carries it, so the shape never matched without this).
+        if t.contract.get("evidence_only"):
+            # #242: for a verification-only contract the run log IS the work
+            # product: zero tree changes with a filled run log is the
+            # submission finalize_implement accepts, not the no-work shape.
+            try:
+                if (Path(cwd) / ".codic-evidence.md").read_text().strip():
+                    return False
+            except OSError:
+                pass
         changed = {ln[3:].split(" -> ")[-1] for ln in dirty.splitlines()
                    if len(ln) > 3}
         return (not (changed - {".codic-evidence.md", "opencode.json"})

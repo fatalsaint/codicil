@@ -72,7 +72,9 @@ def cmd_ticket_add(f: Codic, a) -> int:
                               workload_timeout=getattr(a, "workload_timeout", 0) or 0,
                               profile=getattr(a, "profile", None),
                               requires_device=getattr(a, "requires_device",
-                                                      False)))
+                                                      False),
+                              evidence_only=getattr(a, "evidence_only",
+                                                    False)))
 
 
 def cmd_ticket_scope(f: Codic, a) -> int:
@@ -112,6 +114,7 @@ def cmd_ticket_amend(f: Codic, a) -> int:
         if any(v not in (None, [], "") for v in (
                 a.question, a.accept, a.file, a.blocked_by, a.resource,
                 a.requires_device, getattr(a, "kind", None),
+                getattr(a, "evidence_only", None),
                 getattr(a, "workload", None),
                 getattr(a, "workload_timeout", None),
                 getattr(a, "amend_file", ""), getattr(a, "priority", None),
@@ -142,7 +145,9 @@ def cmd_ticket_amend(f: Codic, a) -> int:
                                 workload_timeout=getattr(a, "workload_timeout", None),
                                 profile=prof,
                                 requires_device=getattr(a, "requires_device",
-                                                        None)))
+                                                        None),
+                                evidence_only=getattr(a, "evidence_only",
+                                                      None)))
 
 
 def cmd_ticket_profile(f: Codic, a) -> int:
@@ -1353,6 +1358,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="contract needs the device lane ([harness] "
                          "device_resource) for its whole attempt (#210)")
     ta.add_argument("--kind", default="", help="validation for a supervised window")
+    ta.add_argument("--evidence-only", dest="evidence_only",
+                    action="store_true", default=False,
+                    help="verification-only contract: the run-log evidence is "
+                         "the work product; zero tree changes may submit (#242)")
     ta.add_argument("--workload", default="", help="validation workload command")
     ta.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=0)
     ta.add_argument("--objective", default=""); ta.set_defaults(fn=cmd_ticket_add)
@@ -1366,6 +1375,12 @@ def build_parser() -> argparse.ArgumentParser:
     tam.add_argument("--no-requires-device", dest="requires_device",
                      action="store_const", const=False,
                      help="drop the device obligation (#210)")
+    tam.add_argument("--evidence-only", dest="evidence_only",
+                     action="store_const", const=True, default=None,
+                     help="declare the verification-only obligation (#242)")
+    tam.add_argument("--no-evidence-only", dest="evidence_only",
+                     action="store_const", const=False,
+                     help="drop the verification-only obligation (#242)")
     tam.add_argument("--kind", default=None); tam.add_argument("--workload", default=None)
     tam.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=None)
     tam.add_argument("--amend-file", dest="amend_file", default="")
