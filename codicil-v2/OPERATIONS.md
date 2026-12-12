@@ -890,6 +890,25 @@ fleet look idle with eligible work and no journal explanation:
   ghost, and a ghost drain silently starves every consumer that depends on
   the resource. Lifted drains are reported as `drains_lifted`.
 
+Dispatch honors `independent_of` (#231, 2026-12-12): under
+`strict_family_separation` the reviewer/approver dispatch used to exclude
+the implementer family AND (for approvers) the reviewer family no matter
+what `[roles.*] independent_of` said. With two families that is
+unsatisfiable - sol-authored work forces the review to the other family,
+then no family remains for the approver and the ticket is held forever
+while the `approver-capacity` decision blames capacity (live: T26 at
+approval_ready; the CAP workaround `independent_of = ["implementer"]`
+relaxed only the verdict-time guard, not dispatch). Selection now excludes
+exactly the families of the parties the role's `independent_of` names,
+matching the verdict-time rule: `["implementer"]` lets the approver use
+any other family, `[]` permits same-family selection, and a genuinely
+unsatisfiable union still holds - but the decision now says "no approver
+model family can satisfy strict family separation" with config actions
+(third family, relaxed `independent_of`, `[pairings]` permit) instead of
+misdirecting toward capacity. The fleet's local patch in
+`.codic/lib/codic/runner.py` ("Local ops patch 2026-12-12") can be
+dropped on the next pull.
+
 Decisions opened by these operational producers are owned by their producers
 and resolved when their own condition clears; `blockers.sync` auto-resolves
 only the decisions it computes itself.
