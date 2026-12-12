@@ -348,7 +348,7 @@ class Runner:
                       "parties named by [roles.approver] independent_of")
             actions = ["add an approver model from a family outside the "
                        "parties [roles.approver] independent_of names",
-                       "or relax independent_of / add a [pairings] permit"]
+                       "or relax the [roles.approver] independent_of list"]
         else:
             reason = (f"held {n} consecutive ticks: every "
                       "approver-capable route lacks capacity or its "
@@ -1008,6 +1008,10 @@ sys.exit(0 if ok else 1)
         deterministic digest/override/outcome check plus the runner-only
         source-revision freshness check (the controller owns no git)."""
         if not self.c.capacity.qualification_enforced:
+            return ""
+        if planning.skips_qualification(t):
+            # #240 (issue #239): mechanical gate kinds never have - and can
+            # never be issued - a qualification; ticket_qualify refuses them.
             return ""
         why = planning.qualification_block(t)
         if why:
@@ -3261,9 +3265,11 @@ sys.exit(0 if ok else 1)
                               text=True).stdout.strip():
                 subprocess.run(["git", "-C", str(recdir), "reset", "--hard"],
                                capture_output=True, text=True)
-            # RECOVERY.md must never be swept into the resolution commit; a
-            # recovery worktree's `.git` is a FILE, so the exclude path
-            # comes from rev-parse, not <tree>/.git (the ops hunk's flaw).
+            # RECOVERY.md must never be swept into the resolution commit.
+            # The exclude lives in the ticket's git dir - a pointer file's
+            # target for a linked worktree, <tree>/.git for a clone - so
+            # take it from rev-parse, never from <tree>/.git directly (the
+            # ops hunk's flaw: wrong path whenever `.git` is a FILE).
             gitdir = subprocess.run(
                 ["git", "-C", str(recdir), "rev-parse", "--absolute-git-dir"],
                 capture_output=True, text=True).stdout.strip()
@@ -3283,7 +3289,8 @@ sys.exit(0 if ok else 1)
                 "behavior, and commit the merge (both parents). Do not "
                 "push; the controller collects and validates your "
                 "resolution commit.\n\nConflicts:\n"
-                + "".join(f"- `{p.split()[-1]}`\n" for p in conflicts))
+                + "".join(f"- `{p.split(chr(9), 1)[-1]}`\n"
+                          for p in conflicts))
             try:
                 self.agents.start(agent, cap.agent_kind(m), str(recdir),
                                   args=agent_worker.native_agent_args(cap, m),
@@ -3456,8 +3463,7 @@ sys.exit(0 if ok else 1)
         if self.c.capacity.qualification_enforced:
             for t in self.c.state().tickets.values():
                 if (t.status == "proposed" and not t.leased_to
-                        and str(t.contract.get("kind", "")) not in
-                        ("acceptance", "validation")
+                        and not planning.skips_qualification(t)
                         and (t.qual_bypass or {}).get("digest")
                         != contracts.digest(t.contract)
                         and (self._stage_guarded("scope", t)
@@ -3478,7 +3484,7 @@ sys.exit(0 if ok else 1)
         for t in state.tickets.values():
             if t.status != "proposed" or t.held or t.leased_to:
                 continue
-            if str(t.contract.get("kind", "")) in ("acceptance", "validation"):
+            if planning.skips_qualification(t):
                 continue
             if self._stage_guarded("scope", t) or self._scope_blocked(t):
                 continue

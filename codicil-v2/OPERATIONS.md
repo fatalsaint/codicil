@@ -83,6 +83,27 @@ an architect configured - or with `required = false` - the stage degrades
 to the old advisory behavior: a plan for anything unscoped, never a gate.
 The plan reaches the implementer as guidance; the contract still wins.
 
+**2026-12-12 (#240, issue #239): mechanical gate kinds are exempt from the
+admission gate.** A contract with `kind = "acceptance"` or `"validation"`
+exists to be judged mechanically - and `ticket_qualify` refuses to qualify
+one ("mechanical, not qualified"), `ticket_scope` refuses to scope one,
+and the #181 auto-bypass already skips both kinds. Claim and the dispatch
+qualification block did not, so a gate ticket dead-ended `proposed`
+forever: the admission demanded exactly the qualification no operation
+could produce, and each gate needed a manual `qual-override` - or the
+project had to disable qualification wholesale. The exemption now lives
+in one predicate, `planning.skips_qualification`, used by the claim
+admission, the dispatch qualification block, the #181 auto-bypass sweep,
+the scope dispatch, the `claim --next` queue and `codic doctor`'s
+`unqualified` list: the gate ticket claims, stays on the queue, runs its
+evidence-and-judge lifecycle with qualification enforced, and shows no
+phantom qualification block. Ordinary implementation tickets are
+unaffected: the admission gate still refuses them without a qualification
+or override.
+The `gate-m0-1` hunks under `Local ops patch 2026-12-12` markers in
+`lib/codic/runner.py` and `lib/codic/controller.py` are droppable after
+this ships.
+
 A qualification session
 starts in a fresh isolated clone of the repository (`.codic/state/reviews/`,
 removed when the session retires) — the operator checkout is an agent project
@@ -812,10 +833,12 @@ resets the index before `agents.start`, then writes `RECOVERY.md` naming
 the target, the implementation commit, the exact first command
 (`git merge <impl>`) and every conflicting path; the prompt's tail tells
 the resolver to read the brief and run the merge itself as its first act.
-The brief is git-excluded via `git rev-parse --absolute-git-dir` - a
-recovery worktree's `.git` is a pointer file, so `<tree>/.git/info` would
-be the wrong path - and can never be swept into the resolution commit by
-the resolver's `add -A`. The guarantees are untouched: finalization still
+The brief is git-excluded via `git rev-parse --absolute-git-dir` - the
+ticket's own git dir, which a linked recovery worktree keeps as a pointer
+file elsewhere, so writing to `<tree>/.git/info` (the ops hunk) misses
+whenever `.git` is not a directory - and it can never be swept into the
+resolution commit by the resolver's `add -A`. The guarantees are
+untouched: finalization still
 refuses unresolved conflicts, validation still requires both parents, and
 the resolution still earns a fresh focused review and approval. The
 operator patch with `Local ops patch 2026-12-12` markers in

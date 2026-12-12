@@ -148,6 +148,16 @@ QUAL_OUTCOMES = ("qualified", "self_sufficient", "blocked_dependency",
 QUAL_ELIGIBLE = ("qualified", "self_sufficient")
 
 
+def skips_qualification(t) -> bool:
+    """#240 (issue #239): mechanical gate-contract kinds are exempt from
+    architectural qualification everywhere - ticket_qualify refuses to
+    qualify them ('mechanical, not qualified'), ticket_scope refuses to
+    scope them, and the #181 auto-bypass skips them. Any admission or
+    reporting path that consults qualification must use this predicate or
+    it dead-ends gate tickets that can never produce a qualification."""
+    return str(t.contract.get("kind", "")) in ("acceptance", "validation")
+
+
 def qualification_block(t) -> str:
     """'' when the ticket may be admitted to implementation; otherwise the
     reason it may not (#179). Digest-bound: an amendment invalidates the

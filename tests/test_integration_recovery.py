@@ -4,9 +4,10 @@
 Failures are recovered at the lifecycle stage where they occur: an approved
 implementation that conflicts with the target enters integration recovery
 with its acceptance preserved instead of being thrown back into a paid
-implementation round. A resolver reconciles the actual conflicted merge in
-an isolated worktree; the resolved tree earns a fresh focused review and
-approval; gates and transactional merge guarantees run unchanged.
+implementation round. A resolver reconciles the conflicted merge in an
+isolated worktree - on a reset tree, running the merge itself per
+RECOVERY.md (#235) - with its acceptance preserved instead of being thrown
+back into a paid implementation round.
 
 Run: python3 tests/test_integration_recovery.py
 """

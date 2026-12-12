@@ -228,7 +228,14 @@ class Controller:
             # override), whenever the project has an architect and has not
             # disabled the requirement. The runner additionally checks
             # source-revision freshness before dispatch.
-            if self.capacity.qualification_enforced:
+            if self.capacity.qualification_enforced and \
+                    not planning.skips_qualification(t):
+                # gate-m0-1 (#240, issue #239): mechanical gate kinds are
+                # exempt everywhere else - ticket_qualify REFUSES to qualify
+                # them ("mechanical, not qualified"), ticket_scope refuses
+                # them, the #181 auto-bypass skips them. Demanding a
+                # qualification that can never exist left the gate ticket
+                # unclaimable without a per-ticket maintainer override.
                 qwhy = planning.qualification_block(t)
                 if qwhy:
                     raise Rejection(
