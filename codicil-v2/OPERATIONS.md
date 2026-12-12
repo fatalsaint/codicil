@@ -315,6 +315,22 @@ attempt would otherwise burn a write-scope violation while performing the
 correct repair. `codic ticket amend <id> --file <path>` closes the gap
 (issue #175).
 
+A stale producer pointer is droppable (#232, 2026-12-12): the #175 gate
+above assumed the cited producer commit is real work still worth
+declaring - but a PROPOSED ticket can also carry the pointer of a lost
+attempt whose commit touches a path the amended contract no longer
+declares (live: T23, `debb2e2` and `opencode.json`). Then the gate blocks
+every claim forever while requeue refuses ("proposed; nothing to
+requeue"), attempt-fail needs a lease, and `--file` can only ADD paths -
+the only lever was declaring the trap file, baking harness config into
+the ticket's write scope. `codic ticket amend <id> --clear-producer`
+journals the honest escape: it clears the stale commit and drops the
+`rejected_commit` pointer (textual findings survive - the repair guidance
+stays readable), works only on proposed tickets that actually carry
+producer lineage, and cannot be combined with contract edits. The
+divergence blocked note now names the op instead of repeating "diverges"
+with nothing to call.
+
 Pause holds at the dispatch point (#217): `worker_start` re-reads
 admission inside its transaction, so a `codic pause` committed before the
 call blocks it the same tick - the fleet race was pause -> verdict ->

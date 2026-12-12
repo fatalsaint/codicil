@@ -1550,6 +1550,28 @@ class Controller:
                               actor, build)
 
     # -- maintainer lifecycle ---------------------------------------------
+    def producer_clear(self, op_id, tid, *, actor) -> Outcome:
+        """#232: drop a PROPOSED ticket's producer lineage - the stale commit
+        and the rejected_commit finding pointer the #175 divergence gate
+        reads. When the producer's diff touches a path the amended contract
+        no longer declares the gate blocks every claim forever, and neither
+        requeue (refuses proposed), attempt-fail (needs a lease) nor amend
+        (files union-only) has an escape. Textual findings survive; the
+        mechanical pointer goes."""
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status != "proposed":
+                raise Rejection(f"ticket {tid} is {t.status}; producer clear is "
+                                "only for proposed tickets")
+            if not t.commit and not any(isinstance(x, dict)
+                                        and "rejected_commit" in x
+                                        for x in t.findings):
+                raise Rejection(f"ticket {tid}: no producer lineage to clear")
+            return ({"by": str(actor.get("id", ""))},
+                    {"ticket": str(tid), "cleared": True})
+        return self._transact(op_id, "ticket.producer_clear", str(tid), actor,
+                              build)
+
     def requeue(self, op_id, tid, *, reason, actor) -> Outcome:
         def build(state: model.State):
             t = self._need(state, tid)
