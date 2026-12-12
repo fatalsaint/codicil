@@ -989,6 +989,16 @@ def finalize_resolution(root, repo, binp, tid, integrator, workdir, impl,
     return rc == 0, f"resolve submit rc={rc}", sha
 
 
+def _ancestor_of(repo: Path, sha: str, tip: str) -> bool:
+    """#242: zero work must be read by ANCESTRY, not equality: when another
+    ticket merged mid-attempt, the clone HEAD is an ancestor of the moved
+    tip - the same zero-diff shape. An unfetched work commit is an unknown
+    object to the main repo (rc != 0), so real work never reads as zero."""
+    if not sha or not tip:
+        return False
+    return _g(repo, "merge-base", "--is-ancestor", sha, tip).returncode == 0
+
+
 def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
                        base="main", sub_gates=None,
                        gate_timeout: int = 300,
@@ -1022,7 +1032,9 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
     def out(cp):
         return cp.returncode, (cp.stderr or "").strip()[:2000]
 
-    if sha and sha == tip and allow_zero_diff:
+    zero_work = bool(sha) and (sha == tip
+                               or _ancestor_of(Path(repo), sha, tip))
+    if zero_work and allow_zero_diff:
         # #242: verification-only contract - a base that already satisfies
         # the acceptance submits at the current tip with the run log as the
         # work product (fleet T51 burned 3 attempts on a contract that had
@@ -1035,7 +1047,7 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
                                "changes and an empty run log: the evidence "
                                "is the work product (#242)",
                                "--substantive", op=f"af-{tid}-{epoch}"))
-    elif not sha or sha == tip:
+    elif not sha or zero_work:
         # Work-product failure: the attempt produced nothing usable. This is
         # the substantive class eligible for bounded profile escalation.
         return out(_cli_at(root, binp, "attempt-fail", tid, "--worker", worker,

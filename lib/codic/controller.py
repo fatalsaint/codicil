@@ -1431,6 +1431,16 @@ class Controller:
             t = self._need(state, tid)
             if t.status != "merging":
                 raise Rejection(f"ticket {tid} is {t.status}, not merging")
+            want = str((t.merge_verification or {}).get("merge_commit") or "")
+            if want and str(merge_commit) != want:
+                # #242 review: a cached merge job from before a concurrent
+                # publish must not record a done-merge that matches neither
+                # the durable verification nor the target. Re-verify against
+                # the current target instead.
+                raise Rejection(
+                    f"stale completion for {tid}: integration verified "
+                    f"{want[:12]}, completion names {str(merge_commit)[:12]}; "
+                    "re-verify against the current target")
             return ({"merge_commit": merge_commit},
                     {"ticket": str(tid), "status": "done", "merge_commit": merge_commit})
         return self._transact(op_id, "ticket.merge_complete", str(tid), actor, build)

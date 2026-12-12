@@ -786,6 +786,15 @@ sys.exit(0 if ok else 1)
         against ground truth BEFORE dispatch (the scope analogue of
         effective-variant verification); the divergence is a visible block,
         not a spent attempt."""
+        if t.contract.get("evidence_only"):
+            # #242: a verification-only contract submits zero tree changes,
+            # so the producer pointer (after any rejection: whatever commit
+            # happened to be main's tip) can never "diverge" from a scope it
+            # does not touch - the write-scope violation this gate prevents
+            # is unreachable for this shape. Without this the designed
+            # re-verification lifecycle dead-locks behind a meaningless
+            # "amend the file list" note after every rejection.
+            return None
         producer = ""
         for x in (t.findings or []):
             if isinstance(x, dict) and x.get("rejected_commit"):

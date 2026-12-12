@@ -249,6 +249,112 @@ def t_cli_flags(tmp):
         "unflagged contracts must not grow the key"
 
 
+# -- (g) retracting the flag fences the accepted zero-diff verdict ----------
+
+def t_flag_flip_fences_accepted_verdict(tmp):
+    f, c = rig(tmp)
+    epoch = claim(f, c)
+    wt = clone_for(f, epoch)
+    (wt / ".codic-evidence.md").write_text("verified green\n")
+    finalize(f, epoch, allow_zero_diff=True)
+    t = c.state().get("242")
+    c.verdict("v-g", "242", reviewer="r1", decision="accept", findings=[],
+              review_of=t.commit, actor=REV)
+    assert c.state().get("242").status == "approval_ready"
+    # MAJOR 1 regression: silent flag retraction must invalidate the verdict
+    c.amend_ticket("am-g", "242", actor=MAINT, evidence_only=False)
+    t = c.state().get("242")
+    assert t.status == "proposed", (
+        "retracted evidence-only flag left the zero-diff verdict alive: "
+        + t.status)
+    assert t.review == {}, "verdict must not survive the obligation flip"
+
+
+# -- (h) concurrent merge: ancestry keeps the empty-evidence guarantee ------
+
+def t_moved_tip_still_fails_without_evidence(tmp):
+    f, c = rig(tmp)
+    epoch = claim(f, c)
+    wt = clone_for(f, epoch)          # clone HEAD == claim-time base
+    # another ticket publishes while the attempt is live
+    (f.repo / "other.md").write_text("landed meanwhile\n")
+    git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "add", "-A")
+    git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit",
+        "-qm", "concurrent merge")
+    # agent ends having changed nothing and left NO run log
+    finalize(f, epoch, allow_zero_diff=True)
+    fails = [p for _, ty, p in events(f) if ty == "attempt.fail"]
+    assert len(fails) == 1 and "empty run log" in fails[0]["reason"], fails
+    assert c.state().get("242").status == "proposed"
+    assert not [1 for _, ty, _ in events(f) if ty == "ticket.submit"], \
+        "MAJOR 2: ancestor HEAD with empty evidence must not submit"
+
+
+# -- (i) after a reject, dispatch re-runs: divergence gate exempts ----------
+
+def t_divergence_gate_exempts_evidence_only(tmp):
+    from codic.backend import MockBackend
+    from codic.runner import Runner
+    f, c = rig(tmp)
+    epoch = claim(f, c)
+    wt = clone_for(f, epoch)
+    (wt / ".codic-evidence.md").write_text("run 1\n")
+    finalize(f, epoch, allow_zero_diff=True)
+    t = c.state().get("242")
+    tip = t.commit
+    c.verdict("v-i", "242", reviewer="r1", decision="reject",
+              findings=["log the command output"], review_of=tip, actor=REV)
+    t = c.state().get("242")
+    assert any(isinstance(x, dict) and x.get("rejected_commit") == tip
+               for x in (t.findings or [])), t.findings
+    r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root),
+               max_workers=2, bin_path=BIN)
+    assert r._producer_divergence(t) is None, \
+        "MAJOR 3: rejected tip must not wedge re-verification dispatch"
+    # control: the same pointer on an ordinary contract still blocks
+    tmp2 = tmp / "second"
+    tmp2.mkdir()
+    f2, c2 = rig(tmp2, evidence_only=False)
+    t2 = c2.state().get("242")
+    tip2 = git(f2.repo, "rev-parse", "main").stdout.strip()
+    t2.findings = [{"rejected_commit": tip2}]
+    r2 = Runner(c2, MockBackend(f2.sessions_dir), cwd=str(f2.root),
+                max_workers=2, bin_path=BIN)
+    assert r2._producer_divergence(t2) is not None, \
+        "the #175 gate must stay armed for ordinary contracts"
+
+
+# -- (j) stale completion is refused against the durable verification -------
+
+def t_stale_merge_completion_refused(tmp):
+    f, c = rig(tmp)
+    epoch = claim(f, c)
+    wt = clone_for(f, epoch)
+    (wt / ".codic-evidence.md").write_text("verified green\n")
+    finalize(f, epoch, allow_zero_diff=True)
+    t = c.state().get("242")
+    tip = t.commit
+    c.verdict("v-j", "242", reviewer="r1", decision="accept", findings=[],
+              review_of=tip, actor=REV)
+    c.approve("a-j", "242", approver="a1", decision="accept", findings=[],
+              review_of=tip, actor=APP)
+    c.merge_start("ms-j", "242", actor=MAINT)
+    res = GitMergeBackend(f.repo).integrate_verified(
+        "242", tip, "main", gates=[], timeout=30)
+    assert res.ok, res.reason
+    c.merge_verified("mv-j", "242", commit=tip, merge_commit=res.merge_commit,
+                     base=res.base, evidence=res.evidence, actor=MAINT)
+    try:
+        c.merge_complete("mc-j", "242", merge_commit="deadbeef" + "0" * 32,
+                         actor=MAINT)
+        raise AssertionError("completion naming a different merge landed")
+    except Rejection as e:
+        assert "stale completion" in str(e), e
+    c.merge_complete("mc-j2", "242", merge_commit=res.merge_commit,
+                     actor=MAINT)
+    assert c.state().get("242").status == "done"
+
+
 def main():
     tests = [
         ("zero changes + empty run log fails naming the missing evidence",
@@ -263,6 +369,14 @@ def main():
          t_zero_diff_integrates_end_to_end),
         ("CLI --evidence-only add/amend, absent key keeps digests",
          t_cli_flags),
+        ("retracted flag fences the accepted zero-diff verdict",
+         t_flag_flip_fences_accepted_verdict),
+        ("tip moved mid-attempt: empty evidence still cannot submit",
+         t_moved_tip_still_fails_without_evidence),
+        ("rejected tip does not wedge re-verification dispatch",
+         t_divergence_gate_exempts_evidence_only),
+        ("stale merge completion refused against durable verification",
+         t_stale_merge_completion_refused),
     ]
     print("[evidence-only-242]")
     for name, fn in tests:
