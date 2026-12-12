@@ -220,8 +220,12 @@ def t_native_resolver_roundtrip(tmp):
     assert name in agents.started, agents.started
     recdir = Path(agents.started[name])
     assert (recdir / ".git").exists()
-    assert "same.txt" in git(recdir, "ls-files", "-u").stdout, \
-        "the resolver must see the actual conflicted merge"
+    # #235: the pane starts CLEAN - interactive agents refuse to start in a
+    # mid-merge tree; RECOVERY.md carries the brief and the resolver runs
+    # the merge itself as its first act.
+    assert "same.txt" not in git(recdir, "ls-files", "-u").stdout, \
+        "#235: resolver must start on a reset tree, not mid-merge"
+    assert (recdir / "RECOVERY.md").exists()
     t = c.state().get("T24")
     assert t.integration["resolver"] == name
     assert t.attempts == 1 and t.repairs == 0
@@ -230,7 +234,10 @@ def t_native_resolver_roundtrip(tmp):
     # the prompt carries both revisions and the submit/escalate commands
     p = agents.prompts.get(name, "")
     assert "resolve submit" in p and "resolve escalate" in p, p[:200]
-    # the resolver resolves: both sides kept, markers gone
+    assert "RECOVERY.md" in p, "prompt must name the brief (#235)"
+    # the resolver resolves: its first act is the merge RECOVERY.md names,
+    # then both sides kept, markers gone
+    git(recdir, "merge", impl)   # conflicts on purpose, as briefed
     (recdir / "same.txt").write_text("IMPL\nTARGET\n")
     git(recdir, "add", "-A")
     r.tick()                                   # marks the idle window

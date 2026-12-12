@@ -781,8 +781,8 @@ failed gate aborts the tentative merge, never touches the target branch, and
 stores the output as content-addressed evidence. The ticket then enters
 `integration_conflict`: the accepted commit, review, and approval are kept,
 and no implementation attempt or repair is charged. The runner (or a
-maintainer with `codic resolve`) hands the actual conflicted merge to a
-resolver in an isolated worktree under `.codic/state/recoveries/`; the
+maintainer with `codic resolve`) launches a resolver into an isolated
+worktree under `.codic/state/recoveries/`; the
 resolution must carry both parents, stay inside the ticket's write scope plus
 the conflicting paths, and contain no conflict markers. It earns a fresh
 focused review and approval (the resolver may not certify its own
@@ -801,6 +801,25 @@ to the published merge, one with uncommitted tracked changes refuses the
 publish with a `checked_out_and_dirty` operational blocker (retried, never
 charged, never silent). A restart after a publish but
 before `done` reconciles from actual Git history and does not merge twice.
+
+**2026-12-12 (#237, issue #236): the resolver pane starts on a clean tree.**
+Interactive agents refuse to start in a tree with an in-progress merge -
+the live fleet proved it: `int-t26` died at launch
+(`agent-start: Timeout ... interactive_ready=false`) while the journal
+showed a live resolver lease, and `git merge --abort` in the same dir
+fixed it in seconds. `Runner._recover` now aborts the probe merge and
+resets the index before `agents.start`, then writes `RECOVERY.md` naming
+the target, the implementation commit, the exact first command
+(`git merge <impl>`) and every conflicting path; the prompt's tail tells
+the resolver to read the brief and run the merge itself as its first act.
+The brief is git-excluded via `git rev-parse --absolute-git-dir` - a
+recovery worktree's `.git` is a pointer file, so `<tree>/.git/info` would
+be the wrong path - and can never be swept into the resolution commit by
+the resolver's `add -A`. The guarantees are untouched: finalization still
+refuses unresolved conflicts, validation still requires both parents, and
+the resolution still earns a fresh focused review and approval. The
+operator patch with `Local ops patch 2026-12-12` markers in
+`lib/codic/runner.py` is droppable after this ships.
 
 ## Resources and validation windows
 

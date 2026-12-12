@@ -3245,6 +3245,45 @@ sys.exit(0 if ok else 1)
                         t, agent,
                         Rejection(note or "auto-resolution failed"))
                 continue
+            # #235: interactive agents refuse to START in a tree with an
+            # in-progress merge - opencode never reaches interactive_ready,
+            # herdr's start times out, and the resolver dies before its
+            # first turn (verified live: agent-start timeout; `git merge
+            # --abort` in the same dir fixes it in seconds). Hand the
+            # resolver a clean tree plus RECOVERY.md and let it run the
+            # merge itself as its first act. Guarantees unchanged:
+            # finalize_resolution still refuses unresolved conflicts,
+            # validate_resolution still requires both parents.
+            subprocess.run(["git", "-C", str(recdir), "merge", "--abort"],
+                           capture_output=True, text=True)
+            if subprocess.run(["git", "-C", str(recdir), "ls-files", "-u"],
+                              capture_output=True,
+                              text=True).stdout.strip():
+                subprocess.run(["git", "-C", str(recdir), "reset", "--hard"],
+                               capture_output=True, text=True)
+            # RECOVERY.md must never be swept into the resolution commit; a
+            # recovery worktree's `.git` is a FILE, so the exclude path
+            # comes from rev-parse, not <tree>/.git (the ops hunk's flaw).
+            gitdir = subprocess.run(
+                ["git", "-C", str(recdir), "rev-parse", "--absolute-git-dir"],
+                capture_output=True, text=True).stdout.strip()
+            if gitdir:
+                info = Path(gitdir) / "info"
+                info.mkdir(parents=True, exist_ok=True)
+                with (info / "exclude").open("a", encoding="utf-8") as ex:
+                    ex.write("RECOVERY.md\n")
+            (recdir / "RECOVERY.md").write_text(
+                "# Recovery brief\n\n"
+                "You are the integration resolver for ticket "
+                f"{t.id} in `{recdir}`.\n\n"
+                f"- Target (HEAD): `{base_head}`\n"
+                f"- Implementation commit: `{impl}`\n\n"
+                f"First act, before anything else: run `git merge {impl}`, "
+                "resolve every conflict below by keeping BOTH sides' "
+                "behavior, and commit the merge (both parents). Do not "
+                "push; the controller collects and validates your "
+                "resolution commit.\n\nConflicts:\n"
+                + "".join(f"- `{p.split()[-1]}`\n" for p in conflicts))
             try:
                 self.agents.start(agent, cap.agent_kind(m), str(recdir),
                                   args=agent_worker.native_agent_args(cap, m),
@@ -3255,7 +3294,14 @@ sys.exit(0 if ok else 1)
                     gates=list(self.c.capacity.integration_gates),
                     evidence=self._evidence_text(t),
                     binp=str(self.bin), root=str(self.c.f.root),
-                    integrator=agent))
+                    integrator=agent,
+                )
+                + "\n\nSTART HERE: read RECOVERY.md at the repo root - it "
+                  "is your exact brief. The tree is reset to the target "
+                  "with NO merge in progress; run the merge it names as "
+                  "your first act, then resolve. Do not push; the "
+                  "controller collects and validates your resolution "
+                  "commit.")
                 if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001 - never silent (#203)
