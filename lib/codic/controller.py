@@ -229,8 +229,7 @@ class Controller:
             # disabled the requirement. The runner additionally checks
             # source-revision freshness before dispatch.
             if self.capacity.qualification_enforced and \
-                    str(t.contract.get("kind", "")) not in (
-                        "acceptance", "validation"):
+                    not planning.skips_qualification(t):
                 # gate-m0-1 (#240, issue #239): mechanical gate kinds are
                 # exempt everywhere else - ticket_qualify REFUSES to qualify
                 # them ("mechanical, not qualified"), ticket_scope refuses

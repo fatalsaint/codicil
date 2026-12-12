@@ -202,6 +202,11 @@ def t_status_and_combination_guards(tmp):
                op="pc-3b")
     assert res2.returncode == 2 and "cannot be combined" in res2.stderr, \
         res2.stderr[:200]
+    res3 = cli(f, "amend", "3", "--replace-files", "--clear-producer",
+               op="pc-3c")
+    assert res3.returncode == 2 and "cannot be combined" in res3.stderr, \
+        "--replace-files must not silently ride along (#240 review): " \
+        + res3.stderr[:200]
 
 
 # -- (d) the blocked note names the escape op -------------------------------

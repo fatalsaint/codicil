@@ -115,7 +115,8 @@ def cmd_ticket_amend(f: Codic, a) -> int:
                 getattr(a, "workload", None),
                 getattr(a, "workload_timeout", None),
                 getattr(a, "amend_file", ""), getattr(a, "priority", None),
-                getattr(a, "profile", None))):
+                getattr(a, "profile", None))) or \
+                getattr(a, "replace_files", False) is True:
             print("ticket amend: --clear-producer cannot be combined with "
                   "contract edits; run them as separate ops", file=sys.stderr)
             return 2
@@ -564,7 +565,10 @@ def _ready_ids(c: Controller) -> list[str]:
     if c.capacity.qualification_enforced:
         # #179: `claim --next` must not pick a ticket the claim gate will
         # refuse; the unqualified stay visible on the board, off the queue.
-        ready = [t for t in ready if not planning.qualification_block(t)]
+        # #240: mechanical gate kinds ARE queue-ready - claim admits them
+        # without qualification (ticket_qualify refuses to issue one).
+        ready = [t for t in ready if planning.skips_qualification(t)
+                 or not planning.qualification_block(t)]
     return [t.id for t in ready]
 
 
@@ -1279,7 +1283,8 @@ def cmd_doctor(f: Codic, a) -> int:
         report["unqualified"] = [
             {"ticket": t.id, "reason": planning.qualification_block(t)}
             for t in eligibility.claimable(st)
-            if planning.qualification_block(t)]
+            if planning.qualification_block(t)
+            and not planning.skips_qualification(t)]   # #240
         # #181: tickets admitted WITHOUT qualification because the stage
         # died - visible, never silent.
         report["qual_bypassed"] = sorted(

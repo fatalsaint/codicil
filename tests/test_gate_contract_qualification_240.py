@@ -178,6 +178,9 @@ def t_claim_exemption_and_control(tmp):
         assert "not implementation-eligible" in str(e), e
     finish_impl(f, c)
     add_gate(f, c)
+    from codic.cli import _ready_ids
+    assert "gate-m1-1" in _ready_ids(c), \
+        "`claim --next` must keep gate kinds on the queue (#240)"
     cl = c.claim("c-gate", "gate-m1-1", worker="i1", actor=INTEG,
                  session="gate-m1-1")      # pre-fix: Rejection here
     assert cl.result["lease_epoch"] >= 1

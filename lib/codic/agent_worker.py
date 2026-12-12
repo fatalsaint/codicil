@@ -909,8 +909,10 @@ def recover_prompt(tid: str, t: dict, laws: str, conflicts: list, base: str,
     body = (
         "You are the INTEGRATION RESOLVER for one ticket. The implementation "
         "below was already reviewed and approved; it conflicted with the "
-        "integration target during merge. Your worktree contains the actual "
-        "conflicted merge - resolve it, do not re-implement.\n\n"
+        "integration target during merge. Your worktree is reset to the "
+        "target with NO merge in progress - run `git merge` on the accepted "
+        "implementation below first, then resolve it; do not re-implement."
+        "\n\n"
         f"Accepted implementation: {impl}\n"
         f"Integration target:      {base}\n"
         f"Conflicted files:\n{files}\n\n"
