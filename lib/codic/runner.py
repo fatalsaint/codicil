@@ -101,6 +101,27 @@ INTEG = {"role": "integrator", "id": "runner"}
 CONT = {"role": "controller", "id": "runner"}
 ARCH = {"role": "architect", "id": "runner"}
 
+
+def _differ_families(cap, role: str, t) -> set[str]:
+    """#231: the dispatch-time family exclusion must match the submit-time
+    guard (`Controller._check_independence`): exclude the family of each
+    party the ROLE's `independent_of` names, nothing else. The hardcoded
+    implementer+reviewer union ignored `independent_of` and was
+    unsatisfiable with two families (sol work -> qwen review -> no family
+    left for the approver: T26 held at approval_ready). An empty
+    independent_of excludes nothing, exactly like the submit-time guard."""
+    differ: set[str] = set()
+    indep = cap.independent_of(role)
+    if "implementer" in indep:
+        if t.impl_family:
+            differ.add(t.impl_family)
+        elif t.impl_model:
+            differ.add(cap.family(t.impl_model))
+    if role == "approver" and "reviewer" in indep and t.review.get("family"):
+        differ.add(t.review["family"])
+    return differ
+
+
 # Detached integration child. The runner must not hold its tick on a long
 # integration gate, so the same GitMergeBackend verification runs in a
 # supervisor-owned process and writes a durable JSON result.
@@ -310,15 +331,31 @@ class Runner:
                                       "in-flight sessions finish"]
         return True
 
-    def _approver_held(self, t) -> None:
+    def _approver_held(self, t, *, family_block: bool = False) -> None:
         """#185: an approval_ready ticket with no selectable approver model
         used to vanish into the `held` list with no journal trace - live
         case: ticket 64 starved 25 minutes because a stale window drain made
         the only eligible route's provider unusable. One tick is normal
-        capacity jitter; more than one opens a decision."""
+        capacity jitter; more than one opens a decision. #231: when usable
+        models exist but the strict-separation family exclusion killed the
+        selection, say so - the capacity actions cannot fix a config."""
         n = self._appr_holds[t.id] = self._appr_holds.get(t.id, 0) + 1
         if n <= 1:
             return
+        if family_block:
+            reason = (f"held {n} consecutive ticks: no approver model family "
+                      "can satisfy strict family separation against the "
+                      "parties named by [roles.approver] independent_of")
+            actions = ["add an approver model from a family outside the "
+                       "parties [roles.approver] independent_of names",
+                       "or relax independent_of / add a [pairings] permit"]
+        else:
+            reason = (f"held {n} consecutive ticks: every "
+                      "approver-capable route lacks capacity or its "
+                      "provider resource is unusable (drained or quarantined)")
+            actions = ["codic resource list",
+                       "codic resource resume <resource>",
+                       "free approver-model capacity"]
         try:
             self.c.decision_open(
                 f"apprcap-{t.id}-{n}",
@@ -326,14 +363,9 @@ class Runner:
                  "severity": "warning",
                  "subject": (f"ticket {t.id}: approval held, no approver "
                              "model selectable"),
-                 "reason": (f"held {n} consecutive ticks: every "
-                            "approver-capable route lacks capacity or its "
-                            "provider resource is unusable (drained or "
-                            "quarantined)"),
+                 "reason": reason,
                  "tickets": [t.id],
-                 "actions": ["codic resource list",
-                             "codic resource resume <resource>",
-                             "free approver-model capacity"]},
+                 "actions": actions},
                 actor=APP)
         except Rejection:
             pass   # decision already open
@@ -1381,10 +1413,7 @@ sys.exit(0 if ok else 1)
             differ = set()
             if (cap.enabled and cap.strict_family_separation
                     and str(t.contract.get("kind", "")) != "validation"):
-                if t.impl_family:
-                    differ.add(t.impl_family)
-                if t.impl_model:
-                    differ.add(cap.family(t.impl_model))
+                differ = _differ_families(cap, "reviewer", t)  # #231
             model = cap.select_model(
                 "reviewer", usage_from(state), differ,
                 ledger=state.resource_ledger,
@@ -1488,21 +1517,26 @@ sys.exit(0 if ok else 1)
             differ = set()
             if (cap.enabled and cap.strict_family_separation
                     and str(t.contract.get("kind", "")) != "validation"):
-                if t.impl_family:
-                    differ.add(t.impl_family)
-                if t.review.get("family"):
-                    differ.add(t.review["family"])
+                differ = _differ_families(cap, "approver", t)  # #231
             model = cap.select_model(
                 "approver", usage_from(state), differ,
                 ledger=state.resource_ledger,
                 restrict=eligibility.profile_models(cap, t, "approver"),
             ) if cap.enabled else None
             if cap.enabled and model is None:
+                probe = cap.select_model(          # #231: capacity or family?
+                    "approver", usage_from(state), set(),
+                    ledger=state.resource_ledger,
+                    restrict=eligibility.profile_models(cap, t, "approver"))
+                fam_block = bool(differ) and probe is not None
                 self._blocked_note(
                     "approve", t.id,
-                    Rejection("no approver-capable model has capacity; "
+                    Rejection("strict family separation leaves no approver "
+                              f"family outside {sorted(differ)}"
+                              if fam_block else
+                              "no approver-capable model has capacity; "
                               "holding the approval"))
-                self._approver_held(t)
+                self._approver_held(t, family_block=fam_block)
                 continue
             try:
                 self.c.worker_start(
@@ -2727,10 +2761,7 @@ sys.exit(0 if ok else 1)
             differ = set()
             if (cap.enabled and cap.strict_family_separation
                     and str(t.contract.get("kind", "")) != "validation"):
-                if t.impl_family:
-                    differ.add(t.impl_family)
-                if t.impl_model:
-                    differ.add(cap.family(t.impl_model))
+                differ = _differ_families(cap, "reviewer", t)  # #231
             model = cap.select_model(
                 "reviewer", usage_from(state), differ,
                 ledger=state.resource_ledger,
@@ -2785,10 +2816,7 @@ sys.exit(0 if ok else 1)
             differ = set()
             if (cap.enabled and cap.strict_family_separation
                     and str(t.contract.get("kind", "")) != "validation"):
-                if t.impl_family:
-                    differ.add(t.impl_family)
-                if t.review.get("family"):
-                    differ.add(t.review["family"])
+                differ = _differ_families(cap, "approver", t)  # #231
             model = cap.select_model(
                 "approver", usage_from(state), differ,
                 ledger=state.resource_ledger,
@@ -2796,11 +2824,19 @@ sys.exit(0 if ok else 1)
             ) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent approver capacity: hold
+                probe = cap.select_model(          # #231: capacity or family?
+                    "approver", usage_from(state), set(),
+                    ledger=state.resource_ledger,
+                    restrict=eligibility.profile_models(cap, t, "approver"))
+                fam_block = bool(differ) and probe is not None
                 self._blocked_note(
                     "approve", t.id,
-                    Rejection("no approver-capable model has capacity; "
+                    Rejection("strict family separation leaves no approver "
+                              f"family outside {sorted(differ)}"
+                              if fam_block else
+                              "no approver-capable model has capacity; "
                               "holding the approval"))
-                self._approver_held(t)
+                self._approver_held(t, family_block=fam_block)
                 continue
             try:
                 self.c.worker_start(
