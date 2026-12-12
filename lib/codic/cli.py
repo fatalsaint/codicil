@@ -181,10 +181,28 @@ def cmd_claim(f: Codic, a) -> int:
                          model_id=a.model or None, session=f"m-{tid}-{op[:12]}"))
 
 
+def _payload_text(inline: str, path: str) -> str | None:
+    """#229: Linux refuses an exec whose single argv string exceeds 128 KiB
+    (MAX_ARG_STRLEN) - a run-log sized `--evidence` on argv killed T26-e11
+    with E2BIG. Short payloads stay inline; run-log sized ones ride a file.
+    Returns None when a named file cannot be read."""
+    if path:
+        try:
+            return Path(path).read_text(errors="replace")
+        except OSError:
+            return None
+    return inline or ""
+
+
 def cmd_submit(f: Codic, a) -> int:
     c = Controller(f)
+    evidence = _payload_text(a.evidence, getattr(a, "evidence_file", ""))
+    if evidence is None:
+        print(f"submit: cannot read --evidence-file {a.evidence_file}",
+              file=sys.stderr)
+        return 2
     return _emit(c.submit(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
-                          commit=a.commit, evidence=a.evidence,
+                          commit=a.commit, evidence=evidence,
                           actor={"role": a.role, "id": a.worker}))
 
 
@@ -343,10 +361,27 @@ def cmd_approver(f: Codic, a) -> int:
     return 2
 
 
+def _findings(a) -> tuple[list[str], str]:
+    """#229: findings an agent types can exceed the 128 KiB single-argv cap
+    too; --finding-file carries one finding per file (repeatable, order:
+    inline first, then files). Returns (findings, unreadable-path-or-'')."""
+    findings = list(a.finding or [])
+    for fp in getattr(a, "finding_file", None) or []:
+        try:
+            findings.append(Path(fp).read_text(errors="replace"))
+        except OSError:
+            return findings, fp
+    return findings, ""
+
+
 def cmd_verdict(f: Codic, a) -> int:
     c = Controller(f)
+    findings, bad = _findings(a)
+    if bad:
+        print(f"verdict: cannot read {bad}", file=sys.stderr)
+        return 2
     return _emit(c.verdict(_op(a), a.id, reviewer=a.reviewer, decision=a.decision,
-                           findings=a.finding or [], review_of=a.commit,
+                           findings=findings, review_of=a.commit,
                            model_id=a.model or None,
                            actor={"role": "reviewer", "id": a.reviewer}))
 
@@ -384,8 +419,12 @@ def cmd_accept(f: Codic, a) -> int:
 
 def cmd_approve(f: Codic, a) -> int:
     c = Controller(f)
+    findings, bad = _findings(a)
+    if bad:
+        print(f"approve: cannot read {bad}", file=sys.stderr)
+        return 2
     return _emit(c.approve(_op(a), a.id, approver=a.approver, decision=a.decision,
-                           findings=a.finding or [], review_of=a.commit,
+                           findings=findings, review_of=a.commit,
                            model_id=a.model or None,
                            actor={"role": "approver", "id": a.approver}))
 
@@ -451,8 +490,13 @@ def cmd_resolve(f: Codic, a) -> int:
     if problems:
         print(json.dumps({"errors": problems, "ok": False}, sort_keys=True))
         return 2
+    evidence = _payload_text(a.evidence, getattr(a, "evidence_file", ""))
+    if evidence is None:
+        print(f"resolve: cannot read --evidence-file {a.evidence_file}",
+              file=sys.stderr)
+        return 2
     return _emit(c.resolve_submit(_op(a), a.id, integrator=integrator,
-                                  commit=sha, evidence=a.evidence, actor=actor))
+                                  commit=sha, evidence=evidence, actor=actor))
 
 
 def cmd_launch(f: Codic, a) -> int:
@@ -1378,7 +1422,12 @@ def build_parser() -> argparse.ArgumentParser:
     sb = sub.add_parser("submit"); mut(sb)
     sb.add_argument("id"); sb.add_argument("--worker", required=True)
     sb.add_argument("--epoch", type=int, required=True); sb.add_argument("--commit", required=True)
-    sb.add_argument("--evidence", required=True); sb.add_argument("--role", default="implementer")
+    # #229: exactly one evidence form; the file form is the one that survives
+    # a long-context session's run log (argv strings cap at 128 KiB).
+    evg = sb.add_mutually_exclusive_group(required=True)
+    evg.add_argument("--evidence", default="")
+    evg.add_argument("--evidence-file", default="")
+    sb.add_argument("--role", default="implementer")
     sb.set_defaults(fn=cmd_submit)
 
     af = sub.add_parser("attempt-fail"); mut(af)
@@ -1406,6 +1455,7 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("--integrator", default="")
     rs.add_argument("--commit", default="")
     rs.add_argument("--evidence", default="")
+    rs.add_argument("--evidence-file", default="")
     rs.add_argument("--reason", default="")
     mut(rs); rs.set_defaults(fn=cmd_resolve)
 
@@ -1451,12 +1501,14 @@ def build_parser() -> argparse.ArgumentParser:
     vd.add_argument("id"); vd.add_argument("decision", choices=["accept", "reject"])
     vd.add_argument("--reviewer", required=True); vd.add_argument("--commit", required=True)
     vd.add_argument("--finding", action="append"); vd.add_argument("--model", default="")
+    vd.add_argument("--finding-file", action="append", default=[])
     vd.set_defaults(fn=cmd_verdict)
 
     apv = sub.add_parser("approve"); mut(apv)
     apv.add_argument("id"); apv.add_argument("decision", choices=["accept", "reject"])
     apv.add_argument("--approver", required=True); apv.add_argument("--commit", required=True)
     apv.add_argument("--finding", action="append"); apv.add_argument("--model", default="")
+    apv.add_argument("--finding-file", action="append", default=[])
     apv.set_defaults(fn=cmd_approve)
 
     acp = sub.add_parser("accept"); mut(acp)

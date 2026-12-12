@@ -266,10 +266,11 @@ codic ticket add 1 --title T --role implementer --question Q --accept A \
 codic ticket show 1 | codic board | codic status
 codic claim --next --worker w1            # or: codic claim 1 --worker w1
 codic submit 1 --worker w1 --epoch 1 --commit SHA --evidence EV
-codic verdict 1 accept --reviewer r1 --commit SHA --model mr
+codic submit 1 --worker w1 --epoch 1 --commit SHA --evidence-file EV.md  # run-log sized evidence (#229)
+codic verdict 1 accept --reviewer r1 --commit SHA --model mr      # long findings: --finding-file F.md
 codic approve 1 accept --approver a1 --commit SHA --model ma
 codic resolve show|claim 1 --integrator i1      # integration recovery
-codic resolve submit 1 --integrator i1 --commit SHA --evidence EV
+codic resolve submit 1 --integrator i1 --commit SHA --evidence EV  # or --evidence-file
 codic resolve escalate 1 --integrator i1 --reason "contract defect"
 codic requeue|hold|resume|cancel 1 --reason ...
 codic ticket priority 1 high              # class name or integer
@@ -418,6 +419,19 @@ work-product failure — while a session that cannot be proven dead (`idle`,
 appears in `codic blockers`, `codic decisions` and `codic status`
 (`"orphaned": true`) until the ticket leaves the attempt or the pointer
 returns.
+
+**Run-log sized payloads ride files, never argv (#229, 2026-12-12):** a
+single argv string caps at 128 KiB on Linux (MAX_ARG_STRLEN) and the exec
+dies with E2BIG before python starts. A long-context session's run log
+embedded in the finalize `submit --evidence <text>` killed T26-e11
+minutes after its acceptance gates passed; the clean commit waited on
+ops. Finalize now writes the evidence to a temp file and submits with
+`codic submit --evidence-file`; `resolve submit` takes the same form and
+`verdict`/`approve` take `--finding-file` for agent-sized findings.
+Agent prompts that embed a large diff or SPEC (reviewer, approver,
+planner) are handed over as a file the agent reads instead of one giant
+argv string. Nothing is truncated: bound evidence and findings reach the
+journal byte-for-byte.
 
 **A submission is only recorded once the repo can resolve it.** Finalization
 fetches the clone's actual `HEAD` — never a branch name reconstructed from
