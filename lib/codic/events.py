@@ -101,6 +101,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                          "substantive": False, "escalation": False},
     "lease.expire":     {"lease_epoch": True},
     "ticket.heartbeat":  {"worker": True, "lease_epoch": True, "deadline": True},
+    "ticket.lease_reclaim": {"worker": True, "lease_epoch": True,
+                             "session": True, "deadline": False, "by": False},
     "ticket.checkpoint": {"worker": True, "lease_epoch": True, "note": True},
     "ticket.quarantine": {"reason": True},
     "worker.start":     {"session": True, "role": True, "kind": True, "ticket": True,

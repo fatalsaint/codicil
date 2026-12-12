@@ -214,6 +214,25 @@ terminates the stale pane quietly and the fresh claim is NOT quarantined
 (the false-positive `stale worker session ...; lease superseded` fence is
 gone). A genuine second live lease-holder still fences.
 
+A resumed ticket's lease re-attaches by itself (#227, 2026-12-11):
+quarantine fences the lease (nulls it) and resume lifted only the fence,
+so the resumed attempt's still-live pane had every heartbeat, submit and
+fail refused as `leased to None` forever - the liveness sweep cannot
+expire a lease that is already `None` under a live session (T16 ~5h,
+T49 ~2.5h), committed work orphaned silently, and the device lane sat
+`ready in_use=1` behind the zombie until ops requeued by hand. Now a
+refused heartbeat renewal re-attaches the current attempt through the new
+`ticket.lease_reclaim` (pinned to the same lease epoch and the ticket's
+own pane session) and renews in the same tick; if the pane died first,
+the protocol-fail path re-attaches the same way so the attempt fail
+lands, the ticket re-dispatches, and any unsubmitted commit is journalled
+(via the one #159 corrective turn when that was dispatched). The recovery
+deadline was never the culprit - deadline expiry only pins the lane by
+design - but the re-attach re-arms the lease deadline, so an abandoned
+resumed attempt still expires and sweeps normally. With the lease revived
+the submit path releases the lane as usual (verified restore, marker
+down); no manual `gpu-restore.sh` after resume.
+
 Single window ownership (#210 addendum): a payload that runs its own
 drain/workload/restore window owns the device for its duration; the
 harness hooks refuse while that window is live (host-side lock, hook

@@ -1774,7 +1774,26 @@ sys.exit(0 if ok else 1)
                                      worker=str(env.get("worker") or ""),
                                      lease_epoch=epoch, actor=CONT)
                 except Rejection:
-                    pass
+                    # #227: the zombie-lease shape - quarantine fenced the
+                    # lease, resume lifted only the fence. The refusal
+                    # repeated every tick forever: the sweep cannot expire a
+                    # lease that is already None under a live pane, and the
+                    # attempt could never submit. This session IS the current
+                    # attempt (same epoch, the ticket's own session); re-attach
+                    # the lease and renew in the same pass.
+                    if self._reclaim_zombie(tid, epoch,
+                                            str(t.session or name),
+                                            str(env.get("worker") or "")):
+                        try:
+                            self.c.heartbeat(f"hb-{tid}-{epoch}-{window}",
+                                             tid,
+                                             worker=str(env.get("worker") or ""),
+                                             lease_epoch=epoch, actor=CONT)
+                        except Rejection as e:  # never silent: reclaim won
+                                               # yet the renewal lost
+                            print(f"heartbeat renewal still refused for "
+                                  f"ticket {tid} ({name}) after reclaim: {e}",
+                                  file=sys.stderr)
             if st == "gone":
                 if miss_bump(self.c.f, name, who="finalize") < 2:
                     # #198: one transient agent-get failure must not fence
@@ -2177,6 +2196,22 @@ sys.exit(0 if ok else 1)
         except Rejection:
             pass
 
+    def _reclaim_zombie(self, tid: str, epoch: int, session: str,
+                        worker: str) -> bool:
+        """#227: re-attach a zombie lease for the pane the journal still
+        names as the current attempt. All shape enforcement lives in
+        controller.lease_reclaim (implementing, unfenced, lease-less, same
+        epoch, same session); this returns whether the journal moved."""
+        if not worker:
+            return False
+        try:
+            self.c.lease_reclaim(f"reclaim-{tid}-{epoch}", tid, worker=worker,
+                                 lease_epoch=epoch, session=session,
+                                 actor=CONT)
+        except Rejection:
+            return False
+        return True
+
     def _protocol_fail(self, name: str, intent: dict, t, why: str) -> None:
         """A session finished or died with no valid submission. This is a
         protocol failure: fence through the existing repair/requeue path. It
@@ -2216,6 +2251,17 @@ sys.exit(0 if ok else 1)
                     return
                 why_r = (why + " (after a corrective turn)"
                          if env.get("correct") == "1" else why)
+                # #227: a zombie lease (implementing + lease None + unfenced,
+                # quarantine's fence lifted by resume without a re-attach)
+                # makes attempt_fail itself fence-refused - the intent was
+                # kept forever on a dead pane and the ticket sat implementing
+                # with no landing path. The journal still names THIS session
+                # as the attempt; re-attach so the loss lands and the ticket
+                # re-dispatches.
+                if t.leased_to is None and not t.held and not t.quarantined \
+                        and (t.session == name
+                             or env.get("correct") == "1"):
+                    self._reclaim_zombie(tid, t.lease_epoch, t.session, worker)
                 self.c.attempt_fail(f"af-{tid}-{t.lease_epoch}", tid,
                                     worker=worker, lease_epoch=t.lease_epoch,
                                     reason=f"protocol failure: {why_r}",
