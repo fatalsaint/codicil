@@ -632,6 +632,15 @@ def apply(state: State, ev: Event) -> State:
         t.held = False
         t.quarantined = False   # maintainer resolved the quarantine
         t.updated_at = at
+    elif ev.type == "ticket.producer_clear":
+        t = state.tickets[str(ev.ticket)]
+        # #232: drop the producer lineage - the stale commit and the
+        # rejected_commit pointer the #175 divergence gate reads. Textual
+        # findings stay; only the mechanical pointer goes.
+        t.commit = ""
+        t.findings = [x for x in t.findings
+                      if not (isinstance(x, dict) and "rejected_commit" in x)]
+        t.updated_at = at
     elif ev.type == "ticket.amend":
         t = state.tickets[str(ev.ticket)]
         _amend(state, t, p["contract"], p["contract_digest"], int(p["contract_rev"]),

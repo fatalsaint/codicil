@@ -88,6 +88,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                                  "evidence": True},
     "ticket.integration_escalate": {"integrator": True, "reason": True},
     "ticket.requeue":   {"reason": True},
+    "ticket.producer_clear": {"by": False},
     "ticket.amend":     {"contract": True, "contract_digest": True,
                          "contract_rev": True, "by": False, "deps": False,
                          "priority": False, "priority_class": False,

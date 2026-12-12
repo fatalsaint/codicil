@@ -1050,7 +1050,9 @@ sys.exit(0 if ok else 1)
                 self._blocked_note("implement", t.id, Rejection(
                     f"contract scope diverges from producer commit "
                     f"{div[0][:12]}: it touches {', '.join(div[1][:6])}; "
-                    "amend the file list before dispatch (#175)"))
+                    "amend the file list before dispatch (#175), or drop a "
+                    "stale pointer with 'codic ticket amend <id> "
+                    "--clear-producer' (#232)"))
                 continue
             qb = self._qual_block(t, state)
             if qb:
@@ -1218,7 +1220,9 @@ sys.exit(0 if ok else 1)
                 self._blocked_note("implement", t.id, Rejection(
                     f"contract scope diverges from producer commit "
                     f"{div[0][:12]}: it touches {', '.join(div[1][:6])}; "
-                    "amend the file list before dispatch (#175)"))
+                    "amend the file list before dispatch (#175), or drop a "
+                    "stale pointer with 'codic ticket amend <id> "
+                    "--clear-producer' (#232)"))
                 continue
             qb = self._qual_block(t, state)
             if qb:

@@ -108,6 +108,18 @@ def cmd_ticket_qual_override(f: Codic, a) -> int:
 
 def cmd_ticket_amend(f: Codic, a) -> int:
     c = Controller(f)
+    if getattr(a, "clear_producer", False):
+        if any(v not in (None, [], "") for v in (
+                a.question, a.accept, a.file, a.blocked_by, a.resource,
+                a.requires_device, getattr(a, "kind", None),
+                getattr(a, "workload", None),
+                getattr(a, "workload_timeout", None),
+                getattr(a, "amend_file", ""), getattr(a, "priority", None),
+                getattr(a, "profile", None))):
+            print("ticket amend: --clear-producer cannot be combined with "
+                  "contract edits; run them as separate ops", file=sys.stderr)
+            return 2
+        return _emit(c.producer_clear(_op(a), a.id, actor=MAINT))
     q, acc, files, deps, prio = a.question, a.accept, a.file, a.blocked_by, a.priority
     prof = getattr(a, "profile", None)
     af = getattr(a, "amend_file", "")
@@ -1359,6 +1371,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="priority class name or integer")
     tam.add_argument("--profile", default=None,
                      help="execution profile name")
+    tam.add_argument("--clear-producer", dest="clear_producer",
+                     action="store_true",
+                     help="drop a stale producer commit + rejected_commit "
+                          "pointer on a proposed ticket (#232); not "
+                          "combinable with contract edits")
     tam.set_defaults(fn=cmd_ticket_amend)
     tp = t.add_parser("priority"); mut(tp)
     tp.add_argument("id"); tp.add_argument("priority")
