@@ -433,6 +433,22 @@ with no task (#169):
   (ticket, lease epoch); a second silence fails the attempt with a reason
   that distinguishes it from a crash.
 
+**2026-12-12 (#242): verification-only contracts (`ticket add --evidence-only`).**
+Some tickets exist to *record verification*: the base tree already satisfies
+the functional acceptance and the work product is the run-log evidence. The
+no-work guard gave such contracts no satisfiable submission path - the live
+fleet burned 3 attempts of `agent produced no changes` on one (T51) until
+ops amended the contract purely to force a nonzero diff. With the flag, a
+submission at the current tip with zero tree changes is accepted when the
+run log (`.codic-evidence.md`) is non-empty; an empty run log still fails
+with a reason that names the missing evidence. The corrective #159 turn is
+skipped for that shape, the implementer prompt says the tree may stay
+clean, and re-verification of the same revision with a new run log is not
+refused as a resubmission (for this kind the evidence IS the work). The
+integration machinery is unchanged and already supports it: an ancestor
+candidate runs the gates against the current target before the integration
+counts as verified (#142).
+
 Fencing is a **protocol failure, not an engineering verdict**: the implementer
 stage requeues via a non-substantive `attempt.fail` (no profile escalation);
 review and approval simply release their slot for re-dispatch; a gate requeues

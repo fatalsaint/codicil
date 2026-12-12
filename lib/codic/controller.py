@@ -148,7 +148,7 @@ class Controller:
                    workload_timeout=0, gate_for="", scope_digest="",
                    spec="", commands=None, attempt=0,
                    acceptance_timeout=0, profile=None,
-                   requires_device=False) -> Outcome:
+                   requires_device=False, evidence_only=False) -> Outcome:
         contract = {"question": question, "acceptance": acceptance,
                     "files": list(files), "role": role,
                     "resources": list(resources or []), "kind": str(kind or ""),
@@ -164,6 +164,12 @@ class Controller:
         # set so existing tickets' digests and journals stay stable.
         if requires_device:
             contract["requires_device"] = True
+        # #242: verification-only obligation. The work product is the run-log
+        # evidence; a submission may carry zero tree changes when the base
+        # already satisfies the acceptance. Stored only when set, so existing
+        # tickets' digests and journals stay stable.
+        if evidence_only:
+            contract["evidence_only"] = True
         if contract.get("requires_device"):
             dev = self.capacity.device_resource
             if not dev or dev not in self.capacity.resources:
@@ -439,8 +445,12 @@ class Controller:
             # (#132/#133) - so it is SPENT for this revision, and a re-submitted
             # byte-identical commit can only ever produce a duplicate operation
             # (#154). Refuse at the door; new evidence cannot change a verdict
-            # about code, so an evidence-only change is refused too.
-            if commit and commit in model.rejected_revisions(t):
+            # about code.
+            if commit and commit in model.rejected_revisions(t) and \
+                    not t.contract.get("evidence_only"):
+                # #242: for an evidence-only contract the work product IS the
+                # evidence; re-verification of the same revision with a new
+                # run log is the designed lifecycle, not a duplicate verdict.
                 raise Rejection(
                     f"{tid} resubmits already-rejected revision {commit[:8]}: "
                     f"the recorded verdict stands and its submission op id is "
@@ -1617,7 +1627,8 @@ class Controller:
                      files=None, deps=None, priority=None, actor,
                      resources=None, kind=None, workload=None,
                      workload_timeout=None, profile=None,
-                     replace_files=False, requires_device=None) -> Outcome:
+                     replace_files=False, requires_device=None,
+                     evidence_only=None) -> Outcome:
         """Amend a ticket contract. A maintainer may always amend; any other
         actor needs standing in-scope amendment authority (policy.toml), else
         the amendment is refused as an out-of-authority decision. The new
@@ -1635,7 +1646,7 @@ class Controller:
         if (question is None and acceptance is None and files is None
                 and deps is None and resources is None and kind is None
                 and workload is None and workload_timeout is None
-                and requires_device is None):
+                and requires_device is None and evidence_only is None):
             if priority is not None and profile is None:
                 return self.set_priority(op_id, tid, priority=priority, actor=actor)
             if profile is not None and priority is None:
@@ -1693,6 +1704,12 @@ class Controller:
                         "naming a defined [resources.*] lane (refusing a "
                         "device ticket that no lane can serialize)")
                 contract["requires_device"] = True
+            # #242: verification-only obligation, tri-state amend like the
+            # device flag (None keeps, True/False sets, key absent when false).
+            eo = (evidence_only if evidence_only is not None
+                  else bool(t.contract.get("evidence_only")))
+            if eo:
+                contract["evidence_only"] = True
             if contract["kind"] == "validation":
                 if not contract["workload"] or not contract["resources"]:
                     raise Rejection("a validation ticket needs a workload and a resource")
