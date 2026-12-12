@@ -1054,7 +1054,14 @@ sys.exit(0 if ok else 1)
                     "stale pointer with 'codic ticket amend <id> "
                     "--clear-producer' (#232)"))
                 continue
-            qb = self._qual_block(t, state)
+            # gate-m0-1 (#240, issue #239): a gate contract kind
+            # (acceptance|validation) is mechanical - its whole point is the
+            # mechanical judge step, and ticket_qualify refuses to qualify
+            # it ("mechanical, not qualified"). Scope dispatch and the #181
+            # qual_bypass already exclude both kinds; dispatch must match or
+            # the gate ticket dead-ends before ever reaching its judge.
+            qb = ("" if (is_window or is_acceptance)
+                  else self._qual_block(t, state))
             if qb:
                 self._blocked_note("implement", t.id, Rejection(qb))
                 continue
@@ -1224,7 +1231,14 @@ sys.exit(0 if ok else 1)
                     "stale pointer with 'codic ticket amend <id> "
                     "--clear-producer' (#232)"))
                 continue
-            qb = self._qual_block(t, state)
+            # gate-m0-1 (#240, issue #239): a gate contract kind
+            # (acceptance|validation) is mechanical - its whole point is the
+            # mechanical judge step, and ticket_qualify refuses to qualify
+            # it ("mechanical, not qualified"). Scope dispatch and the #181
+            # qual_bypass already exclude both kinds; dispatch must match or
+            # the gate ticket dead-ends before ever reaching its judge.
+            qb = ("" if (is_window or is_acceptance)
+                  else self._qual_block(t, state))
             if qb:
                 self._blocked_note("implement", t.id, Rejection(qb))
                 continue

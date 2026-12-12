@@ -83,6 +83,23 @@ an architect configured - or with `required = false` - the stage degrades
 to the old advisory behavior: a plan for anything unscoped, never a gate.
 The plan reaches the implementer as guidance; the contract still wins.
 
+**2026-12-12 (#240, issue #239): mechanical gate kinds are exempt from the
+admission gate.** A contract with `kind = "acceptance"` or `"validation"`
+exists to be judged mechanically - and `ticket_qualify` refuses to qualify
+one ("mechanical, not qualified"), `ticket_scope` refuses to scope one,
+and the #181 auto-bypass already skips both kinds. Claim and the dispatch
+qualification block did not, so a gate ticket dead-ended `proposed`
+forever: the admission demanded exactly the qualification no operation
+could produce, and each gate needed a manual `qual-override` - or the
+project had to disable qualification wholesale. Both checks now carry the
+same `("acceptance", "validation")` exemption as every other path; the
+gate ticket claims and runs its evidence-and-judge lifecycle with
+qualification enforced. Ordinary implementation tickets are unaffected:
+the admission gate still refuses them without a qualification or override.
+The `gate-m0-1` hunks under `Local ops patch 2026-12-12` markers in
+`lib/codic/runner.py` and `lib/codic/controller.py` are droppable after
+this ships.
+
 A qualification session
 starts in a fresh isolated clone of the repository (`.codic/state/reviews/`,
 removed when the session retires) — the operator checkout is an agent project
