@@ -19,6 +19,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .capacity import Capacity
@@ -158,20 +159,41 @@ def write_agent_model(cap: Capacity, cwd, model: str) -> None:
     (Path(cwd) / "opencode.json").write_text(json.dumps(cfg))
 
 
+# #229: a single argv string caps at 128 KiB (Linux MAX_ARG_STRLEN); an exec
+# over it dies with E2BIG before the interpreter starts. Review/approve
+# prompts embed the whole `git show` diff and planner prompts the whole SPEC,
+# so past this limit the prompt rides a file the agent reads instead.
+_PROMPT_ARGV_LIMIT = 96 * 1024
+
+
 def _run_agent(cap: Capacity, model: str, prompt: str, cwd: Path) -> tuple[int, str, str]:
+    prompt_file = ""
+    if len(prompt.encode("utf-8", "replace")) > _PROMPT_ARGV_LIMIT:
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".md", prefix="codic-prompt-", delete=False,
+                encoding="utf-8", errors="replace") as fh:
+            fh.write(prompt)
+            prompt_file = fh.name
+        prompt = (f"Read the file {prompt_file} in full and follow the "
+                  "instructions it contains exactly. Do not edit or delete "
+                  "that file.")
     argv = _agent_argv(cap, model, prompt)
     # opencode resolves the project directory from the inherited PWD, not the
     # subprocess cwd; without this it edits the operator's checkout instead of
     # the isolated clone (observed). Bind PWD to the worktree.
     env = {**os.environ, "PWD": str(cwd)}
     try:
-        cp = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True,
-                            text=True, timeout=_timeout())
-    except FileNotFoundError as e:
-        return 127, "", f"agent executable not found: {e}"
-    except subprocess.TimeoutExpired:
-        return 124, "", f"agent timed out after {_timeout()}s"
-    return cp.returncode, cp.stdout, cp.stderr
+        try:
+            cp = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True,
+                                text=True, timeout=_timeout())
+        except FileNotFoundError as e:
+            return 127, "", f"agent executable not found: {e}"
+        except subprocess.TimeoutExpired:
+            return 124, "", f"agent timed out after {_timeout()}s"
+        return cp.returncode, cp.stdout, cp.stderr
+    finally:
+        if prompt_file:
+            Path(prompt_file).unlink(missing_ok=True)
 
 
 def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
@@ -1043,10 +1065,21 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
                                "--reason",
                                f"submission gate failed: {block[0]}\n{block[1]}"[:4000],
                                op=f"af-gate-{tid}-{epoch}"))
-    return out(_cli_at(root, binp, "submit", tid, "--worker", worker,
-                       "--epoch", str(epoch),
-                       "--commit", sha, "--evidence", ev,
-                       op=f"submit-{tid}-{epoch}"))
+    # #229: the run log is unbounded - a long-context session's evidence
+    # exceeds the 128 KiB single-argv cap and the submit exec dies E2BIG
+    # (T26-e11). It rides a file; the journal stores it unchanged.
+    with tempfile.NamedTemporaryFile(
+            "w", suffix=".md", prefix=f"codic-ev-{tid}-", delete=False,
+            encoding="utf-8", errors="replace") as fh:
+        fh.write(ev)
+        evpath = fh.name
+    try:
+        return out(_cli_at(root, binp, "submit", tid, "--worker", worker,
+                           "--epoch", str(epoch),
+                           "--commit", sha, "--evidence-file", evpath,
+                           op=f"submit-{tid}-{epoch}"))
+    finally:
+        Path(evpath).unlink(missing_ok=True)
 
 
 def _submission_gates(clone: Path, gates: list[str], sha: str,
