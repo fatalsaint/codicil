@@ -681,6 +681,18 @@ def apply(state: State, ev: Event) -> State:
             t.resources = []
             _release(state, t)
             t.updated_at = at
+    elif ev.type == "ticket.lease_reclaim":
+        t = state.tickets[str(ev.ticket)]
+        # #227: re-attach the CURRENT attempt's lease onto a zombie
+        # (implementing + lease None + unfenced). quarantine fenced the
+        # lease and resume lifted only the fence; with a live pane the
+        # liveness sweep cannot expire what no longer exists, and _fence
+        # refused every finalize of the attempt forever. The controller
+        # build pinned this to the same epoch and the ticket's own pane
+        # session before the event was accepted.
+        t.leased_to = str(p["worker"])
+        t.lease_deadline = str(p.get("deadline") or t.lease_deadline)
+        t.updated_at = at
     elif ev.type == "worker.start":
         state.reservations[p["session"]] = {
             "role": p["role"], "model": p.get("model"), "provider": p.get("provider"),

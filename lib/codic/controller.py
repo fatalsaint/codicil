@@ -780,6 +780,42 @@ class Controller:
                     {"ticket": str(tid), "lease_deadline": deadline})
         return self._transact(op_id, "ticket.heartbeat", str(tid), actor, build)
 
+    def lease_reclaim(self, op_id, tid, *, worker, lease_epoch, session,
+                      actor) -> Outcome:
+        """#227: re-attach the CURRENT attempt's lease onto a zombie lease -
+        status implementing, lease None, unfenced. quarantine fences the
+        lease and resume lifts only the fence, so a resumed ticket could sit
+        implementing with lease=None forever: _fence refused every
+        heartbeat/submit/fail of the still-live pane, the liveness sweep
+        could not expire the lease under a live session, and committed work
+        orphaned silently. The guards pin the reclaim to the attempt the
+        journal still points at (same epoch, same pane session); a stale or
+        fenced ticket can never re-attach."""
+        def build(state: model.State):
+            t = state.get(str(tid))
+            if t is None:
+                raise Rejection(f"unknown ticket {tid!r}")
+            if t.status != "implementing":
+                raise Rejection(f"{tid} is {t.status}; only an active "
+                                "implementation can reclaim its lease")
+            if t.held or t.quarantined:
+                raise Rejection(f"{tid} is fenced; resume it first")
+            if t.leased_to is not None:
+                raise Rejection(f"{tid} is already leased to {t.leased_to}")
+            if t.lease_epoch != int(lease_epoch):
+                raise Rejection(f"lease epoch {lease_epoch} superseded "
+                                f"(current {t.lease_epoch})")
+            if not t.session or t.session != str(session):
+                raise Rejection(f"session {session!r} does not own the "
+                                "current attempt")
+            deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
+            return ({"worker": str(worker), "lease_epoch": int(lease_epoch),
+                     "session": str(session), "deadline": deadline,
+                     "by": str((actor or {}).get("id") or "")},
+                    {"ticket": str(tid), "lease_deadline": deadline})
+        return self._transact(op_id, "ticket.lease_reclaim", str(tid), actor,
+                              build)
+
     def checkpoint(self, op_id, tid, *, worker, lease_epoch, note, actor) -> Outcome:
         """Record durable progress so a rotated worker resumes rather than
         restarts. Does not change the lease epoch or accept the attempt."""
