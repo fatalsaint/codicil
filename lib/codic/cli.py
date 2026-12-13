@@ -1444,8 +1444,9 @@ def build_parser() -> argparse.ArgumentParser:
     tq.add_argument("--blocked-by", dest="blocked_by", action="append",
                     default=[], metavar="TICKET",
                     help="blocked_dependency only: name the blocking ticket(s) "
-                         "structurally (stored as deps; the re-qualify then "
-                         "runs on their real completion)")
+                         "(repeatable; ride the qualification, never overwrite "
+                         "declared deps; the re-qualify runs on their real "
+                         "completion)")
     tq.add_argument("--contract", default="",
                     help="contract digest prefix the report was written against")
     tq.add_argument("--source-revision", dest="source_revision", default="",

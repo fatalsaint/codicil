@@ -53,13 +53,16 @@ is one of `qualified`, `self_sufficient`, `blocked_dependency`,
 `maintainer_decision`; a blocked outcome must name what would unblock it.
 **2026-12-13 (#244):** `blocked_dependency` now names its blocker
 STRUCTURALLY - `codic ticket qualify T --outcome blocked_dependency
---blocked-by TICKET` (repeatable; stored into the ticket's deps). The
-re-qualification check treats a dependency block as mechanically cleared
-only when a dep exists and all deps are done: a blocked_dependency that
-never named a dep PARKS (it waits for an amendment, a new digest, or a
-maintainer action) instead of re-dispatching a full architect session
-every few minutes forever - the live fleet burned one sol architect run
-per ~5 minutes on T53 this way. The architect prompt states the rule.
+--blocked-by TICKET` (repeatable; the blockers ride the qualification and
+never overwrite declared dependencies - each re-qualification replaces its
+own blockers cleanly). The re-qualification check treats a dependency
+block as mechanically cleared only when a declared dep or named blocker
+exists and ALL of them are done: a blocked_dependency that never named a
+dep PARKS (it waits for an amendment, a new digest, or a maintainer
+action) instead of re-dispatching a full architect session every few
+minutes forever - the live fleet burned one sol architect run per ~5
+minutes on T53 this way. Misplaced use is refused: other outcomes,
+self-blocks, and cycles. The architect prompt states the rule.
 The architect may fix what it finds through the existing `codic propose` /
 `codic ticket amend` paths, under the same standing-authority rules as
 everyone else.

@@ -114,6 +114,22 @@ def claim(c, tid, n=1):
     return cl.result["lease_epoch"]
 
 
+def _complete(c, tid, n=9):
+    """Drive a ticket to done with fake shas (the controller does not
+    validate git objects on this path; the gates are empty in CAP)."""
+    ep = claim(c, tid, n)
+    sha = f"{tid}-c1"
+    c.submit(f"sub-{tid}-{n}", tid, worker=f"w{tid}-{n}", lease_epoch=ep,
+             commit=sha, evidence="ev", actor=IMPL)
+    c.verdict(f"vd-{tid}-{n}", tid, reviewer=f"r{n}", decision="accept",
+              findings=[], review_of=sha, model_id="r", actor=REV)
+    c.approve(f"ap-{tid}-{n}", tid, approver=f"a{n}", decision="accept",
+              findings=[], review_of=sha, model_id="a", actor=APP)
+    c.merge_start(f"ms-{tid}-{n}", tid, actor=MAINT)
+    c.merge_complete(f"mc-{tid}-{n}", tid, merge_commit=sha, actor=MAINT)
+    assert c.state().get(tid).status == "done", c.state().get(tid).status
+
+
 def reject_cycle(c, tid, sha):
     """claim -> submit sha -> review reject. Returns after requeue."""
     ep = claim(c, tid)
@@ -235,7 +251,8 @@ def t_blocked_by_structural(tmp):
     assert r.returncode == 0, r.stdout[:300] + r.stderr[:300]
     c2 = Controller(f)
     t = c2.state().get("T53")
-    assert t.deps == ["T52"], t.deps
+    assert t.deps == [], t.deps
+    assert (t.qualification or {}).get("blockers") == ["T52"], t.qualification
     assert planning.qual_requalify(c2.state(), t) is False  # dep open
     # dep completes for real -> the blocker verifiably cleared
     ep = claim(c2, "T52")
@@ -253,6 +270,57 @@ def t_blocked_by_structural(tmp):
         "named dep done must re-open qualification mechanically"
 
 
+# -- (f) blockers never erase declared deps; re-qualify replaces blockers ----
+
+def t_blockers_preserve_declared_deps(tmp):
+    f, c = rig(tmp)
+    add(c, "Tdep1", "declared prerequisite")
+    add(c, "Tdep2", "blocker the architect names")
+    add(c, "Tdep3", "blocker named on re-qualification")
+    add(c, "T9", "needs both prerequisites", deps=["Tdep1"])
+    c.ticket_qualify("q-T9", "T9", by="arch", outcome="blocked_dependency",
+                     reason="blocked by Tdep2 while Tdep1 lands",
+                     blocked_by=["Tdep2"], actor=ARCH)
+    t = c.state().get("T9")
+    assert t.deps == ["Tdep1"], \
+        f"qualify erased the declared dep: {t.deps}"
+    assert (t.qualification or {}).get("blockers") == ["Tdep2"]
+    assert planning.qual_requalify(c.state(), t) is False
+    _complete(c, "Tdep2")
+    assert planning.qual_requalify(c.state(), t) is False, \
+        "declared prerequisite still open must not re-qualify"
+    _complete(c, "Tdep1")
+    st = c.state()
+    assert planning.qual_requalify(st, st.get("T9")) is True
+    # a later qualification replaces ITS blockers, deps stay untouched
+    c.ticket_qualify("q-T9-2", "T9", by="arch", outcome="blocked_dependency",
+                     reason="now blocked by Tdep3",
+                     blocked_by=["Tdep3"], actor=ARCH)
+    st = c.state()
+    t = st.get("T9")
+    assert t.deps == ["Tdep1"], t.deps
+    assert (t.qualification or {}).get("blockers") == ["Tdep3"], \
+        "re-qualification must replace stale blockers"
+    assert planning.qual_requalify(st, t) is False
+
+
+# -- (g) dependency cycles are refused at record time ------------------------
+
+def t_cycle_refused(tmp):
+    f, c = rig(tmp)
+    add(c, "T9", "work A")
+    add(c, "TB", "work B that depends on A", deps=["T9"])
+    try:
+        c.ticket_qualify("q-T9", "T9", by="arch",
+                         outcome="blocked_dependency",
+                         reason="blocked by the thing it blocks",
+                         blocked_by=["TB"], actor=ARCH)
+        raise AssertionError("A -> B -> A cycle accepted - claim-time guard "
+                             "would silently park both forever")
+    except Rejection as e:
+        assert "cycle" in str(e), e
+
+
 def main():
     tests = [
         ("#247 same digest: rejected revision resubmit still refused",
@@ -265,6 +333,10 @@ def main():
          t_vacuous_blocked_parks),
         ("#244 --blocked-by names the blocker; completion re-qualifies",
          t_blocked_by_structural),
+        ("#244 blockers never erase declared deps; re-qualify replaces",
+         t_blockers_preserve_declared_deps),
+        ("#244 dependency cycles refused at record time",
+         t_cycle_refused),
     ]
     print("[invalidation-loops-247-244]")
     for name, fn in tests:

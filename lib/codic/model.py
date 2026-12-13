@@ -170,9 +170,13 @@ class State:
         return self.tickets.get(str(tid))
 
 
-def deps_done(state: State, t: Ticket) -> bool:
+def deps_satisfied(state: State, deps) -> bool:
     return all(state.tickets.get(str(d)) is not None
-               and state.tickets[str(d)].status == "done" for d in t.deps)
+               and state.tickets[str(d)].status == "done" for d in deps)
+
+
+def deps_done(state: State, t: Ticket) -> bool:
+    return deps_satisfied(state, t.deps)
 
 
 def is_ready(state: State, t: Ticket) -> bool:
@@ -425,11 +429,14 @@ def apply(state: State, ev: Event) -> State:
                            "revision": str(p.get("source_revision", "")),
                            "at": at}
         if p.get("blocked_by"):
-            # #244: the architect names its blocker STRUCTURALLY so
-            # deps_done reflects it; the park/re-qualify cycle runs on real
-            # dep completion instead of an empty-list vacuity.
-            t.deps = list(dict.fromkeys(str(d) for d in p["blocked_by"]
-                                        if str(d) and str(d) != t.id))
+            # #244: the architect names its blocker STRUCTURALLY. Blockers
+            # live on the qualification, NOT in ticket deps: declared
+            # prerequisites must never be erased by an architect verdict,
+            # and each re-qualification replaces its own blockers cleanly.
+            # deps_done for re-qualification reads both sets.
+            t.qualification["blockers"] = list(dict.fromkeys(
+                str(d) for d in p["blocked_by"]
+                if str(d) and str(d) != t.id))
         t.scoped_digest = str(p["contract_digest"])   # display compat
         if p.get("guidance"):
             t.guidance = str(p["guidance"])

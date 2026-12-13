@@ -512,8 +512,10 @@ class Controller:
         project enforces qualification: only qualified/self_sufficient
         admit; every other outcome is a named block a maintainer can see.
         #244: a blocked_dependency may name its blocker STRUCTURALLY via
-        blocked_by (stored into ticket deps so deps_done and the
-        re-qualify check follow real completion); scope/redesign proposals
+        blocked_by (stored on the qualification as blockers - never
+        overwriting declared deps; refused for other outcomes, self-deps,
+        and cycles). The re-qualification check watches declared deps AND
+        blockers so it follows real completion; scope/redesign proposals
         still travel via the existing propose/amend paths under their own
         authority rules."""
         def build(state: model.State):
@@ -542,7 +544,9 @@ class Controller:
                 raise Rejection(f"outcome {o!r} must carry --reason: the block "
                                 f"has to name what would unblock it")
             # #244: structural blocker capture. Only a dependency block may
-            # name deps; self-deps would park the ticket on itself forever.
+            # name deps; self-deps and cycles would park the ticket on
+            # itself forever. Unknown dep ids stay allowed - "needs another
+            # ticket to EXIST first" is a legitimate block.
             deps_named = list(dict.fromkeys(
                 str(x).strip() for x in (blocked_by or []) if str(x).strip()))
             if deps_named:
@@ -552,6 +556,13 @@ class Controller:
                         f"blocked_dependency, not {o!r}")
                 if str(tid) in deps_named:
                     raise Rejection(f"{tid} cannot block on itself")
+                try:
+                    self._check_plan_acyclic(
+                        state, {str(tid): list(t.deps) + deps_named})
+                except Rejection:
+                    raise Rejection(
+                        f"blocked_by {deps_named} introduces a dependency "
+                        f"cycle through {tid}") from None
             payload = {"by": str(by), "contract_digest": d, "outcome": o}
             if deps_named:
                 payload["blocked_by"] = deps_named
