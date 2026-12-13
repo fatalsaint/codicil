@@ -455,10 +455,18 @@ class Controller:
                 # #242: for an evidence-only contract the work product IS the
                 # evidence; re-verification of the same revision with a new
                 # run log is the designed lifecycle, not a duplicate verdict.
-                raise Rejection(
-                    f"{tid} resubmits already-rejected revision {commit[:8]}: "
-                    f"the recorded verdict stands and its submission op id is "
-                    f"spent. Change the work, or attempt-fail with the blocker.")
+                # #252: the same exception applies, narrowly, when the newest
+                # rejection of this exact revision was EVIDENCE-BASED and the
+                # bundle submitted now is new - the finding demanded fresh
+                # evidence, and the op key re-binds the decision to
+                # (commit, new evidence) for real. A code-based rejection
+                # never opens the door.
+                if not model.evidence_rebased_resubmit(t, commit,
+                                                       evstore.digest(evidence)):
+                    raise Rejection(
+                        f"{tid} resubmits already-rejected revision {commit[:8]}: "
+                        f"the recorded verdict stands and its submission op id is "
+                        f"spent. Change the work, or attempt-fail with the blocker.")
             digest = evstore.store(self.f.evidence_dir, evidence)
             payload = {"worker": worker, "lease_epoch": int(lease_epoch),
                        "commit": commit, "evidence": digest,
