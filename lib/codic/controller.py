@@ -233,6 +233,28 @@ class Controller:
                 raise Rejection(f"ticket {tid} blocked on {', '.join(map(str, missing))}")
             if t.status != "proposed":
                 raise Rejection(f"ticket {tid} is {t.status}, not claimable")
+            # #259: atomic, deterministic claim-time scope arbitration.
+            # DECLARED scope (this ticket's contract files) is not yet a
+            # reservation - it becomes one here, at claim. But a scope
+            # already HELD by another ticket that can move work or hold
+            # integration (implementing/review/approval/merge) is real, and
+            # two tickets cannot own the same path at once. The requalification
+            # arm lets mutually-declared proposed tickets reach eligibility
+            # together; this is the safety net that keeps the claim of the
+            # second out until the first releases. Journal single-writer makes
+            # the check atomic: exactly one overlapping ticket claims per
+            # revision; the loser is refused here and reconsidered
+            # automatically when the holder completes (qual_requalify).
+            conflict = planning.reservation_conflict(
+                state, model.effective_scope(t), exclude=tid, active_only=True)
+            if conflict:
+                oid, pairs = conflict
+                detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])
+                raise Rejection(
+                    f"ticket {tid} cannot claim: its write scope overlaps "
+                    f"ticket {oid}{planning.holder_note(state, oid)} - "
+                    f"{detail}; that ticket holds it actively. Continue work "
+                    f"outside the conflict or ask the maintainer to resequence.")
             # #179: implementation admission requires a valid architectural
             # qualification for the CURRENT contract digest (or a maintainer
             # override), whenever the project has an architect and has not
@@ -804,7 +826,13 @@ class Controller:
                     raise Rejection(f"cannot drop {p!r}: not a dynamic "
                                     "reservation (contract files are amended, "
                                     "never dropped)")
-            hit = planning.reservation_conflict(state, adds, exclude=tid)
+            # #259: a dynamic reservation conflicts only with ACTIVE
+            # holdings. A proposed peer that merely declares the path in
+            # its contract holds nothing yet - claim-time arbitration
+            # decides that race - so refusing the grant here would
+            # reproduce the declared-not-held deadlock on the request path.
+            hit = planning.reservation_conflict(state, adds, exclude=tid,
+                                                active_only=True)
             if hit:
                 oid, pairs = hit
                 detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])

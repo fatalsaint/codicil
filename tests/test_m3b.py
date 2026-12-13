@@ -115,8 +115,10 @@ def ctl(tmp):
 
 
 def add(c, tid, role="implementer"):
+    # #259: distinct scopes - concurrent claims over one shared path are
+    # now refused by claim-time arbitration, and nothing here tests that.
     c.add_ticket(f"add-{tid}", tid, title=f"t{tid}", role=role, question="Q?",
-                 acceptance="true", files=["a.py"], deps=[], priority=0, actor=MAINT)
+                 acceptance="true", files=[f"{tid}.py"], deps=[], priority=0, actor=MAINT)
 
 
 def claim(c, tid, resources, attempt=1):

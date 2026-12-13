@@ -99,7 +99,7 @@ def patterns_overlap(a: str, b: str) -> bool:
     return False
 
 
-def reservation_conflict(state, patterns, exclude=None):
+def reservation_conflict(state, patterns, exclude=None, active_only=False):
     """Return (ticket_id, [(requested, held_pattern), ...]) if any requested
     pattern overlaps the effective write scope (declared files + granted
     reservations) of an open ticket other than `exclude`. Pending-integration
@@ -110,7 +110,16 @@ def reservation_conflict(state, patterns, exclude=None):
     live work hostage either: quarantined scope is dormant here. A merely
     held ticket still reserves (a hold is a pause, not a death), but the
     holder's state is surfaced via holder_note so a conflict names why the
-    holder cannot move."""
+    holder cannot move.
+
+    #259 (`active_only`): DECLARED scope is not an actively held
+    reservation - an unclaimed proposed ticket's contract files become a
+    reservation at claim. Five mutually-declared proposed tickets counted
+    each other's declarations as reservations, so no requalify could ever
+    clear and the first claim was unreachable (fleet: T18/T19/T21/T23/T28
+    over one shared manifest). With active_only, only tickets that can
+    move work or hold integration block; claim-time arbitration in
+    Controller.claim decides races over declared-only overlaps."""
     for t in state.tickets.values():
         if exclude is not None and t.id == str(exclude):
             continue
@@ -118,12 +127,33 @@ def reservation_conflict(state, patterns, exclude=None):
             continue
         if getattr(t, "quarantined", False):
             continue
+        if active_only and not holds_reservation(t):
+            continue
         held = model.effective_scope(t)
         hits = [(p, h) for p in patterns or [] for h in held
                 if patterns_overlap(p, h)]
         if hits:
             return t.id, hits
     return None
+
+
+#: #259: the statuses that constitute an ACTIVE reservation - work in
+#: flight or integration pending. Everything else (proposed, blocked in
+#: the architect queue) declares scope but does not hold it.
+#: integration_conflict belongs here: the accepted commit is unmerged and
+#: recovery re-claims THIS ticket's own scope (ticket.recover_claim).
+ACTIVE_RESERVATION_STATUSES = ("implementing", "review_ready",
+                               "approval_ready", "merge_ready", "merging",
+                               "integration_conflict")
+
+
+def holds_reservation(t) -> bool:
+    """True when this ticket's scope is an actively held reservation:
+    claimed/implementing or in review/approval/merge (#259). Reservations
+    survive correction turns and the review rounds because the ticket
+    stays in these states; they die with the rejection requeue (back to
+    proposed), completion, and cancellation."""
+    return t.status in ACTIVE_RESERVATION_STATUSES
 
 
 def holder_note(state, tid) -> str:
@@ -200,8 +230,17 @@ def qual_requalify(state, t) -> bool:
     q = getattr(t, "qualification", None) or {}
     o = str(q.get("outcome", ""))
     if o == "blocked_reservation":
+        # #259: only ACTIVE reservations block. An unclaimed proposed
+        # peer's declared contract files are not a reservation until it
+        # claims, so mutually-declared proposed tickets must not keep each
+        # other parked. Claim-time arbitration (Controller.claim) owns the
+        # race once the first ticket actually moves; the loser falls back
+        # to this parked outcome and is reconsidered when the holder
+        # completes. Reservations through review/correction/integration
+        # still hold (active statuses), so a clear here cannot let a
+        # second ticket steal a path mid-flight.
         return reservation_conflict(state, model.effective_scope(t),
-                                    exclude=t.id) is None
+                                    exclude=t.id, active_only=True) is None
     if o in ("blocked_dependency", "research_required"):
         # #244: deps_done is VACUOUSLY true for an empty deps list, so a
         # blocked_dependency that never named its blocker re-dispatched the

@@ -1043,6 +1043,23 @@ sys.exit(0 if ok else 1)
             return str(integ["delta_family"])
         return ""
 
+    def _scope_hold(self, t, state) -> str:
+        """#259: why this ticket's CLAIM would be refused by scope
+        arbitration, or ''. Pre-dispatch so the blocked ticket surfaces
+        its holder instead of spending a claim round each tick, and other
+        eligible tickets still get slots (no starvation). Only ACTIVE
+        reservations block: an unclaimed proposed peer does not."""
+        conflict = planning.reservation_conflict(
+            state, model.effective_scope(t), exclude=t.id, active_only=True)
+        if not conflict:
+            return ""
+        oid, pairs = conflict
+        detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])
+        return (f"write scope held by ticket {oid}"
+                f"{planning.holder_note(state, oid)}: {detail}; claim-time "
+                "arbitration keeps it there until that ticket releases "
+                "(#259)")
+
     def _qual_block(self, t, state) -> str:
         """#179: why this ticket must not be dispatched yet, or ''. The
         deterministic digest/override/outcome check plus the runner-only
@@ -1101,6 +1118,10 @@ sys.exit(0 if ok else 1)
             qb = self._qual_block(t, state)
             if qb:
                 self._blocked_note("implement", t.id, Rejection(qb))
+                continue
+            hold = self._scope_hold(t, state)
+            if hold:
+                self._blocked_note("implement", t.id, Rejection(hold))
                 continue
             if is_window:
                 # #178: consecutive window failures back off; the note is
@@ -1271,6 +1292,10 @@ sys.exit(0 if ok else 1)
             qb = self._qual_block(t, state)
             if qb:
                 self._blocked_note("implement", t.id, Rejection(qb))
+                continue
+            hold = self._scope_hold(t, state)
+            if hold:
+                self._blocked_note("implement", t.id, Rejection(hold))
                 continue
             if is_window:
                 # #178: consecutive window failures back off; the note is

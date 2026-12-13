@@ -277,7 +277,13 @@ def cmd_scope(f: Codic, a) -> int:
                "lease_epoch": t.lease_epoch, "leased_to": t.leased_to}
         if a.check:
             state = c.state()
-            hit = planning.reservation_conflict(state, a.check, exclude=t.id)
+            # #259: only ACTIVE reservations block. A path merely declared
+            # by an unclaimed proposed ticket is reported as a claim race,
+            # not a hold - the architect must not park blocked_reservation
+            # against declarations that arbitration (#259, at claim)
+            # resolves on its own.
+            hit = planning.reservation_conflict(state, a.check, exclude=t.id,
+                                                active_only=True)
             checks = {}
             for p in a.check:
                 if c.policy.is_protected(p):
@@ -290,7 +296,15 @@ def cmd_scope(f: Codic, a) -> int:
                                  "held": [h for r, h in hit[1] if r == p],
                                  "holder": planning.holder_note(state, hit[0]).strip(" []")}
                 else:
-                    checks[p] = "free"
+                    declared = sorted(
+                        x.id for x in state.tickets.values()
+                        if x.id != t.id and x.status == "proposed"
+                        and not x.leased_to and not x.quarantined
+                        and any(planning.patterns_overlap(p, h)
+                                for h in model.effective_scope(x)))
+                    checks[p] = ("free for claim; declared also by unclaimed "
+                                 f"{', '.join(declared)} - first claim wins "
+                                 "(#259)" if declared else "free")
             out["check"] = checks
         print(json.dumps(out, sort_keys=True))
         return 0

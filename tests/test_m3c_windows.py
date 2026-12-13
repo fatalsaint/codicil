@@ -228,7 +228,7 @@ def drive(r, *, timeout=120.0):
 def t_shared_capacity_and_window(tmp):
     f, c, svc = setup(tmp)
     for tid in ("1", "2", "3"):
-        add(c, tid, files=["a.py"])
+        add(c, tid, files=[f"a{tid}.py"])  # #259: distinct scopes (claim arbitration)
     add(c, "4", role="unrelated", files=["u.py"])
     add(c, "5", role="validation", resources=["gpu"], kind="validation",
         workload=f"bash {svc} check-down", files=[])

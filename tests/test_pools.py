@@ -52,8 +52,10 @@ def new_codic(tmp, toml):
 
 
 def add(c, tid, deps=(), role="implementer"):
+    # #259: distinct scopes - concurrent claims over one shared path are
+    # now refused by claim-time arbitration, and nothing here tests that.
     return c.add_ticket(f"add-{tid}", tid, title=f"t{tid}", role=role, question="Q",
-                        acceptance="true", files=["a"], deps=list(deps), priority=0,
+                        acceptance="true", files=[f"a{tid}"], deps=list(deps), priority=0,
                         actor=MAINT)
 
 
