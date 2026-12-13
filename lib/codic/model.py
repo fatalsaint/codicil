@@ -226,15 +226,13 @@ _EVIDENCE_TERMS = re.compile(
     r"\b(evidence|run[ -]?logs?|manifests?|bundles?|digests?|raw hashes?)\b",
     re.I)
 
-
-def rejected_bundle(t: Ticket, commit: str) -> str:
-    """The evidence digest the newest rejection of `commit` was bound to,
-    or '' when the marker predates #252 evidence tagging (rejections
-    recorded before this landed carry no bundle pointer)."""
-    for f in reversed(t.findings):
-        if isinstance(f, dict) and str(f.get("rejected_commit")) == commit:
-            return str(f.get("rejected_evidence") or "")
-    return ""
+#: #255: the stricter wording accepted when a marker carries no bundle
+#: pointer - a pointer-less rejection opens the door only if its findings
+#: name the defect in evidence-bundle terms. "raw evidence hashes" is the
+#: fleet's phrase (ninox T17); bare "evidence" alone is not enough here.
+_LEGACY_EVIDENCE_PHRASES = re.compile(
+    r"evidence\s+bundles?|bundles?\s+of\s+evidence|manifests?\b|\brelabel"
+    r"|raw\s+(?:evidence\s+)?hashes?\b|\brun[ -]?logs?\b", re.I)
 
 
 def evidence_rebased_resubmit(t: Ticket, commit: str, evidence: str) -> bool:
@@ -251,14 +249,44 @@ def evidence_rebased_resubmit(t: Ticket, commit: str, evidence: str) -> bool:
     an older bundle; re-running the acceptance chain changed nothing in
     the tree, so the collection finalized the SAME commit with a NEW
     evidence digest - and the door refused the only corrective action
-    the finding asked for."""
-    old = rejected_bundle(t, commit)
-    if not old or not evidence.strip() or old == evidence:
+    the finding asked for.
+
+    #255 pointer-less arm: rejections journaled before evidence tagging
+    carry no bundle pointer. They open the door only on the strict text
+    the fleet's incident shows - findings citing a hex digest (12+ chars,
+    the digest display form; short commit shas stay below the bar) or a
+    strong evidence phrase (evidence bundle / manifest / relabel / raw
+    hashes) - AND a recorded evidence digest to call the new one against
+    (the reject reducers leave the rejected submission's digest on the
+    ticket), which the submission must differ from. Tagged behavior is
+    unchanged."""
+    if not evidence.strip():
         return False
     last = next((f for f in reversed(t.findings)
                  if isinstance(f, dict) and f.get("rejected_commit")), None)
     if not last or str(last.get("rejected_commit")) != commit:
         return False    # a later rejection of another revision supersedes it
+    old = str(last.get("rejected_evidence") or "")
+    if old:
+        return old != evidence and _rejection_names_bundle(t, old)
+    # #255: pointer-less marker. t.evidence is the rejected submission's
+    # bundle: the reject reducers keep it until a newer submission lands.
+    recorded = str(t.evidence or "")
+    if not recorded or recorded == evidence:
+        return False
+    for f in t.findings:
+        if not isinstance(f, str) or not f.strip():
+            continue
+        if re.search(r"[0-9a-f]{12,64}", f.lower()):
+            return True
+        if _LEGACY_EVIDENCE_PHRASES.search(f):
+            return True
+    return False
+
+
+def _rejection_names_bundle(t: Ticket, old: str) -> bool:
+    """The #252 tagged arm: findings referencing the rejected bundle by
+    digest (full or prefix) or in evidence terms."""
     for f in t.findings:
         if not isinstance(f, str) or not f.strip():
             continue
