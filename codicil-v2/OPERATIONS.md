@@ -252,6 +252,22 @@ cite a hex digest (12+ chars) or a strong evidence phrase (evidence
 bundle / manifest / relabel / raw hashes / run log), and the submitted
 digest must differ from the ticket's recorded evidence.
 
+**2026-12-13 (#256): evidence plumbing two-part fix.** (1) Session
+residue - the run log, its `.codic-evidence*.md` drafts, and the
+generated agent config - is exempt from write-scope verification
+(#175): the fleet lost a full attempt when collect refused a runner
+draft artifact as a scope violation. Collection still removes the
+residue from the tree before committing; drafts are folded into the
+evidence. (2) `codic evidence attach <tid> --cmd "<command>"`, run from
+the implementer's checkout, executes a gate during the attempt and
+records command, exit code, output, and the tree bytes it ran against
+(as a Git tree sha). The next finalize inlines the records into the
+submission evidence marked BOUND or NOT-BOUND against the tree of the
+commit actually submitted - host-suite results now reach the reviewer
+bound to the revision they verified, and a suite that ran before later
+edits moved the tree is visibly not-bound rather than silently
+presented as current.
+
 Device work runs on the lane (#210): a ticket that needs the device
 declares it on the contract - `--resource gpu0` or `--requires-device`
 (the flag resolves to `[harness] device_resource` at claim) - and the

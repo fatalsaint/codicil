@@ -868,7 +868,8 @@ def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str,
 
 
 def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
-                     scope_cmd: str = "", gates=None, guidance: str = "") -> str:
+                     scope_cmd: str = "", gates=None, guidance: str = "",
+                     attach_cmd: str = "") -> str:
     tail = _guidance_section(guidance)
     tail += gates_obligation(gates)
     if t.get("evidence_only"):
@@ -878,6 +879,15 @@ def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
                  "verification command and its output in "
                  ".codic-evidence.md and leave the tree clean. Do not invent "
                  "unnecessary edits.")
+    if attach_cmd:
+        tail += ("\n\nA long-running or host-side suite the collect harness "
+                 "cannot re-run must not live only in the run log: execute it "
+                 "through `codic evidence attach` during your turn and its "
+                 "result - command, exit code, output, and the tree bytes it "
+                 "ran against - is inlined into the submission evidence, "
+                 "marked bound or not-bound to the exact revision you submit "
+                 "(#256). Run (replacing only the command text):\n"
+                 + attach_cmd)
     tail += ("\n\nWhen you have finished, stop and leave the working tree as it "
              "is: the controller commits and submits this clone itself. Do not "
              "push, merge, or write outside this directory.")
@@ -1093,6 +1103,24 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
     except OSError:
         run_md = ""
     runfile.unlink(missing_ok=True)
+    # #256: any further `.codic-evidence*.md` artifact (the runner's in-tree
+    # draft notes) is likewise never ticket content - collected into the
+    # evidence and removed before the commit, so it cannot kill a good
+    # attempt at the write-scope check.
+    drafts = []
+    for leftover in sorted(clone.glob(".codic-evidence*.md")):
+        try:
+            text = leftover.read_text(errors="replace").strip()
+        except OSError:
+            text = ""
+        leftover.unlink(missing_ok=True)
+        if text:
+            drafts.append((leftover.name, text))
+    if drafts:
+        if not run_md:
+            run_md, drafts = drafts[0][1], drafts[1:]
+        for name, text in drafts:
+            run_md += f"\n\n# {name}\n{text}"
     _g(clone, "add", "-A")
     if _g(clone, "diff", "--cached", "--quiet").returncode != 0:
         _g(clone, "commit", "-q", "-m", f"ticket {tid}")
@@ -1159,6 +1187,14 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
         # ran from the evidence alone; `model=... commit=...` is not enough
         # when the contract has gate requirements (T24).
         ev += f"\n\n# run.md\n{run_md}"
+    # #256: gate output the worker ran during its turns (long host suites the
+    # collect harness cannot re-run) rides in bound to these exact bytes.
+    from . import attachments
+    from .paths import Codic
+    att_block, _ = attachments.ingest(Codic(Path(root)), tid, epoch,
+                                      clone, sha)
+    if att_block:
+        ev += "\n\n" + att_block
     for block in _submission_gates(clone, sub_gates or [], sha,
                                    int(gate_timeout or 300)):
         if isinstance(block, str):

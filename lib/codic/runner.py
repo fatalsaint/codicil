@@ -826,7 +826,9 @@ sys.exit(0 if ok else 1)
             return None
         if r.returncode != 0:
             return None    # unknown/unreachable sha: not ours to judge
-        touched = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        touched = [ln.strip() for ln in r.stdout.splitlines()
+                   if ln.strip() and not worktree.is_session_residue(
+                       ln.strip())]
         scope = model.effective_scope(t)
         missing = [f for f in touched
                    if not any(planning.patterns_overlap(f, h) for h in scope)]
@@ -1411,7 +1413,11 @@ sys.exit(0 if ok else 1)
                 scope_cmd=(f"{sys.executable} {self.bin} --codic "
                            f"{self.c.f.root} scope request {t.id} "
                            f"--worker {worker} --epoch {epoch} "
-                           f"--add <path> --op-id scope-{t.id}-<n>")))
+                           f"--add <path> --op-id scope-{t.id}-<n>"),
+                attach_cmd=(f"{sys.executable} {self.bin} --codic "
+                            f"{self.c.f.root} evidence attach {t.id} "
+                            f"--epoch {epoch} --cmd \"<exact command>\" "
+                            f"(run from this checkout)")))
             if cap.coding_agent(kind).get("submit_enter"):
                 self.agents.press_enter(session)
         except Exception as e:  # noqa: BLE001
@@ -2427,7 +2433,7 @@ sys.exit(0 if ok else 1)
                 pass
         changed = {ln[3:].split(" -> ")[-1] for ln in dirty.splitlines()
                    if len(ln) > 3}
-        return (not (changed - {".codic-evidence.md", "opencode.json"})
+        return (all(worktree.is_session_residue(p) for p in changed)
                 and ahead == "0")
 
     def _correct_no_submit(self, name: str, intent: dict, t,
