@@ -246,7 +246,11 @@ previously un-ingestable, burning attempts and corrective turns. A
 code-based rejection still needs a new commit sha (or the #247 contract
 amendment). Reviewer/approver note: an evidence-grounded finding must
 cite the rejected bundle's digest or name it in evidence terms, or the
-escape stays closed.
+escape stays closed. Rejections journaled BEFORE the tagging carry no
+bundle pointer; #255 gives those a stricter text arm - the findings must
+cite a hex digest (12+ chars) or a strong evidence phrase (evidence
+bundle / manifest / relabel / raw hashes / run log), and the submitted
+digest must differ from the ticket's recorded evidence.
 
 Device work runs on the lane (#210): a ticket that needs the device
 declares it on the contract - `--resource gpu0` or `--requires-device`

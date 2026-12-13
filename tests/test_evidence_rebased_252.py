@@ -225,9 +225,12 @@ def _ticket(findings):
                         contract_digest="d", findings=list(findings))
 
 
-def t_legacy_marker_stays_closed(tmp):
-    # Journals written before #252: marker carries no bundle pointer.
+def t_legacy_marker_without_recorded_bundle_stays_closed(tmp):
+    # Journals written before #252 have no bundle pointer (#255 adds the
+    # text arm); with no recorded evidence digest either, the door stays
+    # closed - the submission cannot be shown to be new against anything.
     t = _ticket(["relabel of the evidence bundle", {"rejected_commit": "abc"}])
+    assert t.evidence is None
     assert not model.evidence_rebased_resubmit(t, "abc", "deadbeef" * 8)
 
 
