@@ -35,7 +35,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import attloop, blockers, cache_gc, contracts, eligibility, fs, laws, model, objectives as obj_mod, planning, worktree
+from . import attloop, blockers, cache_gc, contracts, eligibility, fs, handoff as handoff_mod, laws, model, objectives as obj_mod, planning, worktree
 from .backend import BackendError
 from .capacity import usage_from
 from .controller import Controller, Rejection, _fmt, _parse
@@ -2705,13 +2705,22 @@ sys.exit(0 if ok else 1)
                     c.resource_acquire(f"racq-{name}-{window}-{deadline}",
                                        name, session=window, deadline=deadline,
                                        actor=RES)
+                    # #248: the window's hooks AND workload run with a
+                    # signed handoff for the owning ticket - epoch and
+                    # quarantine straight from the journal state above.
+                    henv: dict[str, str] = {}
+                    if intent.get("ticket"):
+                        henv = handoff_mod.env_for(
+                            handoff_mod.ensure_key(c.f), state,
+                            ticket=intent.get("ticket"), resource=name)
                     self.sup.launch_window(
                         window, pre=hooks.get("pre_exec") or [],
                         workload=str(env.get("workload", "")),
                         restore=hooks.get("restore") or [],
                         health=hooks.get("health") or [],
                         timeout=int(env.get("workload_timeout")
-                                    or cap.resource_recovery_deadline(name)))
+                                    or cap.resource_recovery_deadline(name)),
+                        env=henv)
                     acts.append(f"window:{name}")
                 except Rejection:
                     pass
@@ -2727,8 +2736,15 @@ sys.exit(0 if ok else 1)
                 # the deadline keeps a retry after resource_busy fresh.
                 c.resource_acquire(f"racq-{name}-{sess}-{deadline}", name,
                                    session=sup, deadline=deadline, actor=RES)
+                # #248: pre-exec hooks run with a signed handoff naming the
+                # holder ticket, its current lease epoch, and the live
+                # quarantine/drain state - no mirror, no epoch-0 default.
+                henv = handoff_mod.env_for(
+                    handoff_mod.ensure_key(c.f), state,
+                    ticket=e["holders"][sess], resource=name)
                 self.sup.launch(sup, hooks,
-                                timeout=cap.resource_recovery_deadline(name))
+                                timeout=cap.resource_recovery_deadline(name),
+                                env=henv)
                 acts.append(f"acquire:{name}")
             except Rejection:
                 pass

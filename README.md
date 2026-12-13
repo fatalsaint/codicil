@@ -294,6 +294,45 @@ journal-backed; validation windows drain, execute, restore and verify.
 | `hooks.health` | list of commands | `[]` | Verified after restore; unverifiable restoration quarantines the resource. |
 | `recovery_deadline_secs` | int | `300` | Deadline for restoration before fencing. |
 
+##### Hook inputs and the authenticated handoff (#248)
+
+Pre-exec hooks and window workloads run with the holder ticket's state as
+explicit inputs, signed by the supervisor. Nothing here is guesswork: do
+not default the epoch, do not trust a mirror.
+
+| Variable | Content |
+|---|---|
+| `CODIC_HANDOFF` | base64 canonical-JSON payload: ticket, epoch, resource, issuer, issued_at, ticket_quarantined, resource_phase, drained, drain_by, drain_reason |
+| `CODIC_HANDOFF_SIG` | HMAC-SHA256 of the payload, keyed with the controller's `state/handoff.key` (0600, created on first use) |
+| `CODIC_TICKET` / `CODIC_EPOCH` / `CODIC_RESOURCE` / `CODIC_ISSUER` | the same fields plainly (`CODIC_ISSUER` is `supervisor:runner`) |
+| `CODIC_QUARANTINE` | JSON: ticket quarantine, resource phase, drained, drain metadata at issue time |
+
+Verify before acting on a handoff, especially on a remote host:
+
+```
+codic handoff verify "$CODIC_HANDOFF" --sig "$CODIC_HANDOFF_SIG"   # 0 = ok; 1 = refused
+```
+
+The reply JSON records the reason for every refusal: `signature` (forged
+or tampered), `stale-epoch` / `future-epoch` (the lease turned over since
+issue - replays die here), `quarantine-drift`, `fenced-since-issue`,
+`drain-drift`, `unknown-ticket`, `malformed`. The check re-reads the
+authoritative journal; a validly-signed snapshot of stale state is still
+refused.
+
+For hooks and watchdogs that must decide (not just correlate), query the
+ledger directly. It fails CLOSED: exit 2 means "could not read state",
+which must never be treated as "not fenced":
+
+```
+codic query admission gpu0 --admit    # 0 admit, 1 deny (drained/fenced), 2 unknown
+```
+
+Restore/health hooks should NOT require a handoff: restoration is
+unconditional; the handoff is an input, never a precondition for making
+the device safe. Deployment shape for putting journal and hooks beyond
+same-UID workers' reach: `deploy/README.md`.
+
 #### `[integration]`
 
 | Key | Type | Default | Meaning |

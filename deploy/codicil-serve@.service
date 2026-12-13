@@ -1,0 +1,46 @@
+# codicil-serve@.service - read-only Codicil query socket (#248)
+#
+# Run under the CONTROLLER user account (the identity that owns the
+# project's .codic state), never under a worker account:
+#
+#   systemctl --user enable --now codicil-serve@<project-dir>.service
+#
+# where <project-dir> is the absolute path to the project root with each
+# "/" replaced by "-" (systemd instance escaping), e.g.
+#   codicil-serve@-home-codic-ninox.service
+#
+# Workers join the group named in the ACL below and talk to the socket;
+# they never read the journal or the handoff key.
+#
+# This unit answers queries only. The runner/controller that WRITES the
+# journal runs as its own service under the same controller user.
+
+[Unit]
+Description=Codicil read-only query socket for %i
+After=default.target
+
+[Service]
+Type=simple
+# %I unescapes the instance name back to the project root path; the
+# socket is named with the escaped instance (%i) so it stays a filename.
+ExecStart=/usr/local/bin/codic --codic %I/.codic serve \
+    --socket %t/codicil-%i.sock --group-readable
+Restart=on-failure
+RestartSec=2
+UMask=0027
+# defense in depth: the responder never needs to write anywhere but its
+# socket; the journal stays under the controller user's private dir.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t
+NoNewPrivileges=true
+PrivateTmp=true
+
+# Socket group: workers get membership in this group and nothing else.
+# (systemd cannot chgrp AF_UNIX sockets created by the process; the CLI
+# chmods 0660 - set the file's group with a tmpfiles/ACL entry instead,
+# e.g.: setfacl -m g:codic-q:rw %t/codicil-%i.sock via an ExecStartPost
+# hook if group membership per user is not enough.)
+
+[Install]
+WantedBy=default.target

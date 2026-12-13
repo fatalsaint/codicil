@@ -1,0 +1,29 @@
+# codicil-serve.container - Podman quadlet for the read-only Codicil
+# query socket (#248). Run as the controller user; the container mounts
+# the project's .codic read-only and publishes the socket on the host
+# for the workers group.
+#
+#   podman quadlet-service (or `systemctl --user start codicil-serve`)
+
+[Container]
+ContainerName=codicil-serve
+Image=docker.io/library/python:3.12-slim
+# Host network not needed; the socket is a volume. The container holds
+# no secrets of its own - the handoff key lives inside the mounted
+# state dir, which is why the bind below is :ro and the group mapping
+# is explicit.
+Volume=/home/codic/ninox/.codic:/state/.codic:ro,Z
+Volume=/run/user/1000/codicil:/run/codicil:rw,Z
+# codic itself on PATH: mount the repo read-only
+Volume=/opt/codicil:/opt/codicil:ro,Z
+Exec=/opt/codicil/bin/codic --codic /state/.codic serve --socket /run/codicil/ninox.sock --group-readable
+# Drop capabilities; the responder only reads files and binds a socket.
+SecurityOpt=no-new-privileges
+CapDrop=all
+
+[Service]
+# quadlet default; keep restart bounded
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
