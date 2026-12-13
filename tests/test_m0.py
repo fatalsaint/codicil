@@ -157,7 +157,8 @@ def t_reject_requeue(tmp):
     t = c.state().get("1")
     assert t.status == "proposed", t.projection()
     assert "missing test" in t.findings, t.findings
-    assert {"rejected_commit": "c1"} in t.findings, t.findings
+    assert any(isinstance(f, dict) and f.get("rejected_commit") == "c1"
+               for f in t.findings), t.findings
     assert t.lease_epoch == 2, "reject must fence the rejected attempt"
     # the rejected worker cannot resubmit on the old epoch
     try:

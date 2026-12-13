@@ -10,6 +10,7 @@ projection can never disagree with the journal about what is claimable.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 
 from . import budgets, contracts, resources
 from .events import Event
@@ -210,9 +211,63 @@ def rejected_revisions(t: Ticket) -> set[str]:
     """Commits that review or approval explicitly rejected for this ticket.
     The reject reducers leave a `rejected_commit` marker with each decision;
     the set is commit-only because a verdict is about the code - new evidence
-    cannot change it."""
+    cannot change a CODE-based verdict. An EVIDENCE-based rejection is the
+    narrow exception (#252): see `evidence_rebased_resubmit`."""
     return {str(f.get("rejected_commit")) for f in t.findings
             if isinstance(f, dict) and f.get("rejected_commit")}
+
+
+#: A rejection of the evidence bundle names what it rejected in evidence
+#: terms; #252 classifies rejections with this so a code-based verdict
+#: ("the handler races the sweeper") keeps the submit door closed while an
+#: evidence verdict ("this manifest relabels bundle 40fd...") can be
+#: re-bound by submitting a fresh bundle at the same commit.
+_EVIDENCE_TERMS = re.compile(
+    r"\b(evidence|run[ -]?logs?|manifests?|bundles?|digests?|raw hashes?)\b",
+    re.I)
+
+
+def rejected_bundle(t: Ticket, commit: str) -> str:
+    """The evidence digest the newest rejection of `commit` was bound to,
+    or '' when the marker predates #252 evidence tagging (rejections
+    recorded before this landed carry no bundle pointer)."""
+    for f in reversed(t.findings):
+        if isinstance(f, dict) and str(f.get("rejected_commit")) == commit:
+            return str(f.get("rejected_evidence") or "")
+    return ""
+
+
+def evidence_rebased_resubmit(t: Ticket, commit: str, evidence: str) -> bool:
+    """May rejected revision `commit` be re-submitted with `evidence`?
+    #252: only when the newest rejection of this commit was EVIDENCE-BASED
+    - its findings reference the rejected bundle (they quote its digest,
+    in full or as a prefix, or name it in evidence terms) - and the new
+    submission's evidence digest is genuinely new. That re-binds the
+    verdict to (commit, new evidence): the review/approval op ids are
+    keyed on exactly that triple, so the fresh bundle earns a real
+    decision, not the spent duplicate op the #154 door refuses. A
+    code-based rejection keeps the door closed. The incident: an
+    approver rejected f2b71748 because the acceptance manifest relabeled
+    an older bundle; re-running the acceptance chain changed nothing in
+    the tree, so the collection finalized the SAME commit with a NEW
+    evidence digest - and the door refused the only corrective action
+    the finding asked for."""
+    old = rejected_bundle(t, commit)
+    if not old or not evidence.strip() or old == evidence:
+        return False
+    last = next((f for f in reversed(t.findings)
+                 if isinstance(f, dict) and f.get("rejected_commit")), None)
+    if not last or str(last.get("rejected_commit")) != commit:
+        return False    # a later rejection of another revision supersedes it
+    for f in t.findings:
+        if not isinstance(f, str) or not f.strip():
+            continue
+        cited = re.findall(r"[0-9a-f]{8,64}", f.lower())
+        if any(tok.startswith(old) or old.startswith(tok) for tok in cited):
+            return True
+        if _EVIDENCE_TERMS.search(f):
+            return True
+    return False
 
 
 def _apply_escalation(t: "Ticket", p: dict) -> None:
@@ -480,7 +535,11 @@ def apply(state: State, ev: Event) -> State:
         else:
             t.status = "proposed"
             t.repairs += 1
-            t.findings = list(p.get("findings", [])) + [{"rejected_commit": t.commit}]
+            # #252: the marker records the bundle the verdict was bound to,
+            # so the submit door can recognise a fresh-bundle resubmission.
+            t.findings = list(p.get("findings", [])) + [
+                {"rejected_commit": t.commit,
+                 "rejected_evidence": str(p.get("evidence_digest") or "")}]
             t.lease_epoch += 1        # fence the rejected attempt
             t.leased_to = None
             t.lease_deadline = ""
@@ -529,7 +588,11 @@ def apply(state: State, ev: Event) -> State:
         else:
             t.status = "proposed"
             t.repairs += 1
-            t.findings = list(p.get("findings", [])) + [{"rejected_commit": t.commit}]
+            # #252: the marker records the bundle the verdict was bound to,
+            # so the submit door can recognise a fresh-bundle resubmission.
+            t.findings = list(p.get("findings", [])) + [
+                {"rejected_commit": t.commit,
+                 "rejected_evidence": str(p.get("evidence_digest") or "")}]
             t.lease_epoch += 1
             t.leased_to = None
             t.lease_deadline = ""

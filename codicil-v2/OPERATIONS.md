@@ -231,6 +231,23 @@ revision 9308a701: ruling-invalidated rejection + complete tree =
 infinite infra-attempt cycle). Priority-only and profile-only amendments
 change no digest and keep the pointer.
 
+**2026-12-13 (#252):** the door also opens for the evidence-only repair,
+without any amendment. A rejecting verdict now records the evidence
+bundle it bound to. If the newest rejection of a rejected sha references
+that bundle - its findings quote the digest (full or as a prefix) or
+name it in evidence terms - the SAME sha may be resubmitted iff the
+submission carries a NEW evidence digest: the verdict re-binds to
+(commit, new evidence) and the review reruns on the fresh bundle. The
+fleet case (ninox T17): an approver rejected f2b71748 because the
+acceptance manifest relabeled an older bundle; re-running the acceptance
+chain left the tracked tree clean, so collection finalized the same sha
+with fresh evidence - the only corrective action the finding asked for,
+previously un-ingestable, burning attempts and corrective turns. A
+code-based rejection still needs a new commit sha (or the #247 contract
+amendment). Reviewer/approver note: an evidence-grounded finding must
+cite the rejected bundle's digest or name it in evidence terms, or the
+escape stays closed.
+
 Device work runs on the lane (#210): a ticket that needs the device
 declares it on the contract - `--resource gpu0` or `--requires-device`
 (the flag resolves to `[harness] device_resource` at claim) - and the

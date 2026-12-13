@@ -395,7 +395,8 @@ def t_reject_preserves_work(tmp):
     t = c.state().get("1")
     assert t.status == "proposed"
     assert "missing null check" in t.findings, t.findings
-    assert {"rejected_commit": "c1"} in t.findings, "rejected work must be preserved"
+    assert any(isinstance(f, dict) and f.get("rejected_commit") == "c1"
+               for f in t.findings), "rejected work must be preserved"
     # the next attempt inherits the findings
     c.claim("c2", "1", worker="w2", actor=IMPL)
     assert "missing null check" in c.state().get("1").findings
