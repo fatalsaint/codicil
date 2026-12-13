@@ -1939,7 +1939,11 @@ sys.exit(0 if ok else 1)
                         # never taken (prompt lost to a loading TUI or an
                         # update dialog). A corrective re-prompt may still
                         # land; name the real shape either way (#169).
-                        if self._correct_no_submit(name, intent, t):
+                        if self._correct_no_submit(
+                                name, intent, t,
+                                why="prompt not accepted: session idle "
+                                    "since launch, no working turn ever "
+                                    "observed"):
                             acts.append(name)
                             continue
                         self._protocol_fail(
@@ -1949,7 +1953,11 @@ sys.exit(0 if ok else 1)
                         acts.append(name)
                         continue
                     if (t is not None and self._no_work_shape(intent, t)
-                            and self._correct_no_submit(name, intent, t)):
+                            and self._correct_no_submit(
+                                name, intent, t,
+                                why="the previous turn ended with no "
+                                    "changes, no commits and no recorded "
+                                    "outcome")):
                         # #159: "ended, produced nothing" gets its one
                         # corrective turn before the attempt is burned.
                         acts.append(name)
@@ -2333,7 +2341,7 @@ sys.exit(0 if ok else 1)
                              or f"w-{_slug(tid)}")
                 if kind == "worker" and env.get("correct") != "1" \
                         and not sha and self._correct_no_submit(
-                            name, intent, t):
+                            name, intent, t, why):
                     # #159: a clean exit with nothing to show for it is the
                     # one shape worth asking about again, on this lease.
                     return
@@ -2422,14 +2430,18 @@ sys.exit(0 if ok else 1)
         return (not (changed - {".codic-evidence.md", "opencode.json"})
                 and ahead == "0")
 
-    def _correct_no_submit(self, name: str, intent: dict, t) -> bool:
+    def _correct_no_submit(self, name: str, intent: dict, t,
+                           why: str = "") -> bool:
         """Dispatch the one bounded protocol-correction turn for an attempt
         (#159), on its still-live lease, in its own tree. The corrective
         session is an ordinary worker intent - finalize, nudge, renewal and
         fencing apply to it unchanged - marked `correct` so a second
         silence fails the attempt with a distinguishing reason instead of
         looping. At most one turn per (ticket, lease epoch): the mark is
-        written before dispatch, so a crash cannot re-ask forever."""
+        written before dispatch, so a crash cannot re-ask forever. #249:
+        the ticket's architect guidance and the shape that failed (`why`)
+        travel into the prompt - required instructions must survive
+        corrective dispatch."""
         if self.execution != "real" or self.agents is None or t is None:
             return False
         key = f"{t.id}|e{t.lease_epoch}"
@@ -2464,7 +2476,8 @@ sys.exit(0 if ok else 1)
             self.agents.prompt(corr, agent_worker.corrective_prompt(
                 t.id, t.projection(), self._laws_text(),
                 attempt_fail_cmd=self._submission_command(
-                    "worker", t, name=worker, epoch=t.lease_epoch)))
+                    "worker", t, name=worker, epoch=t.lease_epoch),
+                guidance=self._guidance_text(t), failing_reason=why))
         except Exception as e:  # noqa: BLE001 - fence, but never silently
             print(f"corrective turn could not start for {name}'s attempt: "
                   f"{e!r}", file=sys.stderr)

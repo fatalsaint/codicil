@@ -716,14 +716,51 @@ def gates_obligation(gates) -> str:
             + "".join(f"  - {g}\n" for g in gates))
 
 
+def _guidance_section(guidance: str) -> str:
+    """The architect's qualification report embedded in an implementation
+    prompt (#162, shared with the corrective turn per #249): the briefing
+    an attempt was built against must survive corrective dispatch, or the
+    rescue session re-runs blind into the wall the brief already named."""
+    if not guidance.strip():
+        return ""
+    return ("\n\n# Architect qualification report (written by the project "
+            "architect for this contract)\n" + guidance.strip()[:12000]
+            + "\nThis report is guidance, not the contract: if it conflicts "
+              "with the question, acceptance or write scope above, the "
+              "contract wins.")
+
+
+def _findings_section(t: dict) -> str:
+    """The ticket's unresolved findings (review/approval verdict texts)
+    rendered for a corrective turn (#249). Verdict findings are strings;
+    reject markers are dicts and carry no finding text."""
+    findings = [" ".join(str(x).split()) for x in (t.get("findings") or [])
+                if isinstance(x, str) and str(x).strip()]
+    if not findings:
+        return ""
+    return ("\n\nUnresolved findings from the last verdict on this ticket:\n"
+            + "".join(f"- {f[:600]}\n" for f in findings[-3:]))
+
+
 def corrective_prompt(tid: str, t: dict, laws: str,
-                      attempt_fail_cmd: str = "") -> str:
+                      attempt_fail_cmd: str = "", guidance: str = "",
+                      failing_reason: str = "") -> str:
     """One bounded protocol-correction turn (#159): a session ended
     believing it was done and left the controller nothing - no changes,
     no commits, no attempt-fail. This turn inherits the same tree and
     lease and must end either with finished work in the tree or with
     exactly one controller command recorded. Silence is the only
-    unacceptable outcome."""
+    unacceptable outcome. #249: the session inherits the same contract,
+    so the architect's guidance, the open findings and the shape that
+    failed are embedded here too - a corrective dispatch without the
+    ticket's briefing burned real attempts re-concluding "content
+    complete" on a ticket the brief had already explained."""
+    ctx = "\n\n".join(s.strip() for s in (_findings_section(t),
+                                          _guidance_section(guidance))
+                      if s.strip())
+    if failing_reason.strip():
+        ctx += "\n\nWhat went wrong last time: " + " ".join(
+            failing_reason.split())[:600]
     return (
         f"{_skill('implementer')}\n\n"
         f"{laws}\n\n"
@@ -732,7 +769,9 @@ def corrective_prompt(tid: str, t: dict, laws: str,
         "Acceptance: " + str(t.get("acceptance", "")) + "\n\n"
         "The previous session for this attempt ended without producing "
         "any work: the working tree still matches the contract base and "
-        "no outcome was recorded. The tree and its lease are yours now. "
+        "no outcome was recorded." + ("\n\n" + ctx.strip() + "\n\n"
+                                      if ctx.strip() else " ") +
+        "The tree and its lease are yours now. "
         "Do exactly this:\n\n"
         "1. Read the ticket above, inspect the code, and check for notes "
         "the previous session left (`.codic-evidence.md`).\n"
@@ -830,13 +869,7 @@ def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str,
 
 def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
                      scope_cmd: str = "", gates=None, guidance: str = "") -> str:
-    tail = ""
-    if guidance.strip():
-        tail += ("\n\n# Architect qualification report (written by the project "
-                 "architect for this contract)\n" + guidance.strip()[:12000]
-                 + "\nThis report is guidance, not the contract: if it conflicts "
-                   "with the question, acceptance or write scope above, the "
-                   "contract wins.")
+    tail = _guidance_section(guidance)
     tail += gates_obligation(gates)
     if t.get("evidence_only"):
         tail += ("\n\nThis is a VERIFICATION-ONLY contract (#242): the work "
