@@ -59,6 +59,13 @@ class Codic:
     def snapshots_dir(self) -> Path:
         return self.state / "snapshots"
 
+    # #256: worker-run gate output captured DURING an attempt (long host
+    # suites the collect harness cannot re-run), keyed per ticket+epoch,
+    # ingested into the submission evidence by the next finalize.
+    @property
+    def attachments_dir(self) -> Path:
+        return self.state / "attachments"
+
     # external-action intent journal: intent recorded BEFORE the action.
     # Not the operational truth; it is the reconciler's record of what the
     # controller intended to do to the outside world, so a restart can tell

@@ -104,12 +104,32 @@ def changed_paths(repo: Path, commit: str, base: str = "") -> list[str]:
     return [p for p in r.stdout.splitlines() if p.strip()]
 
 
+#: Session residue (#159/#256): runner- or harness-authored root-level
+#: artifacts that are never ticket content - the run log and its drafts
+#: (`.codic-evidence*.md`) and the generated agent config. They are
+#: exempt from write-scope verification (#175) so a draft artifact left
+#: in the tree cannot kill an otherwise good attempt at collect;
+#: collection still removes them from the tree before committing.
+SESSION_RESIDUE = (".codic-evidence*.md", "opencode.json")
+
+
+def is_session_residue(path: str) -> bool:
+    """Root-level runner/harness artifact, never ticket content. Only the
+    clone root: a nested file with a residue name is the worker's."""
+    if "/" in path:
+        return False
+    return any(fnmatch.fnmatch(path, pat) for pat in SESSION_RESIDUE)
+
+
 def verify_scope(repo: Path, commit: str, allowed: list[str],
                  base: str = "") -> list[str]:
     """Return changed paths outside the declared write scope. An empty scope
-    permits nothing (fail closed). Supports exact paths and shell-style globs."""
+    permits nothing (fail closed). Supports exact paths and shell-style globs.
+    Session residue is never a violation (#256): the check guards what the
+    ticket changed, and the harness owns these files."""
     return [p for p in changed_paths(repo, commit, base)
-            if not any(fnmatch.fnmatch(p, a) or p == a for a in allowed)]
+            if not is_session_residue(p)
+            and not any(fnmatch.fnmatch(p, a) or p == a for a in allowed)]
 
 
 def remove(repo: Path, ticket: str, epoch: int) -> None:

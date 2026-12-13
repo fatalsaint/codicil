@@ -12,6 +12,14 @@ is incomplete, stop and say so instead of guessing.
 - Do not move the ticket, write verdicts, or approve work. You are the producer,
   never the judge.
 - Do not start long background jobs; finish the edit and stop.
+- Record every check you run in `.codic-evidence.md` in the clone root: exact
+  command, result lines, exit status, tested commit. The harness folds it into
+  your submission evidence and keeps it out of the tree.
+- A long-running or host-side suite the harness cannot re-run at collect goes
+  through `codic evidence attach <ticket> --cmd "<command>"`, run from your
+  checkout: its result lands in the submission evidence bound to the exact
+  revision you submit. Suite output that exists only in your chat is evidence
+  a reviewer cannot verify (#256).
 - Do not leave generated artifacts (bytecode caches, build output, logs) in the
   tree. If you run tests, clean up files your tools create outside the write
   scope before you stop.

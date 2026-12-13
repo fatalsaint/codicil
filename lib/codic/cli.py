@@ -226,6 +226,42 @@ def cmd_submit(f: Codic, a) -> int:
                           actor={"role": a.role, "id": a.worker}))
 
 
+def cmd_evidence(f: Codic, a) -> int:
+    """#256: run one gate command HERE (the implementer's worktree) and
+    record its result - exit code, output, and the tree bytes it ran
+    against - for the next finalize to ingest into the submission
+    evidence. Ticket and epoch default to the worker session's
+    CODIC_TICKET/CODIC_EPOCH, so an implementer needs no ledger identity
+    beyond its own environment."""
+    from . import attachments
+    tid = a.id or os.environ.get("CODIC_TICKET", "")
+    epoch = (a.epoch if a.epoch is not None
+             else os.environ.get("CODIC_EPOCH", ""))
+    if not tid or not str(epoch).isdigit():
+        print("evidence attach: no ticket/epoch context - pass <id> --epoch N "
+              "or run inside a worker session", file=sys.stderr)
+        return 2
+    cwd = Path.cwd()
+    t0 = time.time()
+    try:
+        cp = subprocess.run(["bash", "-lc", a.cmd], cwd=str(cwd),
+                            capture_output=True, text=True, timeout=a.timeout)
+        code = cp.returncode
+        out = (cp.stdout or "") + ("" if not (cp.stderr or "") else
+                                   ("\n" if cp.stdout else "") + (cp.stderr or ""))
+    except subprocess.TimeoutExpired:
+        code, out = 124, f"<attachment: timed out after {a.timeout}s>"
+    head, clean = attachments.head_state(cwd)
+    rec = attachments.record(f, tid, int(epoch), cmd=a.cmd, exit_code=code,
+                             output=out, head=head, clean=clean,
+                             tree=attachments.tree_sha(cwd),
+                             duration=time.time() - t0)
+    print(json.dumps({"ok": True, "record": rec.name, "ticket": str(tid),
+                      "epoch": int(epoch), "exit": code, "bytes": len(out),
+                      "bound": "decided-at-collect"}, sort_keys=True))
+    return 0 if code == 0 else 1
+
+
 def cmd_scope(f: Codic, a) -> int:
     from . import model, planning
     c = Controller(f)
@@ -1671,6 +1707,19 @@ def build_parser() -> argparse.ArgumentParser:
     evg.add_argument("--evidence-file", default="")
     sb.add_argument("--role", default="implementer")
     sb.set_defaults(fn=cmd_submit)
+
+    ev = sub.add_parser("evidence")
+    evs = ev.add_subparsers(dest="action", required=True)
+    ea = evs.add_parser("attach")
+    ea.add_argument("id", nargs="?", default="",
+                    help="ticket id (default: the session's CODIC_TICKET)")
+    ea.add_argument("--cmd", required=True,
+                    help="exact command line to run in the current directory")
+    ea.add_argument("--epoch", type=int, default=None,
+                    help="lease epoch (default: the session's CODIC_EPOCH)")
+    ea.add_argument("--timeout", type=int, default=1800,
+                    help="command timeout seconds (default 1800)")
+    ea.set_defaults(fn=cmd_evidence)
 
     af = sub.add_parser("attempt-fail"); mut(af)
     af.add_argument("id"); af.add_argument("--worker", required=True)
