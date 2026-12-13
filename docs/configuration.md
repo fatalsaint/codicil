@@ -1,0 +1,313 @@
+# Configuration reference
+
+Start with the [quick start](quickstart.md) to set up a project. Use this page
+to look up options in the files under `.codic/`. Run `codic --help` or
+`codic <command> --help` for command syntax.
+
+`codic init` writes starter configuration files under `.codic/`. Start with
+the commented examples and change one setting at a time. Codicil rejects
+unknown model, provider, and profile references, invalid enum values, and
+negative bounds instead of choosing defaults for them.
+
+## `capacity.toml`
+
+Pool, models, providers, roles, external resources, integration, harness and
+launchers.
+
+#### `[pool]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `global` | int | unset = unlimited | Concurrent worker slots. Active leases in the journal determine how many are in use. |
+
+#### `[providers.<name>]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `available` | bool | `true` | `false` holds all work for this provider's models. |
+| `quota` | `available` \| `exhausted` \| `unknown` | `unknown` | `exhausted` holds dependent work; `unknown` is never treated as a balance to enforce. |
+| `limit` | int | unlimited | Concurrent workers on this provider. |
+| `spend_authorized` | bool | `false` | Standing authorization for paid models on this provider (see `[budget]` in `policy.toml`). |
+| `depends_on` | list of resource names | `[]` | Managed resources (for example a local inference service) every worker on this provider holds for its lifetime. |
+
+#### `[models.<name>]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `family` | string | — | Model lineage used for independence separation. |
+| `provider` | string | — | Must name a configured provider. |
+| `cost` | `free` \| `local` \| `prepaid` \| `metered` \| `unknown` | `free` unless `paid` | `unknown` is never treated as free; any non-free class requires spending authority. |
+| `limit` | int | unlimited | Concurrent workers on this model. |
+| `agent_model` | string | — | Upstream model string the launcher receives. Required for real execution. |
+| `agent` | string | `[coding_agent].default` | Names the `[coding_agents.<kind>]` launcher. |
+| `paid` | bool | `false` | Forces the `metered` class when `cost` is omitted. |
+| `depends_on` | list of resource names | `[]` | Resources every worker on this model holds. |
+
+#### `[roles.<name>]`
+
+Recognized roles: `implementer`, `reviewer`, `approver`, `integrator`
+(temporary acceptance reviewer), `architect` (optional; opportunistic ticket
+scoping, described under step 2). The planner reuses the `planner`/`architect`/
+`implementer` model configuration.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `models` | ordered list of model names | — | Eligible models, tried in order. Unknown names are rejected. |
+| `limit` | int | unlimited | Concurrent workers in this role. |
+| `reserved` | int | `0` | Slots of `pool.global` set aside for the role before it shares the rest. |
+| `independent_of` | list of roles | `[]` | Whose model family (and agent identity) this role must differ from. |
+| `resources` | list of resource names | `[]` | Reserved atomically with every claim in this role. |
+
+#### `[resources.<name>]` — managed external resources
+
+Generic external capacity (devices, local inference services). Reservations are
+journal-backed; validation windows drain, execute, restore and verify.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `capacity` | int | `1` | Concurrent holders. |
+| `exclusive` | bool | `false` | Forces capacity 1 for validation windows. |
+| `depends_on` | list | `[]` | Resources required transitively with this one. |
+| `drains` | list | `[]` | Resources a window on this resource suspends and drains first. |
+| `hooks.pre_exec` | list of commands | `[]` | Run inside the window before the workload. |
+| `hooks.restore` | list of commands | `[]` | Run after the workload (also on failure, timeout, cancel). |
+| `hooks.health` | list of commands | `[]` | Verified after restore; unverifiable restoration quarantines the resource. |
+| `recovery_deadline_secs` | int | `300` | Deadline for restoration before fencing. |
+
+##### Hook inputs and the authenticated handoff
+
+The supervisor signs the holder ticket's state for pre-exec hooks and window
+workloads. Use the supplied epoch instead of guessing one or reading a mirror.
+For acceptance windows that hold multiple resources, the payload names the
+configured device lane if held, or the first resource in sorted order.
+
+| Variable | Content |
+|---|---|
+| `CODIC_HANDOFF` | base64 canonical-JSON payload: ticket, epoch, resource, issuer, issued_at, ticket_quarantined, resource_phase, drained, drain_by, drain_reason |
+| `CODIC_HANDOFF_SIG` | HMAC-SHA256 of the payload, keyed with the controller's `state/handoff.key` (0600, created on first use) |
+| `CODIC_TICKET` / `CODIC_EPOCH` / `CODIC_RESOURCE` / `CODIC_ISSUER` | the same fields plainly (`CODIC_ISSUER` is `supervisor:runner`) |
+| `CODIC_QUARANTINE` | JSON: ticket quarantine, resource phase, drained, drain metadata at issue time |
+
+Verify the handoff against the controller's state before using its fields:
+
+```
+codic handoff verify "$CODIC_HANDOFF" --sig "$CODIC_HANDOFF_SIG"   # 0 = ok; 1 = refused
+```
+
+The JSON reply explains a refusal. For example, `signature` means the
+signature didn't match, `stale-epoch` means the ticket has moved to a later
+lease epoch, and `quarantine-drift` means the ticket's quarantine state
+changed. Verification does not grant admission to a device.
+
+For an admission decision, query the ledger separately. Exit `2` means Codicil
+could not answer. Keep the device fenced rather than assuming it is safe:
+
+```
+codic query admission gpu0 --admit    # 0 admit, 1 deny (drained/fenced), 2 unknown
+```
+
+Restore and health checks must still run without a handoff. The
+[deployment guide](../deploy/README.md) explains how to keep journal access
+private while allowing read-only queries.
+
+#### `[integration]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `branch` | string | `main` | Merge target. |
+| `gates` | list of commands | `[]` | Run in the tentative merged tree (an isolated clone of the real target HEAD). |
+| `submission_gates` | list of commands | the `gates` list | Fast deterministic checks the harness re-runs on the committed tree at submission; the result and exact commit are attested into the evidence, and a failure fails the attempt instead of spending a review and integration cycle. Unset means full parity with integration; narrow it to a fast subset when some gates are slow (#156). |
+| `timeout_secs` | int | `300` | Bounded integration verification. |
+
+#### `[harness]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `backend` | `herdr` \| `mock` \| `none` | — | `herdr` for native panes and lifecycle; `mock` for tests; `none` for process-only. |
+| `herdr_session` | string | `""` | Dedicated Herdr session for owned panes — never your default session. |
+| `workspace` | string | `codic` | Workspace the backend creates panes in. |
+| `idle_grace_secs` | int | `120` | Idle time (no valid submission) before one bounded correction request. Long tool runs (`working`) reset the window. |
+| `correction_grace_secs` | int | `120` | Additional time after the correction before the attempt is fenced (protocol failure: repair/requeue, never a reject verdict). Lease expiry remains the last-resort fallback. |
+| `lease_ttl_secs` | int | `3600` | Attempt lease length. The runner renews it every third of the TTL while a session is proven alive (`ticket.heartbeat` events, windowed and deduplicated), so long gate sequences keep their lease; headless workers renew from their own thread. Expiry is reserved for dead harnesses. |
+
+#### `[coding_agent]` / `[coding_agents.<kind>]`
+
+`[coding_agent] default` names the launcher a model uses when it sets no
+`agent`. Each `[coding_agents.<kind>]`:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `launch` | string | — | Headless launch command, split on whitespace; the prompt is delivered to it. Required for real execution. |
+| `model_flag` | string | `""` | Flag paired with the model (used when `cli_model = true`). |
+| `extra_args` | list | `[]` | Appended to the launch command. |
+| `herdr_kind` | string | `""` | Herdr agent kind tag for the pane (typing/lifecycle detection). |
+| `cli_model` | bool | `false` | Pass `model_flag <agent_model>` on the CLI (OMP, claude, codex). Otherwise Codicil writes a per-clone `opencode.json`. |
+| `submit_enter` | bool | `false` | Send an explicit Enter after `agent prompt` (OMP needs it; opencode does not). |
+| `variant_probe` | command template | unset | Verify the effective model variant of a live session (issue #160). Placeholders `{name} {cwd} {repo} {model} {requested}`; the command prints the variant the agent actually recorded, or nothing/`unknown` while no assistant message exists. One verdict per session; a mismatch journals `model.degraded`, surfaced in `codic status` and `codic agents`. Best-effort: five misses and the probe is dropped, engineering is never gated on instrumentation. |
+
+#### `[policy]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `strict_family_separation` | bool | `true` | Reviewer and approver model families must differ from the parties they are independent of. Set `false` only when one family is all you have; identity independence still applies. |
+
+#### `[[pairings]]` — explicit independence decisions
+
+Optional list of maintainer decisions that override inferred model ancestry:
+
+```toml
+[[pairings]]
+actor = "rev"                # model name, "family:<name>", or "*"
+target = "impl"              # same forms
+decision = "permitted"       # permitted | prohibited
+```
+
+The first matching rule wins. `prohibited` is never overridden; `permitted`
+authorizes the review without the family check.
+
+#### `[priority]` — named priority classes
+
+Higher values run first. Priority orders eligible work; it never bypasses
+dependencies, capacity, independence, policy or spending authority.
+
+```toml
+[priority]
+default = "normal"           # MUST be "normal"
+
+[priority.classes]
+low = -100
+normal = 0                   # MUST exist
+high = 100
+urgent = 1000
+```
+
+#### `[profile]` — execution profiles (capability tiers)
+
+A profile restricts which models may do the work (priority only orders it).
+Stage lists are ordered preferences intersected with the role's models; a
+profile never widens role eligibility and never silently downgrades.
+
+```toml
+[profile]
+default = "standard"
+max_escalations = 1          # bounded upgrades after substantive failures
+
+[profile.classes.standard]
+implementation = ["impl"]    # omit a stage to keep the role default
+review = ["rev"]
+approval = ["app"]
+escalate_to = "deep"         # optional; absent ends the chain
+
+[profile.classes.deep]
+implementation = ["impl"]
+review = ["rev"]
+approval = ["app"]
+```
+
+Valid keys per class: `implementation`, `review`, `approval`, `escalate_to`.
+Anything else is rejected.
+
+#### `[notifications]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `command` | string | `""` | Receives one JSON event on stdin for new decisions, critical resource incidents and project completion. Detached, deduplicated by a journaled intent; failure never blocks engineering work. |
+| `timeout_secs` | int | `30` | Bounded delivery. |
+
+## `policy.toml`
+
+Standing authority and a monetary budget, separate from concurrency. Default
+is deny. `cost = "unknown"` is never treated as free; a metered model runs
+only if its class is granted and the budget allows.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `authority.spend_classes` | list of cost classes | `[]` | Metered classes runnable without asking (for example `["prepaid"]`). |
+| `amendment.auto` | `none` \| `in_scope` \| `all` | `none` | Which planner ticket amendments apply under standing authority. |
+| `amendment.scope_files` | list of globs | `[]` | Scope used by `in_scope`. |
+| `budget.metered` | `deny` \| `allow` | `deny` | Whether metered claims run at all. |
+| `budget.cap_claims` | int | `0` = uncapped | Maximum concurrent metered claims when allowed. |
+| `budget.require_cap` | bool | `false` | Metered claims refuse unless a `[budget.caps.*]` entry matches (default deny). |
+| `budget.currency` | `USD` | `USD` | The only supported cap currency. |
+| `scope.protected` | list of globs | `[]` | Write paths no dynamic reservation may grant (requirements, policy, controller state). Expanding into them requires a maintainer amendment. |
+
+`[budget.caps.<name>]` entries are bounded, revocable spend authorizations.
+A claim reserves the selected model's `est_usd` against the matching window
+instance; actual cost is recorded from the harness, never from agent output.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `ticket` / `profile` / `models` | str / str / list | unset = any | Scoping; a set field must match exactly. |
+| `limit_usd` | float > 0 | unset | Monetary ceiling for the window. |
+| `limit_tokens` | int > 0 | unset | Secondary ceiling where tokens are reliable. |
+| `window` | `assignment` \| `ticket` \| `day` | `assignment` | Spend aggregation window. |
+| `on_exhaustion` | `stop` \| `quarantine` \| `refuse` | `stop` | End the agent and fence the attempt; additionally hold the ticket for a maintainer; or only refuse the next admission. |
+| `allow_unknown` | bool | `false` | Admit when no cost reader exists for the agent kind. Unreadable cost otherwise fails closed. |
+
+## `objectives.toml`
+
+```toml
+[[objective]]
+id = "m1"
+title = "First milestone"
+tickets = ["T1", "T2"]
+kind = "milestone"                 # milestone | project
+acceptance = ["python3 -m pytest -q", "python3 -m app --selftest"]
+resources = []                     # optional contested resources
+role = "integrator"                # configured assessment role
+max_attempts = 3
+
+[[objective]]
+id = "project"
+title = "Ship the product"
+kind = "project"
+deps = ["m1"]                      # a project gate waits for its milestones
+spec = "SPEC.md"                   # its contents are part of the scope digest
+acceptance = ["python3 -m app --end-to-end"]
+role = "integrator"
+```
+
+Codicil counts a ticket toward an objective once it accepts and integrates
+the work. If you configure objective acceptance commands, Codicil runs them
+at the integrated revision after the linked work is done. An integrator
+assesses the result against the specification.
+
+An acceptance command must exit `0` to pass. If you are testing that a
+command rejects an invalid input, wrap it in a check for the specific exit
+code you expect. `max_attempts` bounds repeated failures against the same
+scope. Changing the linked contracts or the specification changes that
+scope and invalidates prior acceptance.
+
+## Laws in `laws/*.md`
+
+Laws are versioned Markdown with front matter. Three kinds:
+
+- `mechanical` — enforced by code (rule: `max_attempts`). Fails closed on an
+  unknown rule.
+- `judgment` — supplied to agent prompts; reviewers cite them.
+- `authority` — mechanically enforced (rule: `spending_class`, which caps the
+  permitted cost classes).
+
+```markdown
+---
+id: AUTH-003
+revision: 1
+kind: authority
+enforcement:
+  rule: spending_class
+  allowed: [free, local]
+---
+Do not escalate to metered capacity without approval.
+```
+
+Required front matter: `id`, `revision`, `kind`. Mechanical laws instead set
+`enforcement: max_attempts 3`.
+
+Validate and inspect:
+
+```bash
+codic law validate my-law.md
+codic law explain AUTH-003
+codic law list
+codic law apply            # record the current law revision
+```

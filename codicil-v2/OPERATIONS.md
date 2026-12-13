@@ -1,8 +1,10 @@
-# Codicil operations
+# Codicil operator reference
 
-A runbook for running a Codicil fleet. Codicil is a single-writer, file-first,
-database-free control plane: the event journal under `.codic/state/events` is
-the only truth; `BOARD.md` and `state/tickets` are regenerated projections.
+Start with [Operating Codicil](../docs/operations.md) for the commands you'll
+use day to day. This reference goes deeper into ticket transitions, resource
+recovery, and the reasons behind specific behaviors. The event journal under
+`.codic/state/events` is authoritative. Codicil rebuilds `BOARD.md` and
+`state/tickets` from it.
 
 Sequence numbers in the journal are allocated above `state/events/.highwater`,
 a durable marker of the highest number ever handed out — not merely above the
