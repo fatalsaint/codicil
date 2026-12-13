@@ -103,9 +103,10 @@ def rig(tmp):
     return f, Controller(f)
 
 
-def add(c, tid, question, acceptance="true", deps=None):
+def add(c, tid, question, acceptance="true", deps=None, files=None):
     c.add_ticket(f"add-{tid}", tid, title=f"t{tid}", role="implementer",
-                 question=question, acceptance=acceptance, files=["x.txt"],
+                 question=question, acceptance=acceptance,
+                 files=files or ["x.txt"],
                  deps=deps or [], actor=MAINT)
 
 
@@ -364,6 +365,35 @@ def t_late_blocker_cycle_refused(tmp):
     assert "TC" in c.state().tickets
 
 
+def t_amended_dep_cycle_refused(tmp):
+    # Both dep-write paths the planner and maintainer use must run the same
+    # acyclic check: amend_ticket(deps=...) and propose(amends=[{deps}]).
+    # Repro: TA blocks on TB (stored blocker edge TA -> TB); amending TB to
+    # depend on TA closes TB -> TA -> TB.
+    f, c = rig(tmp)
+    add(c, "TA", "work A", files=["ta.txt"])
+    add(c, "TB", "work B", files=["tb.txt"])
+    c.ticket_qualify("q-TA", "TA", by="arch", outcome="blocked_dependency",
+                     reason="waiting on B", blocked_by=["TB"], actor=ARCH)
+    try:
+        c.amend_ticket("am-TB", "TB", deps=["TA"], actor=MAINT)
+        raise AssertionError("direct amend closed the blocker cycle")
+    except Rejection as e:
+        assert "cycle" in str(e), e
+    try:
+        c.propose("p-cycle", adds=[], amends=[{"id": "TB", "deps": ["TA"]}],
+                  actor=MAINT)
+        raise AssertionError("proposal amend closed the blocker cycle")
+    except Rejection as e:
+        assert "cycle" in str(e), e
+    st = c.state()
+    assert st.get("TB").deps == [], "the refused amendments must not stick"
+    # the same amend WITHOUT closing a cycle still works
+    add(c, "TC", "work C")
+    c.amend_ticket("am-TC", "TC", deps=["TB"], actor=MAINT)
+    assert c.state().get("TC").deps == ["TB"]
+
+
 def main():
     tests = [
         ("#247 same digest: rejected revision resubmit still refused",
@@ -384,6 +414,8 @@ def main():
          t_mutual_blockers_refused),
         ("#244 add closing a blocker cycle is refused",
          t_late_blocker_cycle_refused),
+        ("#244 amended deps run the acyclic check (direct and propose)",
+         t_amended_dep_cycle_refused),
     ]
     print("[invalidation-loops-247-244]")
     for name, fn in tests:

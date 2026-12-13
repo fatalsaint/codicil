@@ -1829,7 +1829,14 @@ class Controller:
                 if not contract["workload"] or not contract["resources"]:
                     raise Rejection("a validation ticket needs a workload and a resource")
             dep_ids = ([str(d) for d in deps] if deps is not None else list(t.deps))
-            eligibility.check_deps(state, dep_ids)   # existence; cycles rechecked at claim
+            eligibility.check_deps(state, dep_ids)
+            if deps is not None:
+                # #244: an amended dep can close a cycle through a stored
+                # qualification blocker (A blocked-by B; amend B deps [A]).
+                # The override below drops tid's own stored edges, so carry
+                # its surviving blockers along.
+                self._check_plan_acyclic(state, {str(tid): dep_ids + [
+                    str(b) for b in (t.qualification or {}).get("blockers") or []]})
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
             payload = {"contract": contract, "contract_digest": digest,
                        "contract_rev": t.contract_rev + 1, "by": actor.get("id", ""),
@@ -1934,6 +1941,14 @@ class Controller:
                 dep_ids = ([str(d) for d in m["deps"]] if m.get("deps") is not None
                            else list(t.deps))
                 eligibility.check_deps(state, dep_ids)
+                if m.get("deps") is not None:
+                    # #244: amended deps are candidate edges too - without
+                    # this the acyclic check below only saw the adds, and
+                    # "amend B deps [A]" closed cycles through stored
+                    # blockers. Surviving blockers ride along (the override
+                    # in _check_plan_acyclic drops the ticket's old edges).
+                    new_deps[str(t.id)] = dep_ids + [
+                        str(b) for b in (t.qualification or {}).get("blockers") or []]
                 conflict = planning.write_conflict(state, new_files, exclude=t.id)
                 if conflict:
                     raise Rejection(f"proposal amend of {t.id} write-conflicts with open "
