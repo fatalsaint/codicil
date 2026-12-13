@@ -195,6 +195,10 @@ class Controller:
                 raise Rejection(f"ticket {tid} already exists")
             dep_ids = [str(d) for d in deps]
             eligibility.check_deps(state, dep_ids)
+            # #244: a recorded blocker may have named a ticket that did not
+            # exist yet ("needs X to EXIST"). Creating X is where a cycle
+            # through that stored blocker becomes real, so recheck here.
+            self._check_plan_acyclic(state, {str(tid): dep_ids})
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
             payload = {"contract": contract, "deps": dep_ids,
                        "priority": priority_value,
@@ -2143,8 +2147,13 @@ class Controller:
 
     def _check_plan_acyclic(self, state: model.State, new_deps: dict) -> None:
         """DFS over existing tickets plus the proposed tickets' deps; refuse a
-        proposal that introduces a dependency cycle (including among new ones)."""
-        graph = {tid: [str(d) for d in t.deps] for tid, t in state.tickets.items()}
+        proposal that introduces a dependency cycle (including among new ones).
+        A recorded qualification's named blockers act as wait-for edges too:
+        they gate re-qualification exactly like deps, so a cycle through them
+        is the same deadlock. Unknown ids stay terminal."""
+        graph = {tid: [str(d) for d in t.deps] + [
+                     str(b) for b in (getattr(t, "qualification", None) or {}).get("blockers") or []]
+                 for tid, t in state.tickets.items()}
         graph.update({str(k): [str(d) for d in v] for k, v in new_deps.items()})
         seen: set[str] = set()
         stack: set[str] = set()

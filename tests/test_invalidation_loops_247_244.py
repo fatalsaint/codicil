@@ -321,6 +321,49 @@ def t_cycle_refused(tmp):
         assert "cycle" in str(e), e
 
 
+def t_mutual_blockers_refused(tmp):
+    # Both tickets EXIST; the graph must include each ticket's stored
+    # qualification blockers, not just declared deps, or A -> B -> A slips
+    # through record time and parks both at the claim-time cycle guard.
+    f, c = rig(tmp)
+    add(c, "TA", "work A")
+    add(c, "TB", "work B")
+    c.ticket_qualify("q-TA", "TA", by="arch", outcome="blocked_dependency",
+                     reason="waiting on B", blocked_by=["TB"], actor=ARCH)
+    try:
+        c.ticket_qualify("q-TB", "TB", by="arch", outcome="blocked_dependency",
+                         reason="waiting on A", blocked_by=["TA"], actor=ARCH)
+        raise AssertionError("A <-> B mutual blockers accepted - neither can "
+                             "ever re-qualify")
+    except Rejection as e:
+        assert "cycle" in str(e), e
+    st = c.state()
+    assert (st.get("TA").qualification or {}).get("blockers") == ["TB"]
+    assert (st.get("TB").qualification or {}).get("blockers") in (None, []), \
+        "the refused qualification must not have stored a blocker"
+
+
+def t_late_blocker_cycle_refused(tmp):
+    # A blocks on an id that does not exist yet (legitimate: "needs X to
+    # EXIST"). When X is later added as a ticket that depends on A, the cycle
+    # becomes real - the add must be refused, not silently parked forever.
+    f, c = rig(tmp)
+    add(c, "TA", "work A")
+    c.ticket_qualify("q-TA", "TA", by="arch", outcome="blocked_dependency",
+                     reason="needs the platform ticket to exist first",
+                     blocked_by=["TP"], actor=ARCH)   # TP unknown: allowed
+    try:
+        add(c, "TP", "the platform work", deps=["TA"])
+        raise AssertionError("adding TP -> TA -> TP cycle accepted")
+    except Rejection as e:
+        assert "cycle" in str(e), e
+    st = c.state()
+    assert "TP" not in st.tickets, "the refused add must not create the ticket"
+    # an add that does NOT close the cycle stays allowed
+    add(c, "TC", "unrelated work", deps=["TA"])
+    assert "TC" in c.state().tickets
+
+
 def main():
     tests = [
         ("#247 same digest: rejected revision resubmit still refused",
@@ -337,6 +380,10 @@ def main():
          t_blockers_preserve_declared_deps),
         ("#244 dependency cycles refused at record time",
          t_cycle_refused),
+        ("#244 mutual blockers refused (blockers are graph edges)",
+         t_mutual_blockers_refused),
+        ("#244 add closing a blocker cycle is refused",
+         t_late_blocker_cycle_refused),
     ]
     print("[invalidation-loops-247-244]")
     for name, fn in tests:
