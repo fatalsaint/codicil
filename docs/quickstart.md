@@ -25,6 +25,9 @@ Add `.codic/` to your project's `.gitignore`. `codic init` creates starter files
 
 Open `.codic/capacity.toml` and adapt the commented example. Set the model route and launcher for the implementer, reviewer, and approver. The names in `[roles.*].models` refer to entries in `[models.*]`. Each real model needs an `agent_model` value that its coding agent accepts. Configure an integrator if you're using objective acceptance gates.
 
+If a role model is missing its model route or launcher, Codicil refuses to
+start with the Herdr backend rather than substituting a simulated agent.
+
 Keep the first run small. Set `[integration].branch` to your project's target branch and set `gates` to a command that's already green on that branch. Codicil runs integration gates on the proposed merged tree. Choose models you can use within your budget. Metered models need explicit spending authority; see the [configuration reference](configuration.md).
 
 Start a dedicated Herdr server in another terminal:

@@ -45,10 +45,11 @@ launchers.
 
 #### `[roles.<name>]`
 
-Recognized roles: `implementer`, `reviewer`, `approver`, `integrator`
-(temporary acceptance reviewer), `architect` (optional; opportunistic ticket
-scoping, described under step 2). The planner reuses the `planner`/`architect`/
-`implementer` model configuration.
+Configure roles for implementation, review, approval, and integration under
+`implementer`, `reviewer`, `approver`, and `integrator`. The optional `architect`
+role helps scope tickets before implementation. See the
+[operator reference](../codicil-v2/OPERATIONS.md#ticket-lifecycle) for details.
+The planner uses the `planner`, `architect`, or `implementer` model configuration.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
