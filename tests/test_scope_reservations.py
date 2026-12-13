@@ -124,9 +124,21 @@ def t_conflict_names_blocking_ticket(tmp):
     f, c = ctl(tmp)
     add(c, "A", ["src/a.py"])
     add(c, "B", ["src/b.py"])
+    add(c, "C", ["src/c.py"])
     epoch = claim(c, "A")
-    reject(lambda: req(c, "A", epoch, addp=["src/b.py"]), "ticket B")
-    t = c.state().get("A")
+    # #259: B is only PROPOSED - a declared path is not an active
+    # reservation, so A's request for it is granted, not refused. What
+    # blocks B now is A's ACTIVE hold, and that refusal names the holder
+    # at claim time (claim arbitration).
+    req(c, "A", epoch, addp=["src/b.py"])
+    assert "src/b.py" in c.state().get("A").res_paths
+    reject(lambda: c.claim("cl-B", "B", worker="w-B", actor=IMPL),
+           "ticket A")
+    # the naming refusal still guards ACTIVE ownership on the request
+    # path, and a refused request leaves nothing granted.
+    c_epoch = claim(c, "C")
+    reject(lambda: req(c, "C", c_epoch, addp=["src/a.py"]), "ticket A")
+    t = c.state().get("C")
     assert t.status == "implementing" and t.repairs == 0, t.projection()
     assert t.res_paths == [], "refused request must leave nothing granted"
 

@@ -147,7 +147,7 @@ def t_claim_requires_qualification(tmp):
 
 def t_qualified_and_self_sufficient_admit(tmp):
     f, c, r = rig(tmp)
-    add(c, "A"); add(c, "B")
+    add(c, "A"); add(c, "B", files=["src/B.py"])  # #259: distinct scopes
     qualify(c, "A", "qualified", source_revision=head(f))
     qualify(c, "B", "self_sufficient")
     c.claim("cl-A", "A", worker="w-A", actor=IMPL, session="s-a")
@@ -251,14 +251,23 @@ def t_requalify_blocked_reservation(tmp):
     f, c, r = rig(tmp)
     add(c, "A", files=["src/A.py"])
     add(c, "B", files=["src/A.py"])
-    qualify(c, "A", "blocked_reservation", reason="src/A.py held by B")
+    # #259: only an ACTIVE hold blocks the recheck. B must actually claim
+    # for src/A.py to be a reservation; a proposed declaration alone no
+    # longer parks A (that was the five-ticket deadlock).
+    qualify(c, "B", "self_sufficient")
+    c.claim("cl-B", "B", worker="w-B", actor=IMPL, session="s-b")
+    qualify(c, "A", "blocked_reservation", reason="src/A.py held by active B")
     st = c.state()
     assert not qual_requalify(st, st.get("A")), \
         "conflict still present: no requalification"
-    c.cancel("cx-B", "B", reason="superseded", actor=MAINT)
+    c.attempt_fail("af-B", "B", worker="w-B",
+                   lease_epoch=c.state().get("B").lease_epoch,
+                   reason="infra", actor=IMPL)   # requeued: hold released
     st = c.state()
     assert qual_requalify(st, st.get("A")), \
         "conflict gone: the architect must look again"
+    c.cancel("cx-B", "B", reason="superseded", actor=MAINT)
+    assert qual_requalify(c.state(), c.state().get("A"))
 
 
 def t_requalify_blocked_dependency(tmp):

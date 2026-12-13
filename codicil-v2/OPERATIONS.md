@@ -268,6 +268,25 @@ bound to the revision they verified, and a suite that ran before later
 edits moved the tree is visibly not-bound rather than silently
 presented as current.
 
+**2026-12-13 (#259): declared scope is not a held reservation.** Five
+proposed tickets declaring one shared manifest each counted the other
+four declared contracts as reservations, so the `blocked_reservation`
+recheck could never clear and the first claim was unreachable (fleet
+M1, T18/T19/T21/T23/T28). Reservation semantics are now status-bound:
+only ACTIVE tickets hold a write scope - implementing plus the
+review/approval/merge states - and unclaimed proposed contracts hold
+nothing until claim. The recheck, dynamic scope requests, and
+`codic scope show --check` all evaluate ACTIVE holds; a path merely
+declared by unclaimed peers reports as a claim race the first claim
+wins. Claim itself arbitrates atomically: a claim overlapping an active
+hold is refused with the holder named, and the dispatch stage shows the
+same block instead of spending a claim each tick. Ownership still
+survives correction turns and review rounds (the ticket stays in the
+active states), and blocked work is reconsidered automatically when the
+holder completes. Operators: nothing to do - tickets parked with
+`blocked_reservation` on declared-only overlaps requalify on the next
+tick after deploy.
+
 Device work runs on the lane (#210): a ticket that needs the device
 declares it on the contract - `--resource gpu0` or `--requires-device`
 (the flag resolves to `[harness] device_resource` at claim) - and the
