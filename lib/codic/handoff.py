@@ -63,9 +63,13 @@ def ensure_key(f) -> bytes:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         raw = secrets.token_hex(32)
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(raw + "\n")
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass     # first-use race: whoever won owns the canonical key
+        else:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(raw + "\n")
     return bytes.fromhex(path.read_text().strip())
 
 

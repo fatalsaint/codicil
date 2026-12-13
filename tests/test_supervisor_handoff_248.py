@@ -419,6 +419,17 @@ def t_serve_read_only(tmp):
         for bad in ({"cmd": "claim", "id": "A"}, {"cmd": "drain"}, {}):
             rep = _serve_request(sock, bad)
             assert not rep["ok"] and "read-only" in rep["error"], rep
+        # M2: a peer that connects and sends nothing must not starve the
+        # surface - the loop times it out and keeps answering
+        stall = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stall.settimeout(5)
+        stall.connect(str(sock))
+        t0 = time.time()
+        rep = _serve_request(sock, {"cmd": "ping"})
+        assert rep["ok"] and rep["pong"], rep
+        assert time.time() - t0 < 9.0, \
+            f"silent peer delayed the surface {time.time() - t0:.1f}s"
+        stall.close()
         assert {q.name: hashlib.sha256(q.read_bytes()).hexdigest()
                 for q in sorted(jdir.iterdir())} == before, \
             "journal changed while a query server was running"
@@ -426,9 +437,52 @@ def t_serve_read_only(tmp):
         p.terminate()
         p.wait(timeout=10)
     assert not sock.exists(), "stale socket left behind"
+    # B1: a wrong or empty --codic root must NEVER answer admit. The socket
+    # dispatch shares the CLI's fail-closed guards; a missing journal is an
+    # error, not an all-free ledger.
+    from codic.cli import serve_respond
+    bogus = Codic(tmp / "nowhere" / ".codic")
+    rep = serve_respond(bogus, {"cmd": "admission", "resource": "gpu0"}, None)
+    assert not rep["ok"] and ("admission-unknown" in rep["error"]
+                              or "no journal" in rep["error"]), rep
+    rep = serve_respond(bogus, {"cmd": "resources"}, None)
+    assert not rep["ok"] and "no journal" in rep["error"], rep
+    rep = serve_respond(bogus, {"cmd": "ticket", "id": "A"}, None)
+    assert not rep["ok"] and "no journal" in rep["error"], rep
+    # ping still answers (liveness probe, reads no state)
+    assert serve_respond(bogus, {"cmd": "ping"}, None)["ok"]
 
 
 # -- 7: supervisor env reaches ordinary AND window hook processes ---------------
+
+def t_acceptance_window_gets_handoff(tmp):
+    # the acceptance-run window is the fleet's main device consumer: its
+    # pre-exec hooks (and workload) must run with the signed handoff for
+    # the acceptance ticket, at the ticket's current epoch - the same
+    # ${CODIC_EPOCH:-0} failure the issue opens with hits THIS path first.
+    f, c, r, ag = rig(tmp)
+    c.add_ticket("add-A", "A", title="tA", role="implementer",
+                 question="Q?", acceptance="ok", files=["A.py"], deps=[],
+                 actor=MAINT, resources=["gpu0"])
+    c.claim("cl-A", "A", worker="w-a", actor=IMPL, session="acc-A")
+    epoch = c.state().get("A").lease_epoch
+    intent = {"kind": "acceptance-run", "ticket": "A", "session": "acc-A",
+              "env": {"script": "/bin/true", "plan": "p", "timeout": 30}}
+    assert r._launch_acceptance_window(c.state().get("A"), intent, "acc-A"), \
+        "window not launched"
+    for _ in range(200):
+        if (tmp / "pre_exec.done").exists():
+            break
+        time.sleep(0.05)
+    assert (tmp / "handoff.b64").exists(), \
+        "acceptance window hooks ran with no handoff env"
+    assert read(tmp, "ticket") == "A" and read(tmp, "epoch") == str(epoch), \
+        (read(tmp, "ticket"), read(tmp, "epoch"), epoch)
+    p = cli(f, "handoff", "verify", read(tmp, "handoff.b64"),
+            "--sig", read(tmp, "handoff.sig"), expect=0)
+    rep = json.loads(p.stdout)
+    assert rep["ok"] and rep["handoff"]["resource"] == "gpu0", rep
+
 
 def t_supervisor_env_reaches_hooks(tmp):
     sup = Supervisor(tmp / "sup")
@@ -486,6 +540,8 @@ def main():
          t_admission_fails_closed),
         ("#248 serve socket is read-only, attributed, journal-untouched",
          t_serve_read_only),
+        ("#248 acceptance window runs hooks with a signed handoff",
+         t_acceptance_window_gets_handoff),
         ("#248 supervisor env reaches ordinary and window hook processes",
          t_supervisor_env_reaches_hooks),
         ("#248 handoff key is state-local, 0600, stable, never exported",

@@ -37,10 +37,11 @@ NoNewPrivileges=true
 PrivateTmp=true
 
 # Socket group: workers get membership in this group and nothing else.
-# (systemd cannot chgrp AF_UNIX sockets created by the process; the CLI
-# chmods 0660 - set the file's group with a tmpfiles/ACL entry instead,
-# e.g.: setfacl -m g:codic-q:rw %t/codicil-%i.sock via an ExecStartPost
-# hook if group membership per user is not enough.)
+# A process-created AF_UNIX socket carries the creator's primary group,
+# so grant the workers group explicitly - replace codic-q with the real
+# group name at deploy time (the unit fails closed if setfacl is absent,
+# leaving the socket 0660 group-only as a fallback):
+ExecStartPost=/usr/bin/setfacl -m g:codic-q:rw %t/codicil-%i.sock
 
 [Install]
 WantedBy=default.target

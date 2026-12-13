@@ -640,9 +640,20 @@ sys.exit(0 if ok else 1)
         workload = (f"{shlex.quote(sys.executable)} {shlex.quote(env['script'])} "
                     f"{shlex.quote(env['plan'])}")
         timeout = int(env.get("timeout") or 300)
+        # #248: the acceptance window is the fleet's main device consumer;
+        # its hooks and workload run with a signed handoff for the
+        # acceptance ticket. The payload names ONE resource: the device
+        # lane when the window holds it, else the first resource.
+        henv: dict[str, str] = {}
+        if resources:
+            dev = self.c.capacity.device_resource
+            named = dev if dev in resources else sorted(resources)[0]
+            henv = handoff_mod.env_for(handoff_mod.ensure_key(self.c.f),
+                                       self.c.state(), ticket=t.id,
+                                       resource=named)
         self.sup.launch_window(session, pre=pre, workload=workload,
                                restore=restore, health=health,
-                               timeout=timeout)
+                               timeout=timeout, env=henv)
         return True
 
     def _launch_acceptance_agent(self, t, intent: dict, by_session: dict) -> bool:
@@ -2707,11 +2718,12 @@ sys.exit(0 if ok else 1)
                                        actor=RES)
                     # #248: the window's hooks AND workload run with a
                     # signed handoff for the owning ticket - epoch and
-                    # quarantine straight from the journal state above.
+                    # quarantine re-read NOW, after the acquire, so no
+                    # drain/fence committed mid-tick is mis-recorded.
                     henv: dict[str, str] = {}
                     if intent.get("ticket"):
                         henv = handoff_mod.env_for(
-                            handoff_mod.ensure_key(c.f), state,
+                            handoff_mod.ensure_key(c.f), c.state(),
                             ticket=intent.get("ticket"), resource=name)
                     self.sup.launch_window(
                         window, pre=hooks.get("pre_exec") or [],
@@ -2738,9 +2750,10 @@ sys.exit(0 if ok else 1)
                                    session=sup, deadline=deadline, actor=RES)
                 # #248: pre-exec hooks run with a signed handoff naming the
                 # holder ticket, its current lease epoch, and the live
-                # quarantine/drain state - no mirror, no epoch-0 default.
+                # quarantine/drain state - re-read AFTER the acquire, so
+                # mid-tick drift cannot mis-issue. No mirror, no epoch-0.
                 henv = handoff_mod.env_for(
-                    handoff_mod.ensure_key(c.f), state,
+                    handoff_mod.ensure_key(c.f), c.state(),
                     ticket=e["holders"][sess], resource=name)
                 self.sup.launch(sup, hooks,
                                 timeout=cap.resource_recovery_deadline(name),

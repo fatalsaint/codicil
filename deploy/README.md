@@ -14,7 +14,13 @@ and workers get a query path that reports state but cannot change it.
 | `.codic/` config (capacity/policy/laws) | controller user | 0640 group `codic-q` | read via group |
 | `.codic/state/events/` (journal) | controller user | 0700/0600 | no access |
 | `.codic/state/handoff.key` | controller user | 0600 | no access |
-| query socket (`codic serve`) | controller user | 0660 group `codic-q` | connect only |
+| query socket (`codic serve`) | controller user | 0660 + ACL | connect only |
+
+`codic init`/`ensure()` creates state at default modes; provisioning
+applies the table (`chown -R codic:codic-q .codic && chmod 700
+.codic/state && chmod 600 .codic/state/handoff.key .codic/state/events/*`
+on first deploy, systemd `UMask=0027` for new files). The socket's group
+ACL is set by the unit's `ExecStartPost` setfacl.
 
 Workers keep their own identities; they never need journal access. Every
 fleet script that currently shells into `.codic` state to answer
