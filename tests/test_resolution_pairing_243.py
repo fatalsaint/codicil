@@ -140,16 +140,17 @@ def to_conflict(f, c, tid="T24", *, mechanical=False):
     the #243 probe can honestly call whitespace-only."""
     base = git(f.repo, "rev-parse", "HEAD").stdout.strip()
     git(f.repo, "checkout", "-q", "-B", f"impl-{tid}", base)
-    if mechanical:
-        (f.repo / "same.txt").write_text("L1\nL2-impl\n")
-    else:
-        (f.repo / "same.txt").write_text("BASE\nIMPL\n")
+    # mechanical=True: the target's accepted change is whitespace-only on
+    # the same line the implementation rewrites, so keeping the
+    # implementation side preserves the target's content line-for-line
+    # (normalized) without changing implementation semantics
+    (f.repo / "same.txt").write_text("BASE\nIMPL\n")
     git(f.repo, "add", "-A")
     git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "impl")
     impl = git(f.repo, "rev-parse", "HEAD").stdout.strip()
     git(f.repo, "checkout", "-q", "-B", "main", base)
     if mechanical:
-        (f.repo / "same.txt").write_text("L1\nL2  \n")
+        (f.repo / "same.txt").write_text("BASE\nIMPL \n")
     else:
         (f.repo / "same.txt").write_text("BASE\nTARGET\n")
     git(f.repo, "add", "-A")
@@ -176,7 +177,7 @@ def resolve(f, recdir, impl, *, mechanical=False):
     git(rec, "checkout", "-q", "main")
     git(rec, "merge", impl, check_rc=False)          # conflicts on purpose
     if mechanical:
-        (rec / "same.txt").write_text("L1\nL2-impl  \n")
+        (rec / "same.txt").write_text("BASE\nIMPL\n")
     else:
         (rec / "same.txt").write_text("BASE\nTARGET\nIMPL\n")
     git(rec, "add", "-A")
@@ -257,10 +258,38 @@ def t_mechanical_delta_carries_verdict(tmp):
                              "commit with no review of it")
     except Rejection as e:
         assert "carried review" in str(e), e
+    # T17 shape, mechanical edition: the delta author's family may not
+    # bless its own resolution even though no fresh review is required
+    try:
+        c.approve("ap-sol", "T24", approver="a-sol", decision="accept",
+                  findings=[], review_of=impl, model_id="g", actor=APP)
+        raise AssertionError("sol-family approver blessed a sol-authored "
+                             "resolution - the T17 shape survived")
+    except Rejection as e:
+        assert "delta author" in str(e), e
+    # the runner's authoritative approve template must carry the SAME
+    # binding the carve-out demands, or the approver is in a refusal loop
+    from codic.backend import MockBackend
+    from codic.runner import Runner
+    r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root),
+               max_workers=2, bin_path=BIN)
+    cmd = r._submission_command("approve", c.state().get("T24"),
+                                name="a-pane", epoch=1, env={"model": "a"})
+    assert f"--commit {impl} " in cmd, cmd
+    assert "--commit " + res[:12] not in cmd, cmd
+    brief = agent_worker.approve_prompt(
+        "T24", c.state().get("T24").projection(), res, "diff", "laws",
+        submit_cmd=cmd)
+    assert "# Carried review (#243)" in brief, brief[:300]
     c.approve("ap-res", "T24", approver="a1", decision="accept", findings=[],
               review_of=impl, model_id="a", actor=APP)
     assert c.state().get("T24").status == "merge_ready", \
         "carried verdict must let the approval through"
+    # the carried verdict must also get the ticket THROUGH merge (the
+    # reviewed-revision recheck in merge_start must not deadlock it)
+    c.merge_start("ms-24", "T24", actor=MAINT)
+    assert c.state().get("T24").status == "merging", \
+        "mechanical carry-forward deadlocked at merge_start"
 
 
 # -- (d) dispatch-time exclusion + prompt provenance -------------------------
@@ -327,6 +356,43 @@ def t_mechanical_probe(tmp):
     other = git(repo, "rev-parse", "HEAD").stdout.strip()
     assert worktree.delta_is_mechanical(repo, impl, other), \
         "restricted-to-impl-paths comparison must hold"
+    # target-content preservation (#243 review): a keep-my-side resolution
+    # that drops the target's carried line is SUBSTANTIVE, never mechanical
+    git(repo, "reset", "-q", "--hard", impl)
+    (repo / "f1.txt").write_text("a\nb\nDROPPED\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "tgt-drop")
+    tgt_drop = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "reset", "-q", "--hard", impl)
+    (repo / "f2.txt").write_text("x\nres\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "res")
+    res_c = git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert not worktree.delta_is_mechanical(repo, impl, res_c,
+                                            target=tgt_drop,
+                                            conflict_paths=["f1.txt"]), \
+        "dropping the target's accepted content must read substantive"
+    git(repo, "reset", "-q", "--hard", impl)
+    (repo / "f1.txt").write_text("a\nb\nimpl \n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "tgt-ws")
+    tgt_ws = git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert worktree.delta_is_mechanical(repo, impl, res_c, target=tgt_ws,
+                                        conflict_paths=["f1.txt"]), \
+        "whitespace-equivalent target content is preserved"
+    # non-ASCII paths (#243 review): git-quoted pathspecs silently matched
+    # nothing and made EVERY unicode-path delta read mechanical
+    git(repo, "reset", "-q", "--hard", impl)
+    (repo / "日本語.txt").write_text("元\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "uni-impl")
+    uni_impl = git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "日本語.txt").write_text("完全に新しい\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "uni-res")
+    uni_res = git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert not worktree.delta_is_mechanical(repo, uni_impl, uni_res), \
+        "unicode impl path must not silently compare an empty selection"
 
 
 def main():

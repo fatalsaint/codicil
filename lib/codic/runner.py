@@ -1019,14 +1019,14 @@ sys.exit(0 if ok else 1)
 
     def _delta_family(self, t) -> str:
         """#243: the DELTA author's family when the project's pairing policy
-        covers integration deltas and the recorded resolution delta is
-        substantive; '' otherwise (knob off, mechanical delta, or no
-        recorded authorship)."""
+        covers integration deltas and a resolution recorded an authoring
+        model; '' otherwise (knob off or no recorded authorship). Applies to
+        mechanical deltas too: they keep the prior verdict, but their author
+        may not review or bless them."""
         if not self.c.policy.pairing_covers_deltas:
             return ""
         integ = t.integration or {}
-        if (integ.get("resolved") and integ.get("substantive")
-                and integ.get("delta_family")):
+        if integ.get("resolved") and integ.get("delta_family"):
             return str(integ["delta_family"])
         return ""
 
@@ -2507,6 +2507,15 @@ sys.exit(0 if ok else 1)
                         f"{fam!r}")
             if kind == "approve" and fam and (t.review or {}).get("family") == fam:
                 return f"model {model_id!r} shares the reviewer family {fam!r}"
+        # #243: a pane pinned before the resolution may share the DELTA
+        # author's family; retire it early instead of letting every verdict
+        # bounce off the submit-time independence check.
+        _fam = cap.family(model_id) if self.c.policy.pairing_covers_deltas else ""
+        _integ = t.integration or {}
+        if (_fam and _integ.get("resolved")
+                and _fam == _integ.get("delta_family")):
+            return (f"model {model_id!r} shares the integration delta author "
+                    f"family {_fam!r}")
         return ""
 
     def _decided_index(self, kind: str) -> dict:
@@ -2613,8 +2622,15 @@ sys.exit(0 if ok else 1)
                     f"--finding \"<your findings>\" "
                     f"--op verdict-{tid}-{commit[:8]}{evs}")
         if kind == "approve":
+            # #243: over a mechanical carry-forward the controller demands
+            # the approval bind the CARRIED review revision, not the
+            # resolution tree; a template pinned to t.commit would put the
+            # approver in a deterministic refusal loop.
+            bind = commit
+            if self.c._mech_carried(t):
+                bind = str((t.review or {}).get("commit") or commit)
             return (f"{py} {binp} --codic {root} approve {tid} accept|reject "
-                    f"--approver {name} --commit {commit} "
+                    f"--approver {name} --commit {bind} "
                     f"--model {env.get('model', '')} "
                     f"--finding \"<your findings>\" "
                     f"--op approve-{tid}-{commit[:8]}{evs}")

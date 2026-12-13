@@ -124,23 +124,53 @@ def recover_path(repo: Path, tag: str) -> Path:
             / _re.sub(r"[^A-Za-z0-9_.-]", "-", str(tag))[:120])
 
 
-def delta_is_mechanical(repo, impl: str, resolution: str) -> bool:
-    """#243: provably-unchanged implementation semantics: the diff between
-    the accepted implementation and the resolution, restricted to the paths
-    the implementation itself touched, is empty under whitespace-insensitive
-    comparison. Anything else - including target-side content the resolver
-    integrated inside a conflicted region - reads SUBSTANTIVE (conservative).
-    Unknown objects raise; the caller treats errors as substantive."""
+def delta_is_mechanical(repo, impl: str, resolution: str, *, target: str = "",
+                        conflict_paths=()) -> bool:
+    """#243: provably-unchanged implementation semantics. BOTH must hold:
+    (a) the diff between the accepted implementation and the resolution,
+    restricted to the paths the implementation itself touched, is empty
+    under whitespace-insensitive comparison; (b) when the integration target
+    and conflict paths are given, every content line the target carried in
+    each conflicted file still exists in the resolution (whitespace-
+    normalized multiset). Without (b) a "keep only my side" resolution could
+    silently revert another ticket's merged work while reading mechanical.
+    Anything else - target-side content dropped or integrated inside a
+    conflicted region, deleted/binary files, any git failure - reads
+    SUBSTANTIVE (conservative). Unknown objects raise; callers treat errors
+    as substantive."""
     repo = Path(repo)
-    touched = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r",
-                   impl).stdout.split("\n")
-    touched = [p for p in touched if p.strip()]
-    if not touched:
-        return True
+    touched = subprocess.run(
+        ["git", "-C", str(repo), "diff-tree", "-z", "--no-commit-id",
+         "--name-only", "-r", impl],
+        capture_output=True, text=True, timeout=60)
+    if touched.returncode != 0:   # unknown object or bad repo: substantive
+        raise RuntimeError(f"diff-tree {impl}: {touched.stderr.strip()}")
+    paths = [p for p in touched.stdout.split("\0") if p]
+    if not paths:
+        raise RuntimeError(f"implementation {impl} touches no paths")
     probe = _git(repo, "diff", "-w", "--ignore-blank-lines",
                  "--ignore-cr-at-eol", "--quiet", impl, resolution,
-                 "--", *touched)
-    return probe.returncode == 0
+                 "--", *paths)
+    if probe.returncode != 0:
+        return False
+    if target:
+        from collections import Counter
+        for path in conflict_paths:
+            path = str(path)
+            tgt = _git(repo, "show", f"{target}:{path}")
+            res = _git(repo, "show", f"{resolution}:{path}")
+            if tgt.returncode != 0 or res.returncode != 0:
+                return False          # dropped or deleted: substantive
+            try:
+                t_lines = Counter(l.strip() for l in
+                                  tgt.stdout.split("\n") if l.strip())
+                r_lines = Counter(l.strip() for l in
+                                  res.stdout.split("\n") if l.strip())
+            except Exception:  # noqa: BLE001 - binary/undecodable
+                return False
+            if any(r_lines[line] < n for line, n in t_lines.items()):
+                return False          # target content lost: substantive
+    return True
 
 
 def ensure_recovery(repo: Path, tag: str, base: str, impl: str) -> bool:

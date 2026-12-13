@@ -1262,8 +1262,12 @@ class Controller:
             # own delta (fleet T17: d5fca7 reviewed and approved by the same
             # model that authored the resolution).
             integ = t.integration or {}
+            # #243: the delta author is a party for ANY recorded delta -
+            # mechanical too. Mechanical carry keeps the prior verdict (no
+            # re-review), but the ruling's incident was an APPROVAL from the
+            # delta author's family: self-blessing is refused either way.
             if (self.policy.pairing_covers_deltas and integ.get("resolved")
-                    and integ.get("substantive") and integ.get("delta_family")):
+                    and integ.get("delta_family")):
                 targets.append(("delta author",
                                 integ.get("delta_model"),
                                 integ.get("delta_family")))
@@ -1368,11 +1372,7 @@ class Controller:
             # resolution tree, so the staleness checks below would deadlock
             # the carry-forward the maintainer ruling demands. The contract
             # check stays unconditional either way.
-            mech_carried = (t.integration.get("resolved")
-                            and t.integration.get("substantive") is False
-                            and t.review.get("commit")
-                            == t.integration.get("impl_commit"))
-            if not mech_carried:
+            if not self._mech_carried(t):
                 if review_of != t.commit:
                     raise Rejection(f"approval bound to {review_of!r} but current commit is "
                                     f"{t.commit!r}")
@@ -1410,6 +1410,19 @@ class Controller:
             return payload, result
         return self._transact(op_id, "ticket.approve", str(tid), actor, build)
 
+    @staticmethod
+    def _mech_carried(t) -> bool:
+        """#243: the ticket holds a carried-forward accepted review over a
+        MECHANICAL integration delta: the reducer recorded resolved +
+        substantive False and the review still binds the implementation
+        commit the delta was proven whitespace-equivalent to. Narrow by
+        construction - any substantive delta or fresh review clears it."""
+        integ = t.integration or {}
+        return bool(integ.get("resolved")
+                    and integ.get("substantive") is False
+                    and t.review.get("commit")
+                    == integ.get("impl_commit"))
+
     def merge_start(self, op_id, tid, *, actor) -> Outcome:
         """Move an approved ticket into merging after re-checking that the
         reviewed revision is still current. Merge intent is persisted by the
@@ -1418,13 +1431,18 @@ class Controller:
             t = self._need(state, tid)
             if t.status != "merge_ready":
                 raise Rejection(f"ticket {tid} is {t.status}, not merge_ready")
-            if t.review.get("commit") != t.commit:
-                raise Rejection(f"reviewed commit {t.review.get('commit')!r} no longer "
-                                f"current ({t.commit!r}); re-review before merge")
+            # #243: a mechanical delta's carried review is the accepted
+            # verdict on the implementation commit, so the reviewed-revision
+            # and evidence checks are satisfied BY THE CARRY PROOF, not by
+            # the resolution tree; the contract check stays unconditional.
+            if not self._mech_carried(t):
+                if t.review.get("commit") != t.commit:
+                    raise Rejection(f"reviewed commit {t.review.get('commit')!r} no longer "
+                                    f"current ({t.commit!r}); re-review before merge")
+                if t.review.get("evidence") != t.evidence:
+                    raise Rejection("evidence changed since approval; re-review before merge")
             if t.review.get("contract") != t.pinned_contract:
                 raise Rejection("contract changed since approval; re-review before merge")
-            if t.review.get("evidence") != t.evidence:
-                raise Rejection("evidence changed since approval; re-review before merge")
             return {}, {"ticket": str(tid), "status": "merging"}
         return self._transact(op_id, "ticket.merge_start", str(tid), actor, build)
 
@@ -1593,11 +1611,14 @@ class Controller:
             if (substantive is False and delta_fam
                     and self.policy.pairing_covers_deltas and t.review):
                 # maintainer ruling: mechanical-only integration (the accepted
-                # implementation semantics provably unchanged) does not
-                # invalidate the prior independent review; the approval still
-                # rebinds to the resolution commit.
+                # implementation semantics provably unchanged, target content
+                # preserved) does not invalidate the prior independent review;
+                # the approval rebinds to the carried review revision and the
+                # delta author's family still cannot bless it.
                 payload["review_status"] = "approval_ready"
-            return (payload, {"ticket": str(tid), "commit": sha})
+            return (payload, {"ticket": str(tid), "commit": sha,
+                              "status": payload.get("review_status",
+                                                    "review_ready")})
         return self._transact(op_id, "ticket.resolution_submit", str(tid),
                               actor, build)
 

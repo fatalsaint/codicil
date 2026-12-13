@@ -868,7 +868,8 @@ whenever `.git` is not a directory - and it can never be swept into the
 resolution commit by the resolver's `add -A`. The guarantees are
 untouched: finalization still
 refuses unresolved conflicts, validation still requires both parents, and
-the resolution still earns a fresh focused review and approval. The
+the resolution still earns a fresh focused review and approval (subject to
+the #243 mechanical carry-forward below). The
 `Local ops patch 2026-12-12` hunks in the fleet's `lib/codic/runner.py`
 are droppable after this ships.
 
@@ -882,16 +883,21 @@ authored it, mechanically satisfying a rule that never looked at the delta.
 request is to set `implementation+deltas` on rollout). Resolution
 submission now records durable
 provenance: the resolving model, its family, and whether the delta is
-SUBSTANTIVE - the diff against the already-reviewed implementation,
-restricted to the paths that implementation touched, compared
-whitespace-insensitively. With the knob on and a substantive delta, the
-delta author's family joins the parties a reviewer or approver must differ
-from, at dispatch and at verdict submission, and the focused review names
-the delta author in its brief; a delta authored by one family needs a
-reviewer from another. With a mechanically-unchanged delta the prior
-independent review carries forward (no forced re-implementation, no wasted
-review round) and only the approval rebinds to the resolution commit;
-gates still run. Projects without the knob keep the pre-#243 flow.
+SUBSTANTIVE. That call is computed from git by `codic resolve submit`
+itself, never asserted by a worker: the diff against the already-reviewed
+implementation (restricted to the paths that implementation touched,
+whitespace-insensitive) must be empty AND every content line the target
+carried in the conflicted files must survive in the resolution (whitespace-
+normalized); anything else, any git failure, and any path whose comparison
+cannot be proven reads SUBSTANTIVE. With the knob on, the delta author's
+family joins the parties a reviewer or approver must differ from - for
+substantive deltas at dispatch and at verdict submission, and for every
+delta at approval - and the focused review names the delta author in its
+brief. A mechanically-unchanged delta carries the prior independent verdict
+forward (no wasted review round); its approval binds explicitly to the
+carried review revision and still cannot come from the delta author's
+family. Gates run either way. Projects without the knob keep the pre-#243
+flow.
 
 ## Resources and validation windows
 

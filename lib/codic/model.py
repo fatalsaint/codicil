@@ -600,11 +600,16 @@ def apply(state: State, ev: Event) -> State:
         t.evidence = str(p["evidence"])
         # #243: the resolution's authorship is durable provenance: which
         # model/identity authored the delta, and whether it was substantive.
-        t.integration = {**(t.integration or {}), "resolved": True,
-                         "resolution": str(p["commit"]),
-                         "delta_model": str(p.get("model") or ""),
-                         "delta_family": str(p.get("delta_family") or ""),
-                         "substantive": bool(p.get("substantive", True))}
+        # Keys are added ONLY when the payload carries them: a pre-#243
+        # journal must replay with byte-identical integration state.
+        upd = {"resolved": True, "resolution": str(p["commit"])}
+        if "model" in p:
+            upd["delta_model"] = str(p.get("model") or "")
+        if "delta_family" in p:
+            upd["delta_family"] = str(p.get("delta_family") or "")
+        if "substantive" in p:
+            upd["substantive"] = bool(p["substantive"])
+        t.integration = {**(t.integration or {}), **upd}
         # The resolved tree is a NEW tree, so it normally re-enters review
         # for the focused delta round and the old verdict is dropped.
         # Mechanical-only deltas under [pairing] scope =

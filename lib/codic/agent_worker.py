@@ -300,13 +300,28 @@ def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
             "diff. Confirm the reviewer judged the same evidence you are "
             "reading, and that the outcome answers the acceptance question. "
             "The exit code is data: judge the outcome, not the rc.\n\n")
+    carry = ""
+    integ = t.get("integration") or {}
+    rev = t.get("review") or {}
+    if (integ.get("resolved") and integ.get("substantive") is False
+            and rev.get("commit") == integ.get("impl_commit")):
+        # #243: mechanical carry-forward: tell the approver WHY the command
+        # binds a different revision than the tree they are looking at.
+        carry = ("# Carried review (#243)\nThis resolution delta was proven "
+                 "whitespace-equivalent to the reviewed implementation "
+                 f"{str(integ.get('impl_commit', ''))[:12]}, so the accepted "
+                 "review carries forward. The authoritative command binds "
+                 f"the carried review revision {str(rev.get('commit', ''))[:12]}. "
+                 "Confirm this tree is whitespace-equivalent to that reviewed "
+                 "work and preserves the integration target's content; any "
+                 "content-level semantic change means reject.\n\n")
     return (
         f"{_skill('approver')}\n\n"
         f"# Approve ticket {tid}: {t.get('title', tid)}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Reviewed commit: {commit}\n"
         f"Review verdict: {json.dumps(t.get('review') or {})}\n\n"
-        f"{judge}"
+        f"{judge}{carry}"
         f"# Diff\n{diff[:20000]}\n{ev}\n"
         f"# Laws\n{laws}\n\n"
         "Confirm the gate to done is met. End with exactly one line: "
