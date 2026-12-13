@@ -871,6 +871,18 @@ def resolution_review_prompt(tid: str, t: dict, commit: str, diff: str,
     base = str(integ.get("base") or "")
     paths = ", ".join(str(p) for p in (integ.get("conflict_paths") or [])) \
         or "(none recorded)"
+    pairing = ""
+    if integ.get("delta_model"):
+        # #243: pairing follows the DELTA author - name them so the reviewer
+        # knows whose work they are reviewing and why same-family verdicts
+        # will be refused.
+        pairing = ("\nPairing binding (#243): this delta was authored by "
+                   f"{integ.get('delta_model')}"
+                   + (f" (family {integ['delta_family']})"
+                      if integ.get("delta_family") else "")
+                   + ". A verdict or approval from that family is refused; "
+                     "the delta - not the original implementation - is the "
+                     "reviewed work.")
     head = (
         "You are performing a FOCUSED INTEGRATION REVIEW of a conflict "
         "resolution, not a full implementation review.\n\n"
@@ -891,7 +903,8 @@ def resolution_review_prompt(tid: str, t: dict, commit: str, diff: str,
             "shell, replacing only the decision word (accept or reject) and the "
             "finding text. The command is the authoritative submission; a chat "
             "message or a file is not a verdict:\n" + submit_cmd)
-    return head + _build_review_prompt(tid, t, commit, diff, laws, evidence) + tail
+    return head + pairing + _build_review_prompt(tid, t, commit, diff, laws,
+                                                 evidence) + tail
 
 
 def recover_prompt(tid: str, t: dict, laws: str, conflicts: list, base: str,
@@ -948,7 +961,7 @@ def recover_prompt(tid: str, t: dict, laws: str, conflicts: list, base: str,
 
 
 def finalize_resolution(root, repo, binp, tid, integrator, workdir, impl,
-                        base, conflict_paths):
+                        base, conflict_paths, model=""):
     """Build the integration resolution submission after the resolver's turn
     settled: commit the reconciliation, bring the objects into the main
     repository, validate mechanically (both parents present, scope held, no
@@ -983,8 +996,12 @@ def finalize_resolution(root, repo, binp, tid, integrator, workdir, impl,
     ev = (f"integration resolution by {integrator}\n"
           f"parents: target={str(base)[:40]} accepted={str(impl)[:40]}\n"
           f"conflicts: {', '.join(str(p) for p in (conflict_paths or [])) or '(clean auto-merge)'}")
+    # #243: the resolution's model identity rides the submission; the
+    # mechanical/substantive determination is computed from git by the CLI
+    # (the owner of git), never asserted by the worker.
     rc = _cli_at(root, binp, "resolve", "submit", tid, "--integrator",
                  integrator, "--commit", sha, "--evidence", ev,
+                 "--model", str(model or ""),
                  op=f"rs-{tid}-{sha[:12]}").returncode
     return rc == 0, f"resolve submit rc={rc}", sha
 

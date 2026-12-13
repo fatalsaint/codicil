@@ -869,8 +869,29 @@ resolution commit by the resolver's `add -A`. The guarantees are
 untouched: finalization still
 refuses unresolved conflicts, validation still requires both parents, and
 the resolution still earns a fresh focused review and approval. The
-operator patch with `Local ops patch 2026-12-12` markers in
-`lib/codic/runner.py` is droppable after this ships.
+`Local ops patch 2026-12-12` hunks in the fleet's `lib/codic/runner.py`
+are droppable after this ships.
+
+**2026-12-12 (#243, maintainer ruling): review pairing follows integration
+deltas.** A conflict-resolution delta is new authored work, but pairing was
+bound only to the original implementer - the live fleet reviewed T17's
+resolution (`d5fca7`) and approved it from the SAME model family that
+authored it, mechanically satisfying a rule that never looked at the delta.
+`policy.toml` gained `[pairing] scope = "implementation" |
+"implementation+deltas"` (default `implementation`; the fleet's enforcement
+request is to set `implementation+deltas` on rollout). Resolution
+submission now records durable
+provenance: the resolving model, its family, and whether the delta is
+SUBSTANTIVE - the diff against the already-reviewed implementation,
+restricted to the paths that implementation touched, compared
+whitespace-insensitively. With the knob on and a substantive delta, the
+delta author's family joins the parties a reviewer or approver must differ
+from, at dispatch and at verdict submission, and the focused review names
+the delta author in its brief; a delta authored by one family needs a
+reviewer from another. With a mechanically-unchanged delta the prior
+independent review carries forward (no forced re-implementation, no wasted
+review round) and only the approval rebinds to the resolution commit;
+gates still run. Projects without the knob keep the pre-#243 flow.
 
 ## Resources and validation windows
 

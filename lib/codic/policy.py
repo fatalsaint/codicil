@@ -29,6 +29,11 @@ AMEND_SCOPES = ("none", "in_scope", "all")
 METERED_MODES = ("deny", "allow")
 CAP_WINDOWS = ("assignment", "ticket", "day")
 CAP_ACTIONS = ("stop", "quarantine", "refuse")
+# #243 (maintainer ruling): what review pairing must be bound to.
+# "implementation" keeps the original implementer as the only authored party;
+# "implementation+deltas" also binds substantive integration/conflict-
+# resolution deltas to the DELTA author's identity.
+PAIRING_SCOPES = ("implementation", "implementation+deltas")
 
 
 class PolicyError(Exception):
@@ -59,6 +64,8 @@ class Policy:
     # requirements, policy, controller state, protected holdouts. An agent
     # touching these requires an explicit maintainer amendment.
     protected: list = field(default_factory=list)
+    # #243: review-pairing scope ("[pairing] scope" in policy.toml).
+    pairing_scope: str = "implementation"
 
     @classmethod
     def load(cls, path: Path) -> "Policy":
@@ -79,6 +86,9 @@ class Policy:
         cap = int(budget.get("cap_claims", 0))
         if cap < 0:
             raise PolicyError("budget.cap_claims must be >= 0")
+        scope = str((raw.get("pairing") or {}).get("scope", "implementation"))
+        if scope not in PAIRING_SCOPES:
+            raise PolicyError(f"pairing.scope must be one of {PAIRING_SCOPES}")
         currency = str(budget.get("currency", "USD"))
         if currency.upper() != "USD":
             raise PolicyError("budget.currency: USD is the only supported cap currency")
@@ -134,7 +144,13 @@ class Policy:
             currency=currency.upper(),
             caps=caps,
             protected=protected,
+            pairing_scope=scope,
         )
+
+    @property
+    def pairing_covers_deltas(self) -> bool:
+        """#243: substantive integration deltas get their own pairing."""
+        return self.pairing_scope == "implementation+deltas"
 
     # -- protected write paths --------------------------------------------
     def is_protected(self, path: str) -> bool:

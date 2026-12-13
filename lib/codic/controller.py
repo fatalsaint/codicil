@@ -1256,6 +1256,17 @@ class Controller:
         targets = []
         if "implementer" in indep:
             targets.append(("implementer", t.impl_model, t.impl_family))
+            # #243 (maintainer ruling): a SUBSTANTIVE integration delta makes
+            # the DELTA author a party too. Pairing against only the original
+            # implementer let the resolver's own family bless the resolver's
+            # own delta (fleet T17: d5fca7 reviewed and approved by the same
+            # model that authored the resolution).
+            integ = t.integration or {}
+            if (self.policy.pairing_covers_deltas and integ.get("resolved")
+                    and integ.get("substantive") and integ.get("delta_family")):
+                targets.append(("delta author",
+                                integ.get("delta_model"),
+                                integ.get("delta_family")))
         if "reviewer" in indep and t.review:
             targets.append(("reviewer", t.review.get("model"), t.review.get("family")))
         for tname, t_model, t_family in targets:
@@ -1350,16 +1361,32 @@ class Controller:
                 raise Rejection(f"ticket {tid} is {t.status}, not approval_ready")
             if not t.review:
                 raise Rejection(f"ticket {tid} has no accepted review to approve")
-            if review_of != t.commit:
-                raise Rejection(f"approval bound to {review_of!r} but current commit is "
-                                f"{t.commit!r}")
-            if t.review.get("commit") != t.commit:
-                raise Rejection(f"reviewed commit {t.review.get('commit')!r} no longer "
-                                f"current ({t.commit!r}); re-review required")
+            # #243: a MECHANICAL integration delta carries the accepted
+            # implementation verdict forward (the CLI computed equivalence
+            # whitespace-insensitively inside the validated resolution). The
+            # carried review binds to the implementation commit, not the
+            # resolution tree, so the staleness checks below would deadlock
+            # the carry-forward the maintainer ruling demands. The contract
+            # check stays unconditional either way.
+            mech_carried = (t.integration.get("resolved")
+                            and t.integration.get("substantive") is False
+                            and t.review.get("commit")
+                            == t.integration.get("impl_commit"))
+            if not mech_carried:
+                if review_of != t.commit:
+                    raise Rejection(f"approval bound to {review_of!r} but current commit is "
+                                    f"{t.commit!r}")
+                if t.review.get("commit") != t.commit:
+                    raise Rejection(f"reviewed commit {t.review.get('commit')!r} no longer "
+                                    f"current ({t.commit!r}); re-review required")
+                if t.review.get("evidence") != t.evidence:
+                    raise Rejection("evidence changed since review; verdict invalidated")
+            elif review_of != t.review.get("commit"):
+                raise Rejection(
+                    f"approval must bind the carried review revision "
+                    f"{t.review.get('commit')!r} (mechanical delta)")
             if t.review.get("contract") != t.pinned_contract:
                 raise Rejection("contract changed since review; verdict invalidated")
-            if t.review.get("evidence") != t.evidence:
-                raise Rejection("evidence changed since review; verdict invalidated")
             fam = self._resolve_family(model_id, family)
             self._check_profile_stage(t, "approver", model_id, "approve")
             self._check_independence("approver", model_id, fam, approver, t)
@@ -1513,14 +1540,24 @@ class Controller:
                               actor, build)
 
     def resolve_submit(self, op_id, tid, *, integrator, commit, evidence,
-                       actor) -> Outcome:
+                       model="", substantive=None, actor) -> Outcome:
         """Submit an integration resolution: a commit whose parents are the
         current integration target and the accepted implementation. The
         resolved tree is a NEW tree: the original acceptance never authorizes
         it, so the ticket re-enters review for a focused delta review. The
         runner enforces the mechanical rules (both parents, resolution scope,
         conflict markers gone, objects fetched) before calling this; a manual
-        maintainer submission is itself an authority act."""
+        maintainer submission is itself an authority act.
+
+        #243: the resolving identity is recorded as durable provenance
+        (`delta_model`/`delta_family`), together with whether the delta is
+        SUBSTANTIVE relative to the already-reviewed implementation paths
+        (whitespace-insensitive). Under the maintainer ruling's
+        `[pairing] scope = "implementation+deltas"` a substantively-unchanged
+        (mechanical-only) resolution carries the prior independent review
+        forward and goes straight to a fresh approval binding; everything
+        else - and every project without the knob - keeps the full focused
+        review round."""
         def build(state: model.State):
             t = self._need(state, tid)
             integ = t.integration or {}
@@ -1542,10 +1579,25 @@ class Controller:
                                 "object id")
             digest = evstore.store(self.f.evidence_dir,
                                    str(evidence or "integration resolution"))
-            return ({"integrator": str(integrator), "commit": sha,
-                     "evidence": digest},
-                    {"ticket": str(tid), "status": "review_ready",
-                     "commit": sha})
+            delta_fam = ""
+            if model and self.capacity.enabled:
+                try:
+                    delta_fam = str(self.capacity.family(str(model)) or "")
+                except Exception:  # noqa: BLE001 - unknown model: no family
+                    delta_fam = ""
+            payload = {"integrator": str(integrator), "commit": sha,
+                       "evidence": digest, "model": str(model or ""),
+                       "delta_family": delta_fam,
+                       "substantive": True if substantive is None
+                       else bool(substantive)}
+            if (substantive is False and delta_fam
+                    and self.policy.pairing_covers_deltas and t.review):
+                # maintainer ruling: mechanical-only integration (the accepted
+                # implementation semantics provably unchanged) does not
+                # invalidate the prior independent review; the approval still
+                # rebinds to the resolution commit.
+                payload["review_status"] = "approval_ready"
+            return (payload, {"ticket": str(tid), "commit": sha})
         return self._transact(op_id, "ticket.resolution_submit", str(tid),
                               actor, build)
 

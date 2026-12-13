@@ -596,12 +596,29 @@ def apply(state: State, ev: Event) -> State:
         t.updated_at = at
     elif ev.type == "ticket.resolution_submit":
         t = state.tickets[str(ev.ticket)]
-        t.status = "review_ready"
         t.commit = str(p["commit"])
         t.evidence = str(p["evidence"])
-        t.review = {}          # the resolved tree earns a fresh verdict
+        # #243: the resolution's authorship is durable provenance: which
+        # model/identity authored the delta, and whether it was substantive.
         t.integration = {**(t.integration or {}), "resolved": True,
-                         "resolution": str(p["commit"])}
+                         "resolution": str(p["commit"]),
+                         "delta_model": str(p.get("model") or ""),
+                         "delta_family": str(p.get("delta_family") or ""),
+                         "substantive": bool(p.get("substantive", True))}
+        # The resolved tree is a NEW tree, so it normally re-enters review
+        # for the focused delta round and the old verdict is dropped.
+        # Mechanical-only deltas under [pairing] scope =
+        # "implementation+deltas" carry the prior verdict forward (the
+        # maintainer ruling): the controller computed `review_status` from
+        # the whitespace-insensitive diff; the approval step still binds
+        # freshly to the resolution commit.
+        status = str(p.get("review_status") or "review_ready")
+        t.status = status
+        if status == "review_ready":
+            t.review = {}          # the resolved tree earns a fresh verdict
+        # approval_ready (mechanical carry): t.review stays as the accepted
+        # verdict on the implementation commit; Controller.approve admits it
+        # through the mechanical carve-out and rebinds the approval itself.
         t.updated_at = at
     elif ev.type == "ticket.integration_escalate":
         # The resolver proved the conflict is not mechanical: the affected

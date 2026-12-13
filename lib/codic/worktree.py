@@ -124,6 +124,25 @@ def recover_path(repo: Path, tag: str) -> Path:
             / _re.sub(r"[^A-Za-z0-9_.-]", "-", str(tag))[:120])
 
 
+def delta_is_mechanical(repo, impl: str, resolution: str) -> bool:
+    """#243: provably-unchanged implementation semantics: the diff between
+    the accepted implementation and the resolution, restricted to the paths
+    the implementation itself touched, is empty under whitespace-insensitive
+    comparison. Anything else - including target-side content the resolver
+    integrated inside a conflicted region - reads SUBSTANTIVE (conservative).
+    Unknown objects raise; the caller treats errors as substantive."""
+    repo = Path(repo)
+    touched = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r",
+                   impl).stdout.split("\n")
+    touched = [p for p in touched if p.strip()]
+    if not touched:
+        return True
+    probe = _git(repo, "diff", "-w", "--ignore-blank-lines",
+                 "--ignore-cr-at-eol", "--quiet", impl, resolution,
+                 "--", *touched)
+    return probe.returncode == 0
+
+
 def ensure_recovery(repo: Path, tag: str, base: str, impl: str) -> bool:
     """Create a fresh clone checked out at the current integration target and
     attempt `git merge --no-ff --no-commit impl`. Conflicts are LEFT IN THE
