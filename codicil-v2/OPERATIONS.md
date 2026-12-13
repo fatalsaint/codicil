@@ -884,17 +884,21 @@ request is to set `implementation+deltas` on rollout). Resolution
 submission now records durable
 provenance: the resolving model, its family, and whether the delta is
 SUBSTANTIVE. That call is computed from git by `codic resolve submit`
-itself, never asserted by a worker: the diff against the already-reviewed
-implementation (restricted to the paths that implementation touched,
-whitespace-insensitive) must be empty AND every content line the target
-carried in the conflicted files must survive in the resolution (whitespace-
-normalized); anything else, any git failure, and any path whose comparison
-cannot be proven reads SUBSTANTIVE. With the knob on, the delta author's
-family joins the parties a reviewer or approver must differ from - for
-substantive deltas at dispatch and at verdict submission, and for every
-delta at approval - and the focused review names the delta author in its
-brief. A mechanically-unchanged delta carries the prior independent verdict
-forward (no wasted review round); its approval binds explicitly to the
+itself, never asserted by a worker: the two accepted sides must AUTO-MERGE
+CLEANLY (`git merge-tree --write-tree`) and the resolution's tree must
+equal that auto-merge tree modulo whitespace. A clean auto-merge is
+precisely the case where neither side's authored lines were touched, so
+the prior independent review stays valid; ANY content conflict - dropping
+a target line, keep-impl over a target deletion, rewriting a file outside
+the conflict, or "resolving" a whitespace clash on a line the
+implementation rewrote - is resolver adjudication and reads SUBSTANTIVE
+(the same applies to any git failure or unknown object). With the
+knob on, the delta author's family joins the parties a reviewer or
+approver must differ from - for substantive deltas at dispatch and at
+verdict submission, and for every delta at approval - and the focused
+review names the delta author in its brief. A mechanically-unchanged delta
+carries the prior independent verdict forward (no wasted review round);
+its approval binds explicitly to the
 carried review revision and still cannot come from the delta author's
 family. Gates run either way. Projects without the knob keep the pre-#243
 flow. One operator consequence: a project whose only approver-capable

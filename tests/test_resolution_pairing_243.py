@@ -136,27 +136,30 @@ def add_approved(c, tid, commit, files):
 
 def to_conflict(f, c, tid="T24", *, mechanical=False):
     """impl conflicts with target; ticket in integration_conflict, recovery
-    claimed by the sol-family integrator. mechanical=True builds the pair
-    the #243 probe can honestly call whitespace-only."""
+    claimed by the sol-family integrator. mechanical=True builds a CLEANLY
+    auto-mergeable pair - the implementation adds a new file while the
+    target tweaks unrelated whitespace elsewhere: the only shape the #243
+    probe can honestly prove is the auto-merge itself."""
     base = git(f.repo, "rev-parse", "HEAD").stdout.strip()
     git(f.repo, "checkout", "-q", "-B", f"impl-{tid}", base)
-    # mechanical=True: the target's accepted change is whitespace-only on
-    # the same line the implementation rewrites, so keeping the
-    # implementation side preserves the target's content line-for-line
-    # (normalized) without changing implementation semantics
-    (f.repo / "same.txt").write_text("BASE\nIMPL\n")
+    if mechanical:
+        (f.repo / "impl.py").write_text("IMPL\n")
+        files = ["impl.py"]
+    else:
+        (f.repo / "same.txt").write_text("BASE\nIMPL\n")
+        files = ["same.txt"]
     git(f.repo, "add", "-A")
     git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "impl")
     impl = git(f.repo, "rev-parse", "HEAD").stdout.strip()
     git(f.repo, "checkout", "-q", "-B", "main", base)
     if mechanical:
-        (f.repo / "same.txt").write_text("BASE\nIMPL \n")
+        (f.repo / "same.txt").write_text("BASE \n")
     else:
         (f.repo / "same.txt").write_text("BASE\nTARGET\n")
     git(f.repo, "add", "-A")
     git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "target")
     git(f.repo, "checkout", "-q", "main")
-    add_approved(c, tid, impl, ["same.txt"])
+    add_approved(c, tid, impl, files)
     c.merge_start(f"ms-{tid}", tid, actor=MAINT)
     head = git(f.repo, "rev-parse", "HEAD").stdout.strip()
     c.integration_conflict(f"ic-{tid}", tid, classification="conflict",
@@ -167,22 +170,22 @@ def to_conflict(f, c, tid="T24", *, mechanical=False):
 
 
 def resolve(f, recdir, impl, *, mechanical=False):
-    """A resolver worktree: real conflicted merge committed with both
-    parents. mechanical=True keeps the implementation side content and only
-    the target's trailing whitespace - the probe must read that as
-    unchanged semantics."""
+    """A resolver worktree: real merge committed with both parents.
+    mechanical=True merges the cleanly-auto-mergeable pair; the resolution
+    IS the auto-merge commit."""
     rec = Path(recdir)
     subprocess.run(["git", "clone", "-q", "--shared", str(f.repo), str(rec)],
                    check=True, capture_output=True, text=True)
     git(rec, "checkout", "-q", "main")
-    git(rec, "merge", impl, check_rc=False)          # conflicts on purpose
     if mechanical:
-        (rec / "same.txt").write_text("BASE\nIMPL\n")
+        git(rec, "-c", "user.email=sol@r", "-c", "user.name=sol",
+            "merge", "-m", "resolve: clean auto-merge", impl)
     else:
+        git(rec, "merge", impl, check_rc=False)      # conflicts on purpose
         (rec / "same.txt").write_text("BASE\nTARGET\nIMPL\n")
-    git(rec, "add", "-A")
-    git(rec, "-c", "user.email=sol@r", "-c", "user.name=sol", "commit",
-        "-m", "resolve: keep both sides")
+        git(rec, "add", "-A")
+        git(rec, "-c", "user.email=sol@r", "-c", "user.name=sol", "commit",
+            "-m", "resolve: keep both sides")
     return rec, git(rec, "rev-parse", "HEAD").stdout.strip()
 
 
@@ -337,42 +340,12 @@ def t_dispatch_and_prompt(tmp):
 # -- (e) the mechanical probe itself ----------------------------------------
 
 def t_mechanical_probe(tmp):
-    repo = tmp / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q")
-    git(repo, "branch", "-M", "main")
-    (repo / "f1.txt").write_text("a\nb\n")
-    (repo / "f2.txt").write_text("x\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "base")
-    (repo / "f1.txt").write_text("a\nb\nimpl\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "impl")
-    impl = git(repo, "rev-parse", "HEAD").stdout.strip()
-    # whitespace-only variation on the impl path: mechanical
-    (repo / "f1.txt").write_text("a\n\nb\nimpl\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "ws")
-    ws = git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert worktree.delta_is_mechanical(repo, impl, ws)
-    # content variation on the impl path: substantive
-    (repo / "f1.txt").write_text("a\nb\nimpl\nextra\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "sub")
-    sub = git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert not worktree.delta_is_mechanical(repo, impl, sub)
-    # change outside what the implementation touched: not its semantics
-    git(repo, "reset", "-q", "--hard", impl)
-    (repo / "f2.txt").write_text("x\nother\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "other")
-    other = git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert worktree.delta_is_mechanical(repo, impl, other), \
-        "restricted-to-impl-paths comparison must hold"
-    # merge-shaped scenarios (#243 review): resolutions are real merge
-    # commits; every class of unreviewed revert the probe must refuse gets
-    # its own scenario
-    def scenario(name, base_files, impl_files, tgt_files, res_files):
+    """#243: mechanical means PROVABLY the auto-merge - git itself decided
+    nothing needed a judgment. Any content conflict is authored adjudication
+    and reads substantive; the resolution must equal the auto-merge tree
+    modulo whitespace."""
+    def scenario(name, base_files, impl_files, tgt_files, res_files=None,
+                 clean=False):
         b = tmp / f"sc-{name}"
         b.mkdir()
         git(b, "init", "-q")
@@ -380,9 +353,9 @@ def t_mechanical_probe(tmp):
 
         def write(d):
             for rel, content in d.items():
-                p = b / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content)
+                fp = b / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content)
 
         write(base_files)
         git(b, "add", "-A")
@@ -397,60 +370,77 @@ def t_mechanical_probe(tmp):
         git(b, "add", "-A")
         git(b, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "target")
         tgt_s = git(b, "rev-parse", "HEAD").stdout.strip()
-        git(b, "merge", impl_s, check_rc=False)
-        write(res_files)
-        git(b, "add", "-A")
-        git(b, "-c", "user.email=r@r", "-c", "user.name=r", "commit",
-            "-m", "resolve")
+        if clean:
+            git(b, "-c", "user.email=r@r", "-c", "user.name=r", "merge",
+                "-m", "auto", impl_s)          # raises if not auto-merged
+            if res_files:                      # resolver deviated: amend
+                write(res_files)
+                git(b, "add", "-A")
+                git(b, "-c", "user.email=r@r", "-c", "user.name=r", "commit",
+                    "--amend", "-m", "resolve")
+        else:
+            git(b, "merge", impl_s, check_rc=False)   # conflicts on purpose
+            write(res_files)
+            git(b, "add", "-A")
+            git(b, "-c", "user.email=r@r", "-c", "user.name=r", "commit",
+                "-m", "resolve")
         return b, impl_s, tgt_s, git(b, "rev-parse", "HEAD").stdout.strip()
 
-    # honest mechanical: target's accepted change is whitespace-equivalent
-    # on the conflicted line; keep-impl preserves target content exactly
-    b2, i2, t2, r2 = scenario("mech", {"f.py": "a\nb\n"},
-                              {"f.py": "a\nb\nimpl\n"},
-                              {"f.py": "a\nb\nimpl \n"},
-                              {"f.py": "a\nb\nimpl\n"})
-    assert worktree.delta_is_mechanical(b2, i2, r2, target=t2,
-                                        conflict_paths=["f.py"]), \
-        "keep-impl over a whitespace-equivalent target line is mechanical"
-    # add-drop: keep-impl loses the target's added line
-    b3, i3, t3, r3 = scenario("drop", {"f.py": "a\nb\n"},
-                              {"f.py": "a\nb\nimpl\n"},
+    # honest mechanical: a new implementation file plus an unrelated target
+    # tweak auto-merge; the resolution IS the auto-merge commit
+    b1, i1, t1, r1 = scenario("auto", {"f.py": "a\nb\nc\n"},
+                              {"f.py": "a\nb\nc\n", "impl.py": "i\n"},
+                              {"f.py": "A\nb\nc\n"}, clean=True)
+    assert worktree.delta_is_mechanical(b1, i1, r1, target=t1), \
+        "the auto-merge commit itself must classify mechanical"
+    # clean pair, resolver snuck a rewrite in: resolution != auto-merge
+    b2, i2, t2, r2 = scenario("sneak", {"f.py": "a\nb\nc\n", "g.py": "x\n"},
+                              {"f.py": "a\nb\nc\n", "impl.py": "i\n"},
+                              {"f.py": "a\nb\nc\n", "g.py": "x\nV2\n"},
+                              res_files={"g.py": "x\nREWRITTEN\n"},
+                              clean=True)
+    assert not worktree.delta_is_mechanical(b2, i2, r2, target=t2), \
+        "a resolution beyond the auto-merge is authored work"
+    # same-line whitespace clash IS a conflict: a judgment, not mechanical
+    b3, i3, t3, r3 = scenario("wsconflict", {"f.py": "a\nb\n"},
+                              {"f.py": "a\nimpl\n"},
+                              {"f.py": "a\nimpl \n"},
+                              {"f.py": "a\nimpl\n"})
+    assert not worktree.delta_is_mechanical(b3, i3, r3, target=t3), \
+        "keep-impl over a conflicted line is adjudication"
+    # add-drop conflict
+    b4, i4, t4, r4 = scenario("drop", {"f.py": "a\nb\n"},
+                              {"f.py": "a\nimpl\n"},
                               {"f.py": "a\nb\nDROPPED\n"},
-                              {"f.py": "a\nb\nimpl\n"})
-    assert not worktree.delta_is_mechanical(b3, i3, r3, target=t3,
-                                            conflict_paths=["f.py"]), \
+                              {"f.py": "a\nimpl\n"})
+    assert not worktree.delta_is_mechanical(b4, i4, r4, target=t4), \
         "dropping the target's accepted line must read substantive"
-    # deletion-revert: target deleted a base line, keep-impl resurrects it
-    b4, i4, t4, r4 = scenario("delrev", {"f.py": "a\nb\ngone\n"},
-                              {"f.py": "a\nb\ngone\nimpl\n"},
-                              {"f.py": "a\nb\n"},
-                              {"f.py": "a\nb\ngone\nimpl\n"})
-    assert not worktree.delta_is_mechanical(b4, i4, r4, target=t4,
-                                            conflict_paths=["f.py"]), \
-        "resurrecting a target-side deletion must read substantive"
-    # sneaked edit: resolution rewrites a file outside the implementation's
-    # paths (another ticket's merged work)
-    b5, i5, t5, r5 = scenario("sneak", {"f.py": "a\nb\n", "g.py": "x\n"},
-                              {"f.py": "a\nb\nimpl\n"},
-                              {"f.py": "a\nb\nimpl \n", "g.py": "x\nV2\n"},
-                              {"f.py": "a\nb\nimpl\n", "g.py": "x\nREWRITTEN\n"})
-    assert not worktree.delta_is_mechanical(b5, i5, r5, target=t5,
-                                            conflict_paths=["f.py"]), \
-        "rewriting another ticket's merged file must read substantive"
-    # non-ASCII paths (#243 review): git-quoted pathspecs silently matched
-    # nothing and made EVERY unicode-path delta read mechanical
-    git(repo, "reset", "-q", "--hard", impl)
-    (repo / "日本語.txt").write_text("元\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "uni-impl")
-    uni_impl = git(repo, "rev-parse", "HEAD").stdout.strip()
-    (repo / "日本語.txt").write_text("完全に新しい\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "uni-res")
-    uni_res = git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert not worktree.delta_is_mechanical(repo, uni_impl, uni_res), \
-        "unicode impl path must not silently compare an empty selection"
+    # delete/modify conflict, keep-impl (the reviewer's proven residual):
+    # target deleted the line, impl rewrote it, resolver kept impl's rewrite
+    b5, i5, t5, r5 = scenario("delmod",
+                              {"f.py": "KEEP\nDELETED-BY-TARGET\n"},
+                              {"f.py": "KEEP\nMODIFIED-BY-IMPL\n"},
+                              {"f.py": "KEEP\n"},
+                              {"f.py": "KEEP\nMODIFIED-BY-IMPL\n"})
+    assert not worktree.delta_is_mechanical(b5, i5, r5, target=t5), \
+        "delete/modify adjudication must take the focused review round"
+    # non-ASCII paths: comparison is tree-level, no quoted-pathspec trap
+    b6, i6, t6, r6 = scenario("unicode", {"g.py": "t\n"},
+                              {"g.py": "t\n", "日本語.txt": "元\n"},
+                              {"g.py": "T\n"},
+                              res_files={"日本語.txt": "完全に新しい\n"},
+                              clean=True)
+    assert not worktree.delta_is_mechanical(b6, i6, r6, target=t6), \
+        "unicode-path rewrite must read substantive"
+    # unknown objects and absent target must not classify mechanical
+    assert not worktree.delta_is_mechanical(b1, "deadbeef" * 4, r1,
+                                            target=t1), \
+        "unknown implementation reads substantive, not mechanical"
+    try:
+        worktree.delta_is_mechanical(b1, i1, r1, target="")
+        raise AssertionError("absent target did not raise")
+    except RuntimeError:
+        pass
 
 
 def main():
@@ -463,7 +453,7 @@ def main():
          t_mechanical_delta_carries_verdict),
         ("dispatch excludes the delta family; brief names the author",
          t_dispatch_and_prompt),
-        ("mechanical probe: whitespace restricted to impl paths",
+        ("mechanical probe: only the provable auto-merge qualifies",
          t_mechanical_probe),
     ]
     print("[resolution-pairing-243]")

@@ -1569,8 +1569,10 @@ class Controller:
 
         #243: the resolving identity is recorded as durable provenance
         (`delta_model`/`delta_family`), together with whether the delta is
-        SUBSTANTIVE relative to the already-reviewed implementation paths
-        (whitespace-insensitive). Under the maintainer ruling's
+        SUBSTANTIVE. The CLI (owner of git) computed that call: mechanical
+        only when the two accepted sides auto-merge cleanly and the
+        resolution tree equals that auto-merge modulo whitespace. Under
+        the maintainer ruling's
         `[pairing] scope = "implementation+deltas"` a substantively-unchanged
         (mechanical-only) resolution carries the prior independent review
         forward and goes straight to a fresh approval binding; everything

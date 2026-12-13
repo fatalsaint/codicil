@@ -18,6 +18,7 @@ scope fails closed.
 from __future__ import annotations
 
 import fnmatch
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -124,91 +125,36 @@ def recover_path(repo: Path, tag: str) -> Path:
             / _re.sub(r"[^A-Za-z0-9_.-]", "-", str(tag))[:120])
 
 
-def delta_is_mechanical(repo, impl: str, resolution: str, *, target: str = "",
-                        conflict_paths=()) -> bool:
-    """#243: provably-unchanged implementation semantics. BOTH must hold:
-    (a) the diff between the accepted implementation and the resolution,
-    restricted to the paths the implementation itself touched, is empty
-    under whitespace-insensitive comparison; (b) when the integration target
-    and conflict paths are given, every content line the target carried in
-    each conflicted file still exists in the resolution (whitespace-
-    normalized multiset). Without (b) a "keep only my side" resolution could
-    silently revert another ticket's merged work while reading mechanical.
-    Anything else - target-side content dropped or integrated inside a
-    conflicted region, deleted/binary files, any git failure - reads
-    SUBSTANTIVE (conservative). Unknown objects raise; callers treat errors
-    as substantive."""
+def delta_is_mechanical(repo, impl: str, resolution: str, *,
+                        target: str) -> bool:
+    """#243: provably-unchanged implementation semantics, decidable without
+    text heuristics. The two accepted sides must AUTO-MERGE CLEANLY
+    (`git merge-tree --write-tree`), and the resolution's tree must equal
+    that auto-merge tree modulo whitespace. A clean auto-merge is precisely
+    the case where neither side's authored lines were touched - the prior
+    independent review stays valid. Any conflict (the resolver made a
+    judgment call - including keep-impl over a target deletion, dropping a
+    target line, sneaking an outside-path rewrite, or "resolving" a
+    whitespace clash on a line the implementation rewrote), any git
+    failure, any unknown object, and an absent target read SUBSTANTIVE.
+    Genuinely unresolvable inputs RAISE; callers treat raises as
+    substantive."""
     repo = Path(repo)
-    if conflict_paths and not target:
-        raise RuntimeError("conflict paths given without an integration "
-                           "target: cannot prove target content preserved")
-    touched = subprocess.run(
-        ["git", "-C", str(repo), "diff-tree", "-z", "--no-commit-id",
-         "--name-only", "-r", impl],
-        capture_output=True, text=True, timeout=60)
-    if touched.returncode != 0:   # unknown object or bad repo: substantive
-        raise RuntimeError(f"diff-tree {impl}: {touched.stderr.strip()}")
-    paths = [p for p in touched.stdout.split("\0") if p]
-    if not paths:
-        raise RuntimeError(f"implementation {impl} touches no paths")
-    probe = _git(repo, "diff", "-w", "--ignore-blank-lines",
-                 "--ignore-cr-at-eol", "--quiet", impl, resolution,
-                 "--", *paths)
-    if probe.returncode != 0:
+    if not str(target or "").strip():
+        raise RuntimeError("no integration target: cannot prove the delta "
+                           "is the auto-merge")
+    mt = _git(repo, "merge-tree", "--write-tree", str(target), str(impl))
+    if mt.returncode != 0:
+        # conflicted merge (a resolver judgment was made) or git error:
+        # never mechanical
         return False
-    if target:
-        from collections import Counter
-        mb = _git(repo, "merge-base", impl, target)
-        if mb.returncode != 0:
-            raise RuntimeError(f"merge-base {impl} {target}: "
-                               f"{mb.stderr.strip()}")
-        merge_base = mb.stdout.strip()
-        for path in conflict_paths:
-            path = str(path)
-            tgt = _git(repo, "show", f"{target}:{path}")
-            res = _git(repo, "show", f"{resolution}:{path}")
-            if tgt.returncode != 0 or res.returncode != 0:
-                return False          # dropped or deleted: substantive
-            try:
-                t_lines = Counter(l.strip() for l in
-                                  tgt.stdout.split("\n") if l.strip())
-                r_lines = Counter(l.strip() for l in
-                                  res.stdout.split("\n") if l.strip())
-            except Exception:  # noqa: BLE001 - binary/undecodable
-                return False
-            if any(r_lines[line] < n for line, n in t_lines.items()):
-                return False          # target content lost: substantive
-            # (c) deletion-revert: lines the TARGET removed from the
-            # merge base must stay removed. Keeping the impl side over a
-            # target-side deletion (the classic `checkout --ours`) would
-            # otherwise resurrect another ticket's accepted deletion.
-            bas = _git(repo, "show", f"{merge_base}:{path}")
-            if bas.returncode != 0:
-                return False          # cannot prove the delta: substantive
-            try:
-                b_lines = Counter(l.strip() for l in
-                                  bas.stdout.split("\n") if l.strip())
-            except Exception:  # noqa: BLE001
-                return False
-            deleted = b_lines - t_lines
-            if deleted & r_lines:
-                return False          # resurrection: substantive
-        # (d) sneaked edits: outside the implementation's own paths a
-        # mechanical resolution must equal the target exactly (modulo
-        # whitespace) - any other change (e.g. rewriting a file another
-        # ticket merged) is authored work and reads substantive.
-        rc_changed = _git(repo, "diff", "-z", "--name-only", impl, resolution)
-        if rc_changed.returncode != 0:
-            return False
-        changed = [p for p in rc_changed.stdout.split("\0") if p]
-        outside = [p for p in changed if p not in set(paths)]
-        if outside:
-            sneaked = _git(repo, "diff", "-w", "--ignore-blank-lines",
-                           "--ignore-cr-at-eol", "--quiet", target,
-                           resolution, "--", *outside)
-            if sneaked.returncode != 0:
-                return False
-    return True
+    auto_tree = mt.stdout.split("\n", 1)[0].strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{4,64}", auto_tree):
+        raise RuntimeError(f"merge-tree produced no tree oid: {auto_tree!r}")
+    probe = _git(repo, "diff", "-w", "--ignore-blank-lines",
+                 "--ignore-cr-at-eol", "--quiet", auto_tree,
+                 f"{resolution}^{{tree}}")
+    return probe.returncode == 0
 
 
 def ensure_recovery(repo: Path, tag: str, base: str, impl: str) -> bool:

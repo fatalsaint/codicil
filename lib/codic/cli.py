@@ -518,9 +518,9 @@ def cmd_resolve(f: Codic, a) -> int:
     # already-reviewed implementation inside the validated objects.
     impl_c = str(integ.get("impl_commit") or "")
     try:
-        substantive = not (impl_c and worktree.delta_is_mechanical(
-            f.repo, impl_c, sha, target=base,
-            conflict_paths=list(integ.get("conflict_paths") or [])))
+        substantive = not (impl_c and
+                           worktree.delta_is_mechanical(f.repo, impl_c, sha,
+                                                        target=base))
     except Exception:  # noqa: BLE001 - conservative
         substantive = True
     return _emit(c.resolve_submit(_op(a), a.id, integrator=integrator,
