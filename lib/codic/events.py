@@ -85,7 +85,10 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.recover_claim": {"integrator": True, "resolve_epoch": True,
                              "base": False},
     "ticket.resolution_submit": {"integrator": True, "commit": True,
-                                 "evidence": True},
+                                 "evidence": True,
+                                 "model": False, "delta_family": False,
+                                 "substantive": False,
+                                 "review_status": False},
     "ticket.integration_escalate": {"integrator": True, "reason": True},
     "ticket.requeue":   {"reason": True},
     "ticket.producer_clear": {"by": False},
@@ -196,6 +199,14 @@ class Event:
         if etype in ("verdict.record", "ticket.acceptance") and payload.get(
                 "decision") not in ("accept", "reject"):
             raise EventError(f"{etype} decision must be accept or reject")
+        # #243: resolution_submit's carry-forward flag writes t.status
+        # directly; keep the stage-tuple invariant (same precedent as
+        # fleet.control admission / decision above).
+        rs = payload.get("review_status")
+        if etype == "ticket.resolution_submit" and rs is not None \
+                and rs not in ("review_ready", "approval_ready"):
+            raise EventError(f"{etype} review_status must be review_ready "
+                             "or approval_ready")
         return Event(v=obj["v"], seq=obj["seq"], op_id=str(obj["op_id"]), type=etype,
                      at=obj["at"], actor=actor, ticket=obj["ticket"],
                      payload=payload, result=obj["result"] or {})

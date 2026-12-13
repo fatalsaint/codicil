@@ -102,14 +102,17 @@ CONT = {"role": "controller", "id": "runner"}
 ARCH = {"role": "architect", "id": "runner"}
 
 
-def _differ_families(cap, role: str, t) -> set[str]:
+def _differ_families(cap, role: str, t, delta_family: str = "") -> set[str]:
     """#231: the dispatch-time family exclusion must match the submit-time
     guard (`Controller._check_independence`): exclude the family of each
     party the ROLE's `independent_of` names, nothing else. The hardcoded
     implementer+reviewer union ignored `independent_of` and was
     unsatisfiable with two families (sol work -> qwen review -> no family
     left for the approver: T26 held at approval_ready). An empty
-    independent_of excludes nothing, exactly like the submit-time guard."""
+    independent_of excludes nothing, exactly like the submit-time guard.
+    #243: a SUBSTANTIVE integration delta adds the DELTA author's family
+    (caller-gated by `[pairing] scope`) to the parties the role must differ
+    from, at both dispatch and - in the controller - submit time."""
     differ: set[str] = set()
     indep = cap.independent_of(role)
     if "implementer" in indep:
@@ -117,6 +120,8 @@ def _differ_families(cap, role: str, t) -> set[str]:
             differ.add(t.impl_family)
         elif t.impl_model:
             differ.add(cap.family(t.impl_model))
+        if delta_family:
+            differ.add(delta_family)
     if role == "approver" and "reviewer" in indep and t.review.get("family"):
         differ.add(t.review["family"])
     return differ
@@ -1012,6 +1017,19 @@ sys.exit(0 if ok else 1)
         return any(planning.patterns_overlap(c, h)
                    for c in changed for h in model.effective_scope(t))
 
+    def _delta_family(self, t) -> str:
+        """#243: the DELTA author's family when the project's pairing policy
+        covers integration deltas and a resolution recorded an authoring
+        model; '' otherwise (knob off or no recorded authorship). Applies to
+        mechanical deltas too: they keep the prior verdict, but their author
+        may not review or bless them."""
+        if not self.c.policy.pairing_covers_deltas:
+            return ""
+        integ = t.integration or {}
+        if integ.get("resolved") and integ.get("delta_family"):
+            return str(integ["delta_family"])
+        return ""
+
     def _qual_block(self, t, state) -> str:
         """#179: why this ticket must not be dispatched yet, or ''. The
         deterministic digest/override/outcome check plus the runner-only
@@ -1430,7 +1448,8 @@ sys.exit(0 if ok else 1)
             differ = set()
             if (cap.enabled and cap.strict_family_separation
                     and str(t.contract.get("kind", "")) != "validation"):
-                differ = _differ_families(cap, "reviewer", t)  # #231
+                differ = _differ_families(cap, "reviewer", t,
+                             self._delta_family(t))  # #231/#243
             model = cap.select_model(
                 "reviewer", usage_from(state), differ,
                 ledger=state.resource_ledger,
@@ -1534,7 +1553,8 @@ sys.exit(0 if ok else 1)
             differ = set()
             if (cap.enabled and cap.strict_family_separation
                     and str(t.contract.get("kind", "")) != "validation"):
-                differ = _differ_families(cap, "approver", t)  # #231
+                differ = _differ_families(cap, "approver", t,
+                             self._delta_family(t))  # #231/#243
             model = cap.select_model(
                 "approver", usage_from(state), differ,
                 ledger=state.resource_ledger,
@@ -1963,7 +1983,8 @@ sys.exit(0 if ok else 1)
                             str(intent.get("cwd") or ""),
                             str(integ.get("impl_commit") or ""),
                             str(env.get("base") or integ.get("base") or ""),
-                            list(integ.get("conflict_paths") or []))
+                            list(integ.get("conflict_paths") or []),
+                            model=str(env.get("model") or ""))
                     except Exception as e:  # noqa: BLE001
                         ok, note = False, f"finalize failed: {e}"
                     if ok:
@@ -2486,6 +2507,19 @@ sys.exit(0 if ok else 1)
                         f"{fam!r}")
             if kind == "approve" and fam and (t.review or {}).get("family") == fam:
                 return f"model {model_id!r} shares the reviewer family {fam!r}"
+            # #243: a pane pinned before the resolution may share the DELTA
+            # author's family; retire it early instead of letting every
+            # verdict bounce off the submit-time independence check. The
+            # arm mirrors _check_independence EXACTLY (#231 doctrine): same
+            # strict-separation gate, same explicit-pairing-permit escape.
+            _integ = t.integration or {}
+            if (fam and self.c.policy.pairing_covers_deltas
+                    and _integ.get("resolved")
+                    and fam == _integ.get("delta_family")
+                    and cap.pairing(model_id,
+                                    _integ.get("delta_model")) != "permitted"):
+                return (f"model {model_id!r} shares the integration delta "
+                        f"author family {fam!r}")
         return ""
 
     def _decided_index(self, kind: str) -> dict:
@@ -2592,8 +2626,15 @@ sys.exit(0 if ok else 1)
                     f"--finding \"<your findings>\" "
                     f"--op verdict-{tid}-{commit[:8]}{evs}")
         if kind == "approve":
+            # #243: over a mechanical carry-forward the controller demands
+            # the approval bind the CARRIED review revision, not the
+            # resolution tree; a template pinned to t.commit would put the
+            # approver in a deterministic refusal loop.
+            bind = commit
+            if self.c._mech_carried(t):
+                bind = str((t.review or {}).get("commit") or commit)
             return (f"{py} {binp} --codic {root} approve {tid} accept|reject "
-                    f"--approver {name} --commit {commit} "
+                    f"--approver {name} --commit {bind} "
                     f"--model {env.get('model', '')} "
                     f"--finding \"<your findings>\" "
                     f"--op approve-{tid}-{commit[:8]}{evs}")
@@ -2792,7 +2833,8 @@ sys.exit(0 if ok else 1)
             differ = set()
             if (cap.enabled and cap.strict_family_separation
                     and str(t.contract.get("kind", "")) != "validation"):
-                differ = _differ_families(cap, "reviewer", t)  # #231
+                differ = _differ_families(cap, "reviewer", t,
+                             self._delta_family(t))  # #231/#243
             model = cap.select_model(
                 "reviewer", usage_from(state), differ,
                 ledger=state.resource_ledger,
@@ -2847,7 +2889,8 @@ sys.exit(0 if ok else 1)
             differ = set()
             if (cap.enabled and cap.strict_family_separation
                     and str(t.contract.get("kind", "")) != "validation"):
-                differ = _differ_families(cap, "approver", t)  # #231
+                differ = _differ_families(cap, "approver", t,
+                             self._delta_family(t))  # #231/#243
             model = cap.select_model(
                 "approver", usage_from(state), differ,
                 ledger=state.resource_ledger,

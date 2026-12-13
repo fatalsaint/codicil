@@ -513,8 +513,21 @@ def cmd_resolve(f: Codic, a) -> int:
         print(f"resolve: cannot read --evidence-file {a.evidence_file}",
               file=sys.stderr)
         return 2
+    # #243: the mechanical/substantive call is computed HERE, from git, not
+    # trusted from the caller: the comparison runs against the
+    # already-reviewed implementation inside the validated objects.
+    impl_c = str(integ.get("impl_commit") or "")
+    try:
+        substantive = not (impl_c and
+                           worktree.delta_is_mechanical(f.repo, impl_c, sha,
+                                                        target=base))
+    except Exception:  # noqa: BLE001 - conservative
+        substantive = True
     return _emit(c.resolve_submit(_op(a), a.id, integrator=integrator,
-                                  commit=sha, evidence=evidence, actor=actor))
+                                  commit=sha, evidence=evidence,
+                                  model=getattr(a, "model", ""),
+                                  substantive=substantive,
+                                  actor=actor))
 
 
 def cmd_launch(f: Codic, a) -> int:
@@ -1494,6 +1507,8 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("--evidence", default="")
     rs.add_argument("--evidence-file", default="")
     rs.add_argument("--reason", default="")
+    rs.add_argument("--model", default="",
+                    help="model that authored the resolution (#243)")
     mut(rs); rs.set_defaults(fn=cmd_resolve)
 
     ln = sub.add_parser("launch")

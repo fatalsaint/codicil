@@ -300,13 +300,28 @@ def _build_approve_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
             "diff. Confirm the reviewer judged the same evidence you are "
             "reading, and that the outcome answers the acceptance question. "
             "The exit code is data: judge the outcome, not the rc.\n\n")
+    carry = ""
+    integ = t.get("integration") or {}
+    rev = t.get("review") or {}
+    if (integ.get("resolved") and integ.get("substantive") is False
+            and rev.get("commit") == integ.get("impl_commit")):
+        # #243: mechanical carry-forward: tell the approver WHY the command
+        # binds a different revision than the tree they are looking at.
+        carry = ("# Carried review (#243)\nThis resolution delta was proven "
+                 "whitespace-equivalent to the reviewed implementation "
+                 f"{str(integ.get('impl_commit', ''))[:12]}, so the accepted "
+                 "review carries forward. The authoritative command binds "
+                 f"the carried review revision {str(rev.get('commit', ''))[:12]}. "
+                 "Confirm this tree is whitespace-equivalent to that reviewed "
+                 "work and preserves the integration target's content; any "
+                 "content-level semantic change means reject.\n\n")
     return (
         f"{_skill('approver')}\n\n"
         f"# Approve ticket {tid}: {t.get('title', tid)}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Reviewed commit: {commit}\n"
         f"Review verdict: {json.dumps(t.get('review') or {})}\n\n"
-        f"{judge}"
+        f"{judge}{carry}"
         f"# Diff\n{diff[:20000]}\n{ev}\n"
         f"# Laws\n{laws}\n\n"
         "Confirm the gate to done is met. End with exactly one line: "
@@ -871,6 +886,18 @@ def resolution_review_prompt(tid: str, t: dict, commit: str, diff: str,
     base = str(integ.get("base") or "")
     paths = ", ".join(str(p) for p in (integ.get("conflict_paths") or [])) \
         or "(none recorded)"
+    pairing = ""
+    if integ.get("delta_model"):
+        # #243: pairing follows the DELTA author - name them so the reviewer
+        # knows whose work they are reviewing and why same-family verdicts
+        # will be refused.
+        pairing = ("\nPairing binding (#243): this delta was authored by "
+                   f"{integ.get('delta_model')}"
+                   + (f" (family {integ['delta_family']})"
+                      if integ.get("delta_family") else "")
+                   + ". A verdict or approval from that family is refused; "
+                     "the delta - not the original implementation - is the "
+                     "reviewed work.")
     head = (
         "You are performing a FOCUSED INTEGRATION REVIEW of a conflict "
         "resolution, not a full implementation review.\n\n"
@@ -891,7 +918,8 @@ def resolution_review_prompt(tid: str, t: dict, commit: str, diff: str,
             "shell, replacing only the decision word (accept or reject) and the "
             "finding text. The command is the authoritative submission; a chat "
             "message or a file is not a verdict:\n" + submit_cmd)
-    return head + _build_review_prompt(tid, t, commit, diff, laws, evidence) + tail
+    return head + pairing + _build_review_prompt(tid, t, commit, diff, laws,
+                                                 evidence) + tail
 
 
 def recover_prompt(tid: str, t: dict, laws: str, conflicts: list, base: str,
@@ -948,7 +976,7 @@ def recover_prompt(tid: str, t: dict, laws: str, conflicts: list, base: str,
 
 
 def finalize_resolution(root, repo, binp, tid, integrator, workdir, impl,
-                        base, conflict_paths):
+                        base, conflict_paths, model=""):
     """Build the integration resolution submission after the resolver's turn
     settled: commit the reconciliation, bring the objects into the main
     repository, validate mechanically (both parents present, scope held, no
@@ -983,8 +1011,12 @@ def finalize_resolution(root, repo, binp, tid, integrator, workdir, impl,
     ev = (f"integration resolution by {integrator}\n"
           f"parents: target={str(base)[:40]} accepted={str(impl)[:40]}\n"
           f"conflicts: {', '.join(str(p) for p in (conflict_paths or [])) or '(clean auto-merge)'}")
+    # #243: the resolution's model identity rides the submission; the
+    # mechanical/substantive determination is computed from git by the CLI
+    # (the owner of git), never asserted by the worker.
     rc = _cli_at(root, binp, "resolve", "submit", tid, "--integrator",
                  integrator, "--commit", sha, "--evidence", ev,
+                 "--model", str(model or ""),
                  op=f"rs-{tid}-{sha[:12]}").returncode
     return rc == 0, f"resolve submit rc={rc}", sha
 

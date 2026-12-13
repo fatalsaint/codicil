@@ -18,6 +18,7 @@ scope fails closed.
 from __future__ import annotations
 
 import fnmatch
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -122,6 +123,38 @@ def recover_path(repo: Path, tag: str) -> Path:
     repo = Path(repo)
     return (repo / ".codic" / "state" / "recoveries"
             / _re.sub(r"[^A-Za-z0-9_.-]", "-", str(tag))[:120])
+
+
+def delta_is_mechanical(repo, impl: str, resolution: str, *,
+                        target: str) -> bool:
+    """#243: provably-unchanged implementation semantics, decidable without
+    text heuristics. The two accepted sides must AUTO-MERGE CLEANLY
+    (`git merge-tree --write-tree`), and the resolution's tree must equal
+    that auto-merge tree modulo whitespace. A clean auto-merge is precisely
+    the case where neither side's authored lines were touched - the prior
+    independent review stays valid. Any conflict (the resolver made a
+    judgment call - including keep-impl over a target deletion, dropping a
+    target line, sneaking an outside-path rewrite, or "resolving" a
+    whitespace clash on a line the implementation rewrote), any git
+    failure, any unknown object, and an absent target read SUBSTANTIVE.
+    Genuinely unresolvable inputs RAISE; callers treat raises as
+    substantive."""
+    repo = Path(repo)
+    if not str(target or "").strip():
+        raise RuntimeError("no integration target: cannot prove the delta "
+                           "is the auto-merge")
+    mt = _git(repo, "merge-tree", "--write-tree", str(target), str(impl))
+    if mt.returncode != 0:
+        # conflicted merge (a resolver judgment was made) or git error:
+        # never mechanical
+        return False
+    auto_tree = mt.stdout.split("\n", 1)[0].strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{4,64}", auto_tree):
+        raise RuntimeError(f"merge-tree produced no tree oid: {auto_tree!r}")
+    probe = _git(repo, "diff", "-w", "--ignore-blank-lines",
+                 "--ignore-cr-at-eol", "--quiet", auto_tree,
+                 f"{resolution}^{{tree}}")
+    return probe.returncode == 0
 
 
 def ensure_recovery(repo: Path, tag: str, base: str, impl: str) -> bool:
