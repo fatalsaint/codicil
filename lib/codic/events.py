@@ -56,7 +56,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
                          "guidance": False},
     "ticket.qualified": {"by": True, "contract_digest": True, "outcome": True,
                          "guidance": False, "reason": False,
-                         "source_revision": False},
+                         "source_revision": False, "blocked_by": False},
     "ticket.qual_override": {"by": True, "contract_digest": True,
                              "reason": True},
     "ticket.qual_bypass": {"by": True, "contract_digest": True,

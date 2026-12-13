@@ -195,6 +195,10 @@ class Controller:
                 raise Rejection(f"ticket {tid} already exists")
             dep_ids = [str(d) for d in deps]
             eligibility.check_deps(state, dep_ids)
+            # #244: a recorded blocker may have named a ticket that did not
+            # exist yet ("needs X to EXIST"). Creating X is where a cycle
+            # through that stored blocker becomes real, so recheck here.
+            self._check_plan_acyclic(state, {str(tid): dep_ids})
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
             payload = {"contract": contract, "deps": dep_ids,
                        "priority": priority_value,
@@ -504,16 +508,20 @@ class Controller:
 
     def ticket_qualify(self, op_id, tid, *, by, outcome, guidance=None,
                        reason=None, contract=None, source_revision=None,
-                       actor) -> Outcome:
+                       blocked_by=None, actor) -> Outcome:
         """Record the architect's QUALIFICATION of a ticket (#179): an
         explicit outcome bound to the contract digest and the source
         revision investigated. Unlike ticket_scope (advisory enrichment,
         kept for compatibility), this is the admission gate when the
         project enforces qualification: only qualified/self_sufficient
         admit; every other outcome is a named block a maintainer can see.
-        Structured proposals (deps, scope, research tickets) travel via
-        the existing propose/amend paths under their own authority rules -
-        qualification records the verdict, not side effects."""
+        #244: a blocked_dependency may name its blocker STRUCTURALLY via
+        blocked_by (stored on the qualification as blockers - never
+        overwriting declared deps; refused for other outcomes, self-deps,
+        and cycles). The re-qualification check watches declared deps AND
+        blockers so it follows real completion; scope/redesign proposals
+        still travel via the existing propose/amend paths under their own
+        authority rules."""
         def build(state: model.State):
             t = state.get(tid)
             if t is None:
@@ -539,7 +547,29 @@ class Controller:
             if o not in planning.QUAL_ELIGIBLE and not str(reason or "").strip():
                 raise Rejection(f"outcome {o!r} must carry --reason: the block "
                                 f"has to name what would unblock it")
+            # #244: structural blocker capture. Only a dependency block may
+            # name deps; self-deps and cycles would park the ticket on
+            # itself forever. Unknown dep ids stay allowed - "needs another
+            # ticket to EXIST first" is a legitimate block.
+            deps_named = list(dict.fromkeys(
+                str(x).strip() for x in (blocked_by or []) if str(x).strip()))
+            if deps_named:
+                if o != "blocked_dependency":
+                    raise Rejection(
+                        f"--blocked-by is only meaningful for "
+                        f"blocked_dependency, not {o!r}")
+                if str(tid) in deps_named:
+                    raise Rejection(f"{tid} cannot block on itself")
+                try:
+                    self._check_plan_acyclic(
+                        state, {str(tid): list(t.deps) + deps_named})
+                except Rejection:
+                    raise Rejection(
+                        f"blocked_by {deps_named} introduces a dependency "
+                        f"cycle through {tid}") from None
             payload = {"by": str(by), "contract_digest": d, "outcome": o}
+            if deps_named:
+                payload["blocked_by"] = deps_named
             if str(reason or "").strip():
                 payload["reason"] = str(reason).strip()[:2000]
             if source_revision:
@@ -1799,7 +1829,14 @@ class Controller:
                 if not contract["workload"] or not contract["resources"]:
                     raise Rejection("a validation ticket needs a workload and a resource")
             dep_ids = ([str(d) for d in deps] if deps is not None else list(t.deps))
-            eligibility.check_deps(state, dep_ids)   # existence; cycles rechecked at claim
+            eligibility.check_deps(state, dep_ids)
+            if deps is not None:
+                # #244: an amended dep can close a cycle through a stored
+                # qualification blocker (A blocked-by B; amend B deps [A]).
+                # The override below drops tid's own stored edges, so carry
+                # its surviving blockers along.
+                self._check_plan_acyclic(state, {str(tid): dep_ids + [
+                    str(b) for b in (t.qualification or {}).get("blockers") or []]})
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
             payload = {"contract": contract, "contract_digest": digest,
                        "contract_rev": t.contract_rev + 1, "by": actor.get("id", ""),
@@ -1904,6 +1941,14 @@ class Controller:
                 dep_ids = ([str(d) for d in m["deps"]] if m.get("deps") is not None
                            else list(t.deps))
                 eligibility.check_deps(state, dep_ids)
+                if m.get("deps") is not None:
+                    # #244: amended deps are candidate edges too - without
+                    # this the acyclic check below only saw the adds, and
+                    # "amend B deps [A]" closed cycles through stored
+                    # blockers. Surviving blockers ride along (the override
+                    # in _check_plan_acyclic drops the ticket's old edges).
+                    new_deps[str(t.id)] = dep_ids + [
+                        str(b) for b in (t.qualification or {}).get("blockers") or []]
                 conflict = planning.write_conflict(state, new_files, exclude=t.id)
                 if conflict:
                     raise Rejection(f"proposal amend of {t.id} write-conflicts with open "
@@ -2117,8 +2162,13 @@ class Controller:
 
     def _check_plan_acyclic(self, state: model.State, new_deps: dict) -> None:
         """DFS over existing tickets plus the proposed tickets' deps; refuse a
-        proposal that introduces a dependency cycle (including among new ones)."""
-        graph = {tid: [str(d) for d in t.deps] for tid, t in state.tickets.items()}
+        proposal that introduces a dependency cycle (including among new ones).
+        A recorded qualification's named blockers act as wait-for edges too:
+        they gate re-qualification exactly like deps, so a cycle through them
+        is the same deadlock. Unknown ids stay terminal."""
+        graph = {tid: [str(d) for d in t.deps] + [
+                     str(b) for b in (getattr(t, "qualification", None) or {}).get("blockers") or []]
+                 for tid, t in state.tickets.items()}
         graph.update({str(k): [str(d) for d in v] for k, v in new_deps.items()})
         seen: set[str] = set()
         stack: set[str] = set()

@@ -95,6 +95,8 @@ def cmd_ticket_qualify(f: Codic, a) -> int:
         g = Path(a.guidance_file).read_text(errors="replace")
     return _emit(c.ticket_qualify(_op(a), a.id, by=a.by, outcome=a.outcome,
                                   guidance=(g or None),
+                                  blocked_by=(getattr(a, "blocked_by", None)
+                                              or None),
                                   reason=(getattr(a, "reason", "") or None),
                                   contract=(getattr(a, "contract", "") or None),
                                   source_revision=(getattr(a, "source_revision", "")
@@ -1439,6 +1441,12 @@ def build_parser() -> argparse.ArgumentParser:
     tq.add_argument("--guidance-file", dest="guidance_file", default="")
     tq.add_argument("--reason", default="",
                     help="required for blocked outcomes: what would unblock")
+    tq.add_argument("--blocked-by", dest="blocked_by", action="append",
+                    default=[], metavar="TICKET",
+                    help="blocked_dependency only: name the blocking ticket(s) "
+                         "(repeatable; ride the qualification, never overwrite "
+                         "declared deps; the re-qualify runs on their real "
+                         "completion)")
     tq.add_argument("--contract", default="",
                     help="contract digest prefix the report was written against")
     tq.add_argument("--source-revision", dest="source_revision", default="",
