@@ -28,13 +28,15 @@ from pathlib import Path
 # writes {ok, results:[{hook, rc}]} atomically. Bounded per hook by timeout.
 _CHILD = r"""
 import json, os, subprocess, sys
-result_path, timeout, *hooks = sys.argv[1:]
+result_path, timeout, env_json, *hooks = sys.argv[1:]
 timeout = float(timeout)
+env = os.environ.copy()
+env.update(json.loads(env_json))
 results, ok = [], True
 for h in hooks:
     try:
         rc = subprocess.run(["bash", "-c", h], capture_output=True,
-                            text=True, timeout=timeout).returncode
+                            text=True, timeout=timeout, env=env).returncode
     except subprocess.TimeoutExpired:
         rc = 124
     results.append({"hook": h, "rc": rc})
@@ -55,6 +57,8 @@ result_path, plan_path, prefix, timeout = sys.argv[1:5]
 timeout = float(timeout)
 plan = json.load(open(plan_path))
 outdir = os.path.dirname(result_path)
+env = os.environ.copy()
+env.update(plan.get("env") or {})   # #248: authenticated handoff inputs
 
 def run(cmd, kind, index):
     out_path = os.path.join(outdir, f"{prefix}.{kind}.{index}.out")
@@ -62,7 +66,7 @@ def run(cmd, kind, index):
     started = time.time()
     try:
         cp = subprocess.run(["bash", "-c", cmd], capture_output=True,
-                            text=True, timeout=timeout)
+                            text=True, timeout=timeout, env=env)
         rc, out, err = cp.returncode, cp.stdout, cp.stderr
     except subprocess.TimeoutExpired as e:
         rc = 124
@@ -123,17 +127,20 @@ class Supervisor:
 
     def launch_window(self, session: str, *, pre: list[str], workload: str,
                       restore: list[str], health: list[str],
-                      timeout: int = 300) -> int:
+                      timeout: int = 300, env: dict | None = None) -> int:
         """Run an exclusive window in ONE detached process: pre-execution,
         workload, then restore+health. Restoration is unconditional, so the
         external state is restored even if the controller dies after the
-        service was stopped. The result file is the reconciler's evidence."""
+        service was stopped. The result file is the reconciler's evidence.
+        `env` (#248) adds the authenticated handoff inputs for the whole
+        window - inputs only; restore never depends on them being valid."""
         self.clear(session)
         plan_path = self.results / f"{session}.plan.json"
         plan_path.write_text(json.dumps({"pre": list(pre or []),
                                          "workload": workload or "",
                                          "restore": list(restore or []),
-                                         "health": list(health or [])}))
+                                         "health": list(health or []),
+                                         "env": dict(env or {})}))
         argv = [sys.executable, "-c", _WINDOW_CHILD, str(self._rp(session)),
                 str(plan_path), session, str(timeout)]
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
@@ -142,11 +149,15 @@ class Supervisor:
         self._pp(session).write_text(f"{proc.pid}\n")
         return proc.pid
 
-    def launch(self, session: str, hooks: list[str], timeout: int = 120) -> int:
+    def launch(self, session: str, hooks: list[str], timeout: int = 120,
+               env: dict | None = None) -> int:
         """Start a detached supervisor for a hook phase. No hooks -> nothing to
-        run; the caller treats that as immediate success."""
+        run; the caller treats that as immediate success. `env` (#248) adds
+        the authenticated handoff inputs to the hook process environment;
+        it is layered over the inherited env, never replaces it."""
         self.clear(session)
-        argv = [sys.executable, "-c", _CHILD, str(self._rp(session)), str(timeout), *hooks]
+        argv = [sys.executable, "-c", _CHILD, str(self._rp(session)), str(timeout),
+                json.dumps(dict(env or {})), *hooks]
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)

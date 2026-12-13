@@ -24,8 +24,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import (__version__, attloop, contracts, eligibility, laws, model,
-               projections, resources as res_mod)
+from . import (__version__, attloop, contracts, eligibility, handoff, laws,
+               model, projections, resources as res_mod)
 from .controller import Controller, Outcome, Rejection
 from .journal import Journal, JournalError
 from .paths import Codic
@@ -675,6 +675,190 @@ def cmd_resources(f: Codic, a) -> int:
             "reason": e.get("reason", ""),
         }
     print(json.dumps(out, sort_keys=True))
+    return 0
+
+
+# -- #248: authenticated handoff + authoritative read-only queries ---------
+
+def admission_view(f: Codic, res: str):
+    """Shared fail-closed admission answer for the CLI AND the socket:
+    (view, None) when the journal is readable and the resource is known,
+    else (None, reason). Missing journal, unreadable state, or unknown
+    resource is never an admit."""
+    try:
+        c = Controller(f)
+        if not f.events_dir.exists():
+            return None, f"admission-unknown: no journal at {f.events_dir}"
+        state = c.state()
+        if res not in state.resource_ledger \
+                and res not in c.capacity.resources:
+            return None, ("admission-unknown: no such resource in capacity "
+                          "or ledger")
+        return handoff.admission(state, res), None
+    except Exception as e:
+        return None, f"admission-unknown: {e}"
+
+
+def cmd_handoff_verify(f: Codic, a) -> int:
+    """Verify a supervisor handoff against the authoritative journal. The
+    reason for every refusal is recorded in the reply (signature,
+    stale-epoch, future-epoch, quarantine-drift, fenced-since-issue,
+    drain-drift, unknown-ticket)."""
+    state = Controller(f).state()
+    ok, reason, payload = handoff.verify(f, a.payload, a.sig, state=state)
+    rep: dict = {"ok": ok, "reason": reason, "handoff": payload}
+    if ok and payload.get("resource"):
+        rep["admission"] = handoff.admission(state, payload["resource"])
+    print(json.dumps(rep, sort_keys=True))
+    return 0 if ok else 1
+
+
+def cmd_query(f: Codic, a) -> int:
+    """Authoritative, read-only admission query - journal replay only, no
+    writer lock, no appends. FAILS CLOSED: a missing/unreadable journal or
+    an unknown resource answers admission-unknown with exit 2, so hooks and
+    watchdogs cannot treat "could not check" as "not quarantined". With
+    --admit the exit code is the decision: 0 admit, 1 deny, 2 unknown."""
+    out, unknown = admission_view(f, str(a.resource))
+    if out is None:
+        print(json.dumps({"resource": str(a.resource), "admit": False,
+                          "reason": unknown}, sort_keys=True))
+        return 2
+    print(json.dumps(out, sort_keys=True))
+    return 0 if (out["admit"] or not a.admit) else 1
+
+
+SERVE_COMMANDS = ("ping", "ticket", "resources", "admission", "handoff")
+
+
+def serve_respond(f: Codic, req: dict, peer_uid) -> dict:
+    """One read-only query round. Everything that could mutate - claim,
+    submit, verdict, drain, amend - is unreachable from here by
+    construction: this dispatch only ever reads replayed state. The peer
+    uid (SO_PEERCRED) is echoed for attribution. Like the CLI, every
+    "cannot read state" answer is an error, never a permissive default."""
+    out: dict = {"peer_uid": peer_uid}
+    cmd = str(req.get("cmd") or "")
+    if cmd not in SERVE_COMMANDS:
+        out.update({"ok": False,
+                    "error": f"{cmd!r} is not a read-only command "
+                             f"(allowed: {', '.join(SERVE_COMMANDS)})"})
+        return out
+    if cmd != "ping" and not f.events_dir.exists():
+        # a wrong or empty --codic root must not masquerade as a healthy
+        # all-free ledger (fail CLOSED, same contract as the CLI exit 2)
+        out.update({"ok": False,
+                    "error": f"state unavailable: no journal at {f.events_dir}"})
+        return out
+    try:
+        c = Controller(f)
+        if cmd == "ping":
+            out.update({"ok": True, "pong": True})
+        elif cmd == "ticket":
+            t = c.state().get(str(req.get("id") or ""))
+            if t is None:
+                out.update({"ok": False, "error": "no such ticket"})
+            else:
+                out.update({"ok": True, "ticket": t.projection()})
+        elif cmd == "resources":
+            ledger = c.state().resource_ledger
+            out.update({"ok": True, "resources": {
+                n: {"phase": e.get("phase", "free"),
+                    "holders": e.get("holders", {}),
+                    "drained": bool(e.get("drained")),
+                    "drain_by": e.get("drain_by", ""),
+                    "reason": e.get("reason", "")}
+                for n, e in sorted(ledger.items())}})
+        elif cmd == "admission":
+            view, unknown = admission_view(f, str(req.get("resource") or ""))
+            if view is None:
+                out.update({"ok": False, "error": unknown})
+            else:
+                out.update({"ok": True, "admission": view})
+        elif cmd == "handoff":
+            ok, reason, payload = handoff.verify(
+                f, str(req.get("payload") or ""), str(req.get("sig") or ""))
+            out.update({"ok": ok, "reason": reason, "handoff": payload})
+    except Exception as e:
+        # fail closed: a query that cannot read state reports unavailability,
+        # never a permissive default
+        out.update({"ok": False, "error": f"state unavailable: {e}"})
+    return out
+
+
+def cmd_serve(f: Codic, a) -> int:
+    """Read-only query socket for the #248 deploy split: run this under the
+    controller identity, which owns .codic state at 0600; worker sessions
+    get only the socket - they can ask, never write. One newline-delimited
+    JSON request per connection: {"cmd": "ticket"|"resources"|"admission"
+    |"handoff"|"ping", ...}. Never takes the writer lock, never appends."""
+    import socket
+    import struct
+    path = Path(a.socket)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        # bind(2) follows symlinks: a planted link in a shared dir would
+        # move the controller's socket to an attacker-chosen path
+        print(f"{path}: refusing to bind through a symlink", file=sys.stderr)
+        return 2
+    if path.exists():
+        try:    # never steal a live socket: probe before unlinking
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.connect(str(path))
+            probe.close()
+            print(f"{path}: a server already answers there", file=sys.stderr)
+            return 1
+        except OSError:
+            path.unlink()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(path))
+        # mode BEFORE listen: no window where a loose umask admits strangers
+        os.chmod(path, 0o660 if a.group_readable else 0o600)
+    except OSError as e:
+        print(f"{path}: bind failed: {e}", file=sys.stderr)
+        srv.close()
+        return 2
+    srv.listen(8)
+
+    def _bye(signum, frame):
+        raise KeyboardInterrupt      # run the finally block: drop the socket
+    signal.signal(signal.SIGTERM, _bye)
+    print(json.dumps({"serving": str(path), "read_only": True,
+                      "commands": list(SERVE_COMMANDS)}), flush=True)
+    try:
+        while True:
+            conn, _ = srv.accept()
+            try:
+                conn.settimeout(5)   # a silent peer cannot starve the
+                uid = None           # surface for everyone else
+                try:
+                    _pid, uid, _gid = struct.unpack(
+                        "iII", conn.getsockopt(socket.SOL_SOCKET,
+                                               socket.SO_PEERCRED, 12))
+                except OSError:
+                    pass
+                with conn.makefile("rwb") as rf:
+                    line = rf.readline(65536)
+                    if line:
+                        try:
+                            req = json.loads(line)
+                        except Exception:
+                            req = {}
+                        rep = serve_respond(f, req if isinstance(req, dict)
+                                            else {}, uid)
+                        rf.write((json.dumps(rep, sort_keys=True)
+                                  + "\n").encode())
+                        rf.flush()
+            except Exception:      # one broken or hostile connection must
+                pass               # never take the query surface down
+            finally:
+                conn.close()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.close()
+        path.unlink(missing_ok=True)
     return 0
 
 
@@ -1588,6 +1772,28 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("board"); b.set_defaults(fn=cmd_board)
     st = sub.add_parser("status"); st.set_defaults(fn=cmd_status)
     rs = sub.add_parser("resources"); rs.set_defaults(fn=cmd_resources)
+    # #248: authenticated handoff verification + read-only admission query
+    hd = sub.add_parser("handoff")
+    hds = hd.add_subparsers(dest="action", required=True)
+    hv = hds.add_parser("verify")
+    hv.add_argument("payload", help="base64 CODIC_HANDOFF blob")
+    hv.add_argument("--sig", required=True, help="CODIC_HANDOFF_SIG value")
+    hv.set_defaults(fn=cmd_handoff_verify)
+    qy = sub.add_parser("query")
+    qys = qy.add_subparsers(dest="kind", required=True)
+    qa = qys.add_parser("admission")
+    qa.add_argument("resource")
+    qa.add_argument("--admit", action="store_true",
+                    help="exit code is the decision: 0 admit, 1 deny, "
+                         "2 admission-unknown (fails closed)")
+    qa.set_defaults(fn=cmd_query)
+    sv = sub.add_parser("serve")
+    sv.add_argument("--socket", required=True,
+                    help="unix socket path for the read-only query surface")
+    sv.add_argument("--group-readable", action="store_true",
+                    help="mode 0660 so a workers group may connect "
+                         "(default 0600, controller uid only)")
+    sv.set_defaults(fn=cmd_serve)
     bd = sub.add_parser("budget")
     bd.add_argument("action", choices=["list", "spend"])
     bd.add_argument("key", nargs="?", default="")

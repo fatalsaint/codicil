@@ -288,6 +288,30 @@ quarantines the lane ("payload window held past the deadline"), and a
 dead payload releases the lock with its process, so recovery still
 completes.
 
+Device admission inputs and the identity split (#248): the runner now
+signs every device handoff. Pre-exec hooks and window workloads receive
+`CODIC_HANDOFF`/`CODIC_HANDOFF_SIG` (plus plain `CODIC_TICKET`,
+`CODIC_EPOCH`, `CODIC_RESOURCE`, `CODIC_ISSUER`, `CODIC_QUARANTINE`)
+built from journal state at issue time; the HMAC key lives at
+`state/handoff.key` (0600, created on first use, stable across restarts).
+A hook gate calls `codic handoff verify "$CODIC_HANDOFF" --sig
+"$CODIC_HANDOFF_SIG"` - every refusal names its reason (`signature`,
+`stale-epoch`, `future-epoch`, `quarantine-drift`, `fenced-since-issue`,
+`drain-drift`), and verification re-reads the journal, so a correctly
+signed stale snapshot is still refused. Fleet hooks must stop defaulting
+`${CODIC_EPOCH:-0}` and watchdogs must stop trusting hook-updated
+mirrors: `codic query admission gpu0 --admit` answers from the journal
+(0 admit, 1 deny, 2 admission-unknown - exit 2 means "cannot read",
+never "safe"; a recovery path on 2 holds the fence). Same-UID workers
+share nothing: mode bits do not isolate them from journal or key. The
+supported deploy shape (`deploy/` in this repo): the controller identity
+owns `.codic` state at 0600, `codic serve --socket PATH
+--group-readable` exposes the read-only query surface (ticket, resources,
+admission, handoff, ping - SO_PEERCRED uid echoed in every reply), and
+worker sessions join only the socket group. The socket cannot mutate:
+the allowlist dispatch never takes the writer lock, and the journal is
+byte-identical while serving (pinned by the bounded tests).
+
 The build cache is garbage collected (#211): the fleet's build wrapper
 keys one cargo target dir per worktree path under
 `[harness] cache_root`/target, and nothing used to remove them - the

@@ -40,6 +40,13 @@ class Codic:
     def state(self) -> Path:
         return self.root / "state"
 
+    # #248: HMAC key for supervisor handoffs. Lives with the authoritative
+    # state so the deploy split (controller identity owns it, workers get
+    # only the read-only socket) is the isolation boundary.
+    @property
+    def handoff_key_path(self) -> Path:
+        return self.state / "handoff.key"
+
     @property
     def events_dir(self) -> Path:
         return self.state / "events"
