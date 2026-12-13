@@ -51,6 +51,15 @@ required resources/environments, and the invariants and risks. The outcome
 is one of `qualified`, `self_sufficient`, `blocked_dependency`,
 `blocked_reservation`, `research_required`, `contract_correction`,
 `maintainer_decision`; a blocked outcome must name what would unblock it.
+**2026-12-13 (#244):** `blocked_dependency` now names its blocker
+STRUCTURALLY - `codic ticket qualify T --outcome blocked_dependency
+--blocked-by TICKET` (repeatable; stored into the ticket's deps). The
+re-qualification check treats a dependency block as mechanically cleared
+only when a dep exists and all deps are done: a blocked_dependency that
+never named a dep PARKS (it waits for an amendment, a new digest, or a
+maintainer action) instead of re-dispatching a full architect session
+every few minutes forever - the live fleet burned one sol architect run
+per ~5 minutes on T53 this way. The architect prompt states the rule.
 The architect may fix what it finds through the existing `codic propose` /
 `codic ticket amend` paths, under the same standing-authority rules as
 everyone else.
@@ -205,7 +214,17 @@ record, and there the intent is kept as the only pointer to the
 worktree. Operator note: a rejected revision is deduped by the verdict
 guard, so an evidence-only fix (amending nothing, re-submitting the same
 commit) can never land - the fix needs a NEW commit sha on top of the
-rejection before the resubmit is accepted.
+rejection before the resubmit is accepted. **2026-12-13 (#247):** that
+dedup is now bound to the verdict's contract, not the sha for eternity. A
+contract amendment that changes the contract or deps invalidates verdicts
+recorded under the old digest, and it now drops their rejected-revision
+pointers too - the review reruns against the new contract and re-binds.
+A PA ruling delivered through the contract channel that sanctions
+previously-rejected content therefore unblocks the SAME revision under
+the new digest instead of deadlocking every future attempt (fleet T17,
+revision 9308a701: ruling-invalidated rejection + complete tree =
+infinite infra-attempt cycle). Priority-only and profile-only amendments
+change no digest and keep the pointer.
 
 Device work runs on the lane (#210): a ticket that needs the device
 declares it on the contract - `--resource gpu0` or `--requires-device`

@@ -305,6 +305,16 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
         or bool(contract.get("evidence_only")) != old_eo)
     if invalidate or req_exec:
         t.review = {}
+        # #247: the rejected-commit pointers ARE verdict state - the submit
+        # dedup refuses work purely because of them. A digest/dependency
+        # amendment invalidates verdicts recorded under the old contract
+        # (the review reruns against the new one and re-binds), so the
+        # pointers must die with the verdicts they derive from; otherwise a
+        # rejection of a ruling-invalidated shape deadlocks every future
+        # attempt on the same sha (fleet T17, revision 9308a701).
+        t.findings = [x for x in t.findings
+                      if not (isinstance(x, dict)
+                              and x.get("rejected_commit"))]
         if t.status in ("implementing", "review_ready", "approval_ready",
                         "merge_ready", "merging"):
             t.status = "proposed"
@@ -414,6 +424,12 @@ def apply(state: State, ev: Event) -> State:
                            "reason": str(p.get("reason", "")),
                            "revision": str(p.get("source_revision", "")),
                            "at": at}
+        if p.get("blocked_by"):
+            # #244: the architect names its blocker STRUCTURALLY so
+            # deps_done reflects it; the park/re-qualify cycle runs on real
+            # dep completion instead of an empty-list vacuity.
+            t.deps = list(dict.fromkeys(str(d) for d in p["blocked_by"]
+                                        if str(d) and str(d) != t.id))
         t.scoped_digest = str(p["contract_digest"])   # display compat
         if p.get("guidance"):
             t.guidance = str(p["guidance"])

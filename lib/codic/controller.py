@@ -504,16 +504,18 @@ class Controller:
 
     def ticket_qualify(self, op_id, tid, *, by, outcome, guidance=None,
                        reason=None, contract=None, source_revision=None,
-                       actor) -> Outcome:
+                       blocked_by=None, actor) -> Outcome:
         """Record the architect's QUALIFICATION of a ticket (#179): an
         explicit outcome bound to the contract digest and the source
         revision investigated. Unlike ticket_scope (advisory enrichment,
         kept for compatibility), this is the admission gate when the
         project enforces qualification: only qualified/self_sufficient
         admit; every other outcome is a named block a maintainer can see.
-        Structured proposals (deps, scope, research tickets) travel via
-        the existing propose/amend paths under their own authority rules -
-        qualification records the verdict, not side effects."""
+        #244: a blocked_dependency may name its blocker STRUCTURALLY via
+        blocked_by (stored into ticket deps so deps_done and the
+        re-qualify check follow real completion); scope/redesign proposals
+        still travel via the existing propose/amend paths under their own
+        authority rules."""
         def build(state: model.State):
             t = state.get(tid)
             if t is None:
@@ -539,7 +541,20 @@ class Controller:
             if o not in planning.QUAL_ELIGIBLE and not str(reason or "").strip():
                 raise Rejection(f"outcome {o!r} must carry --reason: the block "
                                 f"has to name what would unblock it")
+            # #244: structural blocker capture. Only a dependency block may
+            # name deps; self-deps would park the ticket on itself forever.
+            deps_named = list(dict.fromkeys(
+                str(x).strip() for x in (blocked_by or []) if str(x).strip()))
+            if deps_named:
+                if o != "blocked_dependency":
+                    raise Rejection(
+                        f"--blocked-by is only meaningful for "
+                        f"blocked_dependency, not {o!r}")
+                if str(tid) in deps_named:
+                    raise Rejection(f"{tid} cannot block on itself")
             payload = {"by": str(by), "contract_digest": d, "outcome": o}
+            if deps_named:
+                payload["blocked_by"] = deps_named
             if str(reason or "").strip():
                 payload["reason"] = str(reason).strip()[:2000]
             if source_revision:

@@ -203,5 +203,12 @@ def qual_requalify(state, t) -> bool:
         return reservation_conflict(state, model.effective_scope(t),
                                     exclude=t.id) is None
     if o in ("blocked_dependency", "research_required"):
-        return model.deps_done(state, t)
+        # #244: deps_done is VACUOUSLY true for an empty deps list, so a
+        # blocked_dependency that never named its blocker re-dispatched the
+        # architect forever (fleet: one sol architect session every ~5 min
+        # on T53/T52). Without a STRUCTURAL dep there is nothing that can
+        # verifiably clear: park until an amendment/new digest/maintainer
+        # action, per this function's own contract. Name the dep via
+        # `ticket qualify --blocked-by` to restore the mechanical re-check.
+        return bool(t.deps) and model.deps_done(state, t)
     return False
