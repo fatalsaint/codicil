@@ -139,6 +139,9 @@ def delta_is_mechanical(repo, impl: str, resolution: str, *, target: str = "",
     SUBSTANTIVE (conservative). Unknown objects raise; callers treat errors
     as substantive."""
     repo = Path(repo)
+    if conflict_paths and not target:
+        raise RuntimeError("conflict paths given without an integration "
+                           "target: cannot prove target content preserved")
     touched = subprocess.run(
         ["git", "-C", str(repo), "diff-tree", "-z", "--no-commit-id",
          "--name-only", "-r", impl],
@@ -155,6 +158,11 @@ def delta_is_mechanical(repo, impl: str, resolution: str, *, target: str = "",
         return False
     if target:
         from collections import Counter
+        mb = _git(repo, "merge-base", impl, target)
+        if mb.returncode != 0:
+            raise RuntimeError(f"merge-base {impl} {target}: "
+                               f"{mb.stderr.strip()}")
+        merge_base = mb.stdout.strip()
         for path in conflict_paths:
             path = str(path)
             tgt = _git(repo, "show", f"{target}:{path}")
@@ -170,6 +178,36 @@ def delta_is_mechanical(repo, impl: str, resolution: str, *, target: str = "",
                 return False
             if any(r_lines[line] < n for line, n in t_lines.items()):
                 return False          # target content lost: substantive
+            # (c) deletion-revert: lines the TARGET removed from the
+            # merge base must stay removed. Keeping the impl side over a
+            # target-side deletion (the classic `checkout --ours`) would
+            # otherwise resurrect another ticket's accepted deletion.
+            bas = _git(repo, "show", f"{merge_base}:{path}")
+            if bas.returncode != 0:
+                return False          # cannot prove the delta: substantive
+            try:
+                b_lines = Counter(l.strip() for l in
+                                  bas.stdout.split("\n") if l.strip())
+            except Exception:  # noqa: BLE001
+                return False
+            deleted = b_lines - t_lines
+            if deleted & r_lines:
+                return False          # resurrection: substantive
+        # (d) sneaked edits: outside the implementation's own paths a
+        # mechanical resolution must equal the target exactly (modulo
+        # whitespace) - any other change (e.g. rewriting a file another
+        # ticket merged) is authored work and reads substantive.
+        rc_changed = _git(repo, "diff", "-z", "--name-only", impl, resolution)
+        if rc_changed.returncode != 0:
+            return False
+        changed = [p for p in rc_changed.stdout.split("\0") if p]
+        outside = [p for p in changed if p not in set(paths)]
+        if outside:
+            sneaked = _git(repo, "diff", "-w", "--ignore-blank-lines",
+                           "--ignore-cr-at-eol", "--quiet", target,
+                           resolution, "--", *outside)
+            if sneaked.returncode != 0:
+                return False
     return True
 
 

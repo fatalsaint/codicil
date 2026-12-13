@@ -897,7 +897,10 @@ brief. A mechanically-unchanged delta carries the prior independent verdict
 forward (no wasted review round); its approval binds explicitly to the
 carried review revision and still cannot come from the delta author's
 family. Gates run either way. Projects without the knob keep the pre-#243
-flow.
+flow. One operator consequence: a project whose only approver-capable
+family is the delta author's will HOLD the approval (the #231
+"leaves no approver family" blocked-note) instead of letting the author's
+family bless its own delta - provision an independent approver family.
 
 ## Resources and validation windows
 

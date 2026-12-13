@@ -2507,15 +2507,19 @@ sys.exit(0 if ok else 1)
                         f"{fam!r}")
             if kind == "approve" and fam and (t.review or {}).get("family") == fam:
                 return f"model {model_id!r} shares the reviewer family {fam!r}"
-        # #243: a pane pinned before the resolution may share the DELTA
-        # author's family; retire it early instead of letting every verdict
-        # bounce off the submit-time independence check.
-        _fam = cap.family(model_id) if self.c.policy.pairing_covers_deltas else ""
-        _integ = t.integration or {}
-        if (_fam and _integ.get("resolved")
-                and _fam == _integ.get("delta_family")):
-            return (f"model {model_id!r} shares the integration delta author "
-                    f"family {_fam!r}")
+            # #243: a pane pinned before the resolution may share the DELTA
+            # author's family; retire it early instead of letting every
+            # verdict bounce off the submit-time independence check. The
+            # arm mirrors _check_independence EXACTLY (#231 doctrine): same
+            # strict-separation gate, same explicit-pairing-permit escape.
+            _integ = t.integration or {}
+            if (fam and self.c.policy.pairing_covers_deltas
+                    and _integ.get("resolved")
+                    and fam == _integ.get("delta_family")
+                    and cap.pairing(model_id,
+                                    _integ.get("delta_model")) != "permitted"):
+                return (f"model {model_id!r} shares the integration delta "
+                        f"author family {fam!r}")
         return ""
 
     def _decided_index(self, kind: str) -> dict:

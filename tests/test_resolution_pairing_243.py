@@ -314,6 +314,19 @@ def t_dispatch_and_prompt(tmp):
                 max_workers=2, bin_path=BIN)
     t2 = c2.state().get("T24")
     assert r2._delta_family(t2) == "", "default scope keeps old dispatch"
+    # precheck parity (#243 review): with strict family separation OFF the
+    # submit-time guard accepts the delta family, so the dispatch-time
+    # precheck must not retire the pane either (#231 doctrine)
+    f.policy_path.write_text(POLICY_ON)
+    f.capacity_path.write_text(CAP.replace(
+        "[harness]",
+        "[policy]\nstrict_family_separation = false\n[harness]"))
+    c3 = Controller(f)
+    r3 = Runner(c3, MockBackend(f.sessions_dir), cwd=str(f.root),
+                max_workers=2, bin_path=BIN)
+    t3 = c3.state().get("T24")
+    assert r3._verdict_blocked("review", t3, "g") == "", \
+        "strict-off dispatch must match the strict-off submit-time guard"
     # the focused review brief names the delta author
     p = agent_worker.resolution_review_prompt(
         "T24", t.projection(), res, "", "laws", evidence="e",
@@ -356,30 +369,75 @@ def t_mechanical_probe(tmp):
     other = git(repo, "rev-parse", "HEAD").stdout.strip()
     assert worktree.delta_is_mechanical(repo, impl, other), \
         "restricted-to-impl-paths comparison must hold"
-    # target-content preservation (#243 review): a keep-my-side resolution
-    # that drops the target's carried line is SUBSTANTIVE, never mechanical
-    git(repo, "reset", "-q", "--hard", impl)
-    (repo / "f1.txt").write_text("a\nb\nDROPPED\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "tgt-drop")
-    tgt_drop = git(repo, "rev-parse", "HEAD").stdout.strip()
-    git(repo, "reset", "-q", "--hard", impl)
-    (repo / "f2.txt").write_text("x\nres\n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "res")
-    res_c = git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert not worktree.delta_is_mechanical(repo, impl, res_c,
-                                            target=tgt_drop,
-                                            conflict_paths=["f1.txt"]), \
-        "dropping the target's accepted content must read substantive"
-    git(repo, "reset", "-q", "--hard", impl)
-    (repo / "f1.txt").write_text("a\nb\nimpl \n")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "tgt-ws")
-    tgt_ws = git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert worktree.delta_is_mechanical(repo, impl, res_c, target=tgt_ws,
-                                        conflict_paths=["f1.txt"]), \
-        "whitespace-equivalent target content is preserved"
+    # merge-shaped scenarios (#243 review): resolutions are real merge
+    # commits; every class of unreviewed revert the probe must refuse gets
+    # its own scenario
+    def scenario(name, base_files, impl_files, tgt_files, res_files):
+        b = tmp / f"sc-{name}"
+        b.mkdir()
+        git(b, "init", "-q")
+        git(b, "branch", "-M", "main")
+
+        def write(d):
+            for rel, content in d.items():
+                p = b / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+
+        write(base_files)
+        git(b, "add", "-A")
+        git(b, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "base")
+        git(b, "checkout", "-q", "-b", "impl")
+        write(impl_files)
+        git(b, "add", "-A")
+        git(b, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "impl")
+        impl_s = git(b, "rev-parse", "HEAD").stdout.strip()
+        git(b, "checkout", "-q", "main")
+        write(tgt_files)
+        git(b, "add", "-A")
+        git(b, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "target")
+        tgt_s = git(b, "rev-parse", "HEAD").stdout.strip()
+        git(b, "merge", impl_s, check_rc=False)
+        write(res_files)
+        git(b, "add", "-A")
+        git(b, "-c", "user.email=r@r", "-c", "user.name=r", "commit",
+            "-m", "resolve")
+        return b, impl_s, tgt_s, git(b, "rev-parse", "HEAD").stdout.strip()
+
+    # honest mechanical: target's accepted change is whitespace-equivalent
+    # on the conflicted line; keep-impl preserves target content exactly
+    b2, i2, t2, r2 = scenario("mech", {"f.py": "a\nb\n"},
+                              {"f.py": "a\nb\nimpl\n"},
+                              {"f.py": "a\nb\nimpl \n"},
+                              {"f.py": "a\nb\nimpl\n"})
+    assert worktree.delta_is_mechanical(b2, i2, r2, target=t2,
+                                        conflict_paths=["f.py"]), \
+        "keep-impl over a whitespace-equivalent target line is mechanical"
+    # add-drop: keep-impl loses the target's added line
+    b3, i3, t3, r3 = scenario("drop", {"f.py": "a\nb\n"},
+                              {"f.py": "a\nb\nimpl\n"},
+                              {"f.py": "a\nb\nDROPPED\n"},
+                              {"f.py": "a\nb\nimpl\n"})
+    assert not worktree.delta_is_mechanical(b3, i3, r3, target=t3,
+                                            conflict_paths=["f.py"]), \
+        "dropping the target's accepted line must read substantive"
+    # deletion-revert: target deleted a base line, keep-impl resurrects it
+    b4, i4, t4, r4 = scenario("delrev", {"f.py": "a\nb\ngone\n"},
+                              {"f.py": "a\nb\ngone\nimpl\n"},
+                              {"f.py": "a\nb\n"},
+                              {"f.py": "a\nb\ngone\nimpl\n"})
+    assert not worktree.delta_is_mechanical(b4, i4, r4, target=t4,
+                                            conflict_paths=["f.py"]), \
+        "resurrecting a target-side deletion must read substantive"
+    # sneaked edit: resolution rewrites a file outside the implementation's
+    # paths (another ticket's merged work)
+    b5, i5, t5, r5 = scenario("sneak", {"f.py": "a\nb\n", "g.py": "x\n"},
+                              {"f.py": "a\nb\nimpl\n"},
+                              {"f.py": "a\nb\nimpl \n", "g.py": "x\nV2\n"},
+                              {"f.py": "a\nb\nimpl\n", "g.py": "x\nREWRITTEN\n"})
+    assert not worktree.delta_is_mechanical(b5, i5, r5, target=t5,
+                                            conflict_paths=["f.py"]), \
+        "rewriting another ticket's merged file must read substantive"
     # non-ASCII paths (#243 review): git-quoted pathspecs silently matched
     # nothing and made EVERY unicode-path delta read mechanical
     git(repo, "reset", "-q", "--hard", impl)
