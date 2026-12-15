@@ -24,7 +24,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import capacity as capacity_mod
-from . import budgets, contracts, costing, eligibility, laws, model, planning, policy as policy_mod, projections
+from . import (budgets, contracts, costing, eligibility, knowledge, laws, model,
+               planning, policy as policy_mod, projections)
 from . import resources as res_mod
 from . import attloop
 from . import evidence as evstore
@@ -2221,3 +2222,219 @@ class Controller:
             stack.discard(n)
         for n in graph:
             visit(n)
+
+    # -- Phase 4: knowledge and continuity (docs/design/knowledge-model.md) --
+    # Additive verbs only: none of these touch ticket lifecycle semantics.
+
+    def _knowledge_role_granted(self, roles: list, actor: dict, what: str):
+        if str(actor.get("role", "")) not in roles:
+            raise Rejection(
+                f"{what} requires a role in {sorted(roles)} "
+                f"(policy [knowledge]); actor role is {actor.get('role')!r}")
+
+    def knowledge_add(self, op_id, entry, *, actor) -> Outcome:
+        try:
+            entry = knowledge.validate_entry(entry)
+        except knowledge.KnowledgeError as e:
+            raise Rejection(str(e))
+
+        def build(state: model.State):
+            if str(entry["id"]) in state.knowledge:
+                raise Rejection(f"knowledge entry {entry['id']} already exists")
+            for link in entry.get("links") or []:
+                tgt = state.knowledge.get(str(link["target"]))
+                if tgt is None:
+                    raise Rejection(f"link target {link['target']!r} does not exist")
+                if link["type"] == "answers" and tgt.kind != "question":
+                    raise Rejection(
+                        f"answers link target {tgt.id} is a {tgt.kind}, "
+                        "not a question")
+            e = dict(entry)
+            e["asserted_by"] = {"role": str(actor.get("role", "")),
+                                "id": str(actor.get("id", "")),
+                                "op_id": op_id}
+            return ({"entry": e},
+                    {"entry": str(entry["id"]), "kind": entry["kind"],
+                     "standing": "asserted", "scope": entry.get("scope", "project")})
+        return self._transact(op_id, "knowledge.add", None, actor, build)
+
+    def knowledge_validate(self, op_id, entry_id, *, standing, evidence="",
+                           actor) -> Outcome:
+        self._knowledge_role_granted(self.policy.knowledge_validate_roles,
+                                     actor, "setting standing")
+        if standing not in ("accepted", "refuted"):
+            raise Rejection("knowledge validate sets accepted or refuted; "
+                            "disputes go through knowledge dispute")
+
+        def build(state: model.State):
+            e = state.knowledge.get(str(entry_id))
+            if e is None:
+                raise Rejection(f"no knowledge entry {entry_id!r}")
+            if e.lifecycle != "active":
+                raise Rejection(f"{entry_id} is {e.lifecycle}; standings move "
+                                "only on active entries")
+            try:
+                knowledge.validate_standing_change(e.standing, standing)
+            except knowledge.KnowledgeError as ex:
+                raise Rejection(str(ex))
+            return ({"entry_id": str(entry_id), "standing": standing,
+                     "by": str(actor.get("id", "")),
+                     "evidence": str(evidence or "")},
+                    {"entry": str(entry_id), "standing": standing})
+        return self._transact(op_id, "knowledge.validate", None, actor, build)
+
+    def knowledge_dispute(self, op_id, entry_id, *, reason, evidence="",
+                          actor) -> Outcome:
+        if not str(reason).strip():
+            raise Rejection("a dispute needs a reason")
+
+        def build(state: model.State):
+            e = state.knowledge.get(str(entry_id))
+            if e is None:
+                raise Rejection(f"no knowledge entry {entry_id!r}")
+            if e.lifecycle != "active":
+                raise Rejection(f"{entry_id} is {e.lifecycle}; nothing to dispute")
+            try:
+                knowledge.validate_standing_change(e.standing, "disputed")
+            except knowledge.KnowledgeError as ex:
+                raise Rejection(str(ex))
+            return ({"entry_id": str(entry_id), "reason": str(reason),
+                     "by": str(actor.get("id", "")),
+                     "evidence": str(evidence or "")},
+                    {"entry": str(entry_id), "standing": "disputed"})
+        return self._transact(op_id, "knowledge.dispute", None, actor, build)
+
+    def knowledge_withdraw(self, op_id, entry_id, *, reason, actor) -> Outcome:
+        if not str(reason).strip():
+            raise Rejection("a withdrawal needs a reason")
+
+        def build(state: model.State):
+            e = state.knowledge.get(str(entry_id))
+            if e is None:
+                raise Rejection(f"no knowledge entry {entry_id!r}")
+            if e.lifecycle != "active":
+                raise Rejection(f"{entry_id} is already {e.lifecycle}")
+            author = str((e.asserted_by or {}).get("id", ""))
+            if str(actor.get("id", "")) != author and \
+                    str(actor.get("role", "")) != "maintainer":
+                raise Rejection(
+                    f"only the author ({author!r}) or a maintainer may "
+                    f"withdraw {entry_id}")
+            return ({"entry_id": str(entry_id), "reason": str(reason),
+                     "by": str(actor.get("id", ""))},
+                    {"entry": str(entry_id), "lifecycle": "withdrawn"})
+        return self._transact(op_id, "knowledge.withdraw", None, actor, build)
+
+    def knowledge_supersede(self, op_id, new_id, old_id, *, reason,
+                            actor) -> Outcome:
+        if not str(reason).strip():
+            raise Rejection("a supersession needs a reason")
+        self._knowledge_role_granted(self.policy.knowledge_supersede_roles,
+                                     actor, "supersession")
+
+        def build(state: model.State):
+            try:
+                knowledge.supersession_check(state, str(new_id), str(old_id))
+            except knowledge.KnowledgeError as ex:
+                raise Rejection(str(ex))
+            return ({"new_id": str(new_id), "old_id": str(old_id),
+                     "reason": str(reason), "by": str(actor.get("id", ""))},
+                    {"superseded": str(old_id), "by": str(new_id)})
+        return self._transact(op_id, "knowledge.supersede", None, actor, build)
+
+    def knowledge_link(self, op_id, entry_id, *, link_type, target,
+                       actor) -> Outcome:
+        def build(state: model.State):
+            e = state.knowledge.get(str(entry_id))
+            if e is None:
+                raise Rejection(f"no knowledge entry {entry_id!r}")
+            if e.lifecycle != "active":
+                raise Rejection(f"{entry_id} is {e.lifecycle}; link active entries")
+            tgt = state.knowledge.get(str(target))
+            if tgt is None:
+                raise Rejection(f"link target {target!r} does not exist")
+            if str(entry_id) == str(target):
+                raise Rejection("an entry cannot link to itself")
+            try:
+                knowledge.check_link({"type": link_type, "target": target})
+            except knowledge.KnowledgeError as ex:
+                raise Rejection(str(ex))
+            if link_type == "answers" and tgt.kind != "question":
+                raise Rejection(
+                    f"answers link target {tgt.id} is a {tgt.kind}, not a question")
+            if any(l.get("type") == link_type and l.get("target") == str(target)
+                   for l in e.links):
+                raise Rejection(f"{entry_id} already links {link_type} -> {target}")
+            return ({"entry_id": str(entry_id), "link_type": str(link_type),
+                     "target": str(target), "by": str(actor.get("id", ""))},
+                    {"entry": str(entry_id), "link": f"{link_type}:{target}"})
+        return self._transact(op_id, "knowledge.link", None, actor, build)
+
+    # -- session continuity: notes and checkpoints --------------------------
+
+    @staticmethod
+    def _cont_id(prefix: str, op_id: str) -> str:
+        import re as _re
+        return f"{prefix}-{_re.sub(r'[^0-9a-zA-Z]', '', str(op_id))[:12]}"
+
+    def _continuity_fence(self, state, ticket, worker, lease_epoch):
+        if ticket is None:
+            return None
+        if worker is None or lease_epoch is None:
+            raise Rejection("ticket-bound notes and checkpoints must carry "
+                            "--worker and --epoch (fencing)")
+        return self._fence(state, ticket, str(worker), int(lease_epoch))
+
+    def note_add(self, op_id, *, session, text, ticket=None, worker=None,
+                 lease_epoch=None, actor) -> Outcome:
+        if not str(text).strip():
+            raise Rejection("a session note needs text")
+        if len(text) > 65536:
+            raise Rejection("session note text exceeds 64 KiB; split it or "
+                            "attach evidence and reference the digest")
+        nid = self._cont_id("note", op_id)
+
+        def build(state: model.State):
+            self._continuity_fence(state, ticket, worker, lease_epoch)
+            return ({"id": nid, "session": str(session), "text": str(text),
+                     "ticket": str(ticket) if ticket else None,
+                     "lease_epoch": int(lease_epoch) if lease_epoch is not None
+                     else None},
+                    {"note": nid, "session": str(session),
+                     "ticket": str(ticket) if ticket else ""})
+        return self._transact(op_id, "note.add", None, actor, build)
+
+    def checkpoint_record(self, op_id, *, session, wip, sha="", artifacts=None,
+                          ticket=None, worker=None, lease_epoch=None,
+                          actor) -> Outcome:
+        if not str(wip).strip():
+            raise Rejection("a checkpoint needs a wip description")
+        if len(wip) > 65536:
+            raise Rejection("checkpoint wip exceeds 64 KiB; attach evidence "
+                            "and reference the digest")
+        cid = self._cont_id("ckpt", op_id)
+
+        def build(state: model.State):
+            self._continuity_fence(state, ticket, worker, lease_epoch)
+            return ({"id": cid, "session": str(session), "wip": str(wip),
+                     "sha": str(sha or ""),
+                     "artifacts": [str(a) for a in (artifacts or [])],
+                     "ticket": str(ticket) if ticket else None,
+                     "lease_epoch": int(lease_epoch) if lease_epoch is not None
+                     else None},
+                    {"checkpoint": cid, "session": str(session),
+                     "ticket": str(ticket) if ticket else ""})
+        return self._transact(op_id, "checkpoint.record", None, actor, build)
+
+    def checkpoint_verify(self, op_id, checkpoint_id, *, ok, reason="",
+                          actor) -> Outcome:
+        def build(state: model.State):
+            e = state.knowledge.get(str(checkpoint_id))
+            if e is None or e.kind != "checkpoint":
+                raise Rejection(f"no checkpoint {checkpoint_id!r}")
+            return ({"checkpoint_id": str(checkpoint_id), "ok": bool(ok),
+                     "reason": str(reason or ""),
+                     "by": str(actor.get("id", ""))},
+                    {"checkpoint": str(checkpoint_id),
+                     "verified": bool(ok)})
+        return self._transact(op_id, "checkpoint.verify", None, actor, build)

@@ -701,6 +701,187 @@ def cmd_law(f: Codic, a) -> int:
 
 
 
+# -- Phase 4: knowledge and context (core-side; docs/design/knowledge-model.md)
+
+
+def _kactor(a):
+    return {"role": getattr(a, "role", "maintainer") or "maintainer",
+            "id": str(getattr(a, "by", "") or "cli")}
+
+
+def _text_or_file(a, text_attr="body", file_attr="body_file"):
+    text = getattr(a, text_attr, "") or ""
+    if getattr(a, file_attr, ""):
+        text = Path(getattr(a, file_attr)).read_text()
+    return text
+
+
+def _kv_pairs(pairs):
+    out = {}
+    for p in pairs or []:
+        if "=" not in p:
+            raise SystemExit(f"expected key=value, got {p!r}")
+        k, v = p.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def cmd_knowledge(f: Codic, a) -> int:
+    from . import knowledge as kmod
+    c = Controller(f)
+    act = _kactor(a)
+    if a.action == "add":
+        links = []
+        for l in a.link or []:
+            if ":" not in l:
+                raise SystemExit(f"--link must be type:target, got {l!r}")
+            t, tgt = l.split(":", 1)
+            links.append({"type": t, "target": tgt})
+        entry = {"id": a.id, "kind": a.kind, "title": a.title,
+                 "body": _text_or_file(a), "scope": a.scope,
+                 "conditions": _kv_pairs(a.cond),
+                 "generalization": a.generalization or "",
+                 "links": links, "evidence": list(a.evidence or [])}
+        return _emit(c.knowledge_add(_op(a), entry, actor=act))
+    if a.action == "list":
+        rows, nxt = kmod.query(c.state(), kind=a.kind, scope=a.scope,
+                               standing=a.standing, lifecycle=a.lifecycle,
+                               limit=a.limit)
+        return _print_entries(rows, nxt)
+    if a.action == "query":
+        rows, nxt = kmod.query(c.state(), kind=a.kind, scope=a.scope,
+                               standing=a.standing, text=a.text,
+                               since=a.since, ticket=a.ticket,
+                               limit=a.limit, cursor=a.cursor or 0)
+        return _print_entries(rows, nxt)
+    if a.action == "show":
+        e = c.state().knowledge.get(a.id)
+        if e is None:
+            print(f"no entry {a.id!r}", file=sys.stderr)
+            return 1
+        print(json.dumps(e.projection(), sort_keys=True, indent=1))
+        return 0
+    if a.action == "history":
+        chain = kmod.history(c.state(), a.id)
+        for e in chain:
+            print(f"{e.id} [{e.kind}/{e.standing}/{e.lifecycle}] {e.title}")
+            for v in e.validated_by:
+                print(f"    standing -> {v['standing']} by {v['by']} "
+                      f"at {v['at']}")
+            for d in e.disputes:
+                print(f"    disputed by {d['by']} at {d['at']}: {d['reason']}")
+        return 0
+    if a.action == "validate":
+        return _emit(c.knowledge_validate(_op(a), a.id, standing=a.standing,
+                                          evidence=a.evidence or "",
+                                          actor=act))
+    if a.action == "dispute":
+        return _emit(c.knowledge_dispute(_op(a), a.id, reason=a.reason,
+                                         evidence=a.evidence or "",
+                                         actor=act))
+    if a.action == "withdraw":
+        return _emit(c.knowledge_withdraw(_op(a), a.id, reason=a.reason,
+                                          actor=act))
+    if a.action == "supersede":
+        return _emit(c.knowledge_supersede(_op(a), a.id, a.old,
+                                           reason=a.reason, actor=act))
+    if a.action == "link":
+        return _emit(c.knowledge_link(_op(a), a.id, link_type=a.type,
+                                      target=a.target, actor=act))
+    if a.action == "note":
+        if a.note_action != "add":
+            raise SystemExit("unknown note action")
+        if not (a.text or a.text_file):
+            raise SystemExit("note add needs --text or --text-file")
+        return _emit(c.note_add(_op(a), session=a.session,
+                                text=_text_or_file(a, "text", "text_file"),
+                                ticket=a.ticket, worker=a.worker,
+                                lease_epoch=a.epoch, actor=act))
+    if a.action == "checkpoint":
+        if a.checkpoint_action == "record":
+            if not a.session:
+                raise SystemExit("checkpoint record needs --session")
+            if not (a.wip or a.wip_file):
+                raise SystemExit("checkpoint record needs --wip or --wip-file")
+            return _emit(c.checkpoint_record(
+                _op(a), session=a.session, wip=_text_or_file(a, "wip", "wip_file"),
+                sha=a.sha or "", artifacts=a.artifact, ticket=a.ticket,
+                worker=a.worker, lease_epoch=a.epoch, actor=act))
+        if a.checkpoint_action == "verify":
+            if not a.id:
+                raise SystemExit("checkpoint verify needs <id>")
+            return _emit(c.checkpoint_verify(_op(a), a.id, ok=not a.missing,
+                                             reason=a.reason or "",
+                                             actor=act))
+    raise SystemExit(f"unknown knowledge action {a.action!r}")
+
+
+def _print_entries(rows, nxt) -> int:
+    for e in rows:
+        preview = (e.body or "").strip().splitlines()
+        preview = preview[0][:100] if preview else ""
+        print(f"{e.id} [{e.kind}/{e.standing}/{e.lifecycle}] "
+              f"scope={e.scope} {e.title} :: {preview}")
+    if nxt is not None:
+        print(f"-- more: codic knowledge query --cursor {nxt}")
+    return 0
+
+
+def cmd_context(f: Codic, a) -> int:
+    from . import context as ctx_mod, objectives as obj_mod
+    c = Controller(f)
+    pol = c.policy
+    if a.ticket:
+        view, budget_default = "ticket", pol.context_ticket
+    elif a.objective:
+        view, budget_default = "objective", pol.context_objective
+    elif a.session or a.anchor:
+        view, budget_default = "caller", pol.context_project
+    else:
+        view, budget_default = "project", pol.context_project
+    budget = a.budget or budget_default
+    objs = []
+    try:
+        objs = obj_mod.load(f.objectives_path)
+    except Exception:
+        pass
+    try:
+        bundle = ctx_mod.build_bundle(
+            c.state(), view=view, ticket=a.ticket, objective=a.objective,
+            session=a.session, anchors=a.anchor or (),
+            excludes=a.exclude or (), budget=budget,
+            notes_per_ticket=pol.context_notes_per_ticket,
+            values=_kv_pairs(a.value), include_superseded=a.include_superseded,
+            objectives=objs)
+    except ValueError as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps(bundle, sort_keys=True, indent=1))
+        return 3 if bundle["incomplete_context"] else 0
+    if bundle["incomplete_context"]:
+        print(json.dumps({"incomplete_context": True,
+                          "mandatory_omitted": bundle["mandatory_omitted"],
+                          "budget": bundle["budget"],
+                          "mandatory_tokens": bundle["mandatory_tokens"]},
+                         sort_keys=True))
+        print("mandatory context does not fit the budget; raise --budget or "
+              "narrow the view (never launch blind)", file=sys.stderr)
+        return 3
+    print(f"# codic context: view={bundle['view']} "
+          f"estimated_tokens={bundle['estimated_tokens']}/{bundle['budget']}")
+    cur = None
+    for item in bundle["items"]:
+        cls = item["class"]
+        if cls != cur:
+            cur = cls
+            print(f"\n## {cls}")
+        print(item["text"])
+    if bundle["remainder_hint"]:
+        print(f"\n{bundle['remainder_hint']}")
+    return 0
+
+
 def build_parser():
     """Build the Core parser; returns (parser, subparsers, mut).
 
@@ -945,6 +1126,100 @@ def build_parser():
     for name in ("start", "pause", "drain", "stop"):
         sp = sub.add_parser(name); mut(sp)
         sp.set_defaults(fn=cmd_admission, admission=name)
+
+    # Phase 4: knowledge and context (core verbs)
+    kn = sub.add_parser("knowledge")
+    ka = kn.add_subparsers(dest="action", required=True)
+    kadd = ka.add_parser("add"); mut(kadd)
+    kadd.add_argument("id"); kadd.add_argument("--kind", required=True)
+    kadd.add_argument("--title", required=True)
+    kadd.add_argument("--body", default="")
+    kadd.add_argument("--body-file", default="")
+    kadd.add_argument("--scope", default="project")
+    kadd.add_argument("--cond", action="append", metavar="K=V")
+    kadd.add_argument("--generalization", default="")
+    kadd.add_argument("--link", action="append", metavar="TYPE:TARGET")
+    kadd.add_argument("--evidence", action="append")
+    kadd.add_argument("--by", default="cli"); kadd.add_argument("--role",
+                                                               default="maintainer")
+    kadd.set_defaults(fn=cmd_knowledge)
+    kl = ka.add_parser("list")
+    kl.add_argument("--kind", default=None); kl.add_argument("--scope", default=None)
+    kl.add_argument("--standing", default=None); kl.add_argument("--lifecycle", default=None)
+    kl.add_argument("--limit", type=int, default=50)
+    kl.set_defaults(fn=cmd_knowledge)
+    kq = ka.add_parser("query")
+    kq.add_argument("--kind", default=None); kq.add_argument("--scope", default=None)
+    kq.add_argument("--standing", default=None); kq.add_argument("--text", default="")
+    kq.add_argument("--since", default=""); kq.add_argument("--ticket", default="")
+    kq.add_argument("--limit", type=int, default=50)
+    kq.add_argument("--cursor", type=int, default=0)
+    kq.set_defaults(fn=cmd_knowledge)
+    kshow = ka.add_parser("show"); kshow.add_argument("id")
+    kshow.set_defaults(fn=cmd_knowledge)
+    khist = ka.add_parser("history"); khist.add_argument("id")
+    khist.set_defaults(fn=cmd_knowledge)
+    for name, req in (("validate", True), ("dispute", True),
+                      ("withdraw", True), ("supersede", True),
+                      ("link", True)):
+        kv = ka.add_parser(name); mut(kv); kv.add_argument("id")
+        if name == "validate":
+            kv.add_argument("--standing", required=True,
+                            choices=["accepted", "refuted"])
+            kv.add_argument("--evidence", default="")
+        if name == "dispute":
+            kv.add_argument("--reason", required=True)
+            kv.add_argument("--evidence", default="")
+        if name == "withdraw":
+            kv.add_argument("--reason", required=True)
+        if name == "supersede":
+            kv.add_argument("--old", required=True)
+            kv.add_argument("--reason", required=True)
+        if name == "link":
+            kv.add_argument("--type", required=True)
+            kv.add_argument("--target", required=True)
+        kv.add_argument("--by", default="cli")
+        kv.add_argument("--role", default="maintainer")
+        kv.set_defaults(fn=cmd_knowledge)
+    knote = ka.add_parser("note"); mut(knote)
+    knote.add_argument("note_action", choices=["add"])
+    knote.add_argument("--session", required=True)
+    knote.add_argument("--text", default="")
+    knote.add_argument("--text-file", default="")
+    knote.add_argument("--ticket", default=None)
+    knote.add_argument("--worker", default=None)
+    knote.add_argument("--epoch", type=int, default=None)
+    knote.add_argument("--by", default="cli")
+    knote.add_argument("--role", default="implementer")
+    knote.set_defaults(fn=cmd_knowledge)
+    kck = ka.add_parser("checkpoint"); mut(kck)
+    kck.add_argument("checkpoint_action", choices=["record", "verify"])
+    kck.add_argument("id", nargs="?")
+    kck.add_argument("--session", default="")
+    kck.add_argument("--wip", default="")
+    kck.add_argument("--wip-file", default="")
+    kck.add_argument("--sha", default="")
+    kck.add_argument("--artifact", action="append")
+    kck.add_argument("--ticket", default=None)
+    kck.add_argument("--worker", default=None)
+    kck.add_argument("--epoch", type=int, default=None)
+    kck.add_argument("--missing", action="store_true")
+    kck.add_argument("--reason", default="")
+    kck.add_argument("--by", default="cli")
+    kck.add_argument("--role", default="maintainer")
+    kck.set_defaults(fn=cmd_knowledge)
+
+    cx = sub.add_parser("context")
+    cx.add_argument("--ticket", default=None)
+    cx.add_argument("--objective", default=None)
+    cx.add_argument("--session", default=None)
+    cx.add_argument("--anchor", action="append")
+    cx.add_argument("--exclude", action="append")
+    cx.add_argument("--budget", type=int, default=0)
+    cx.add_argument("--value", action="append", metavar="K=V")
+    cx.add_argument("--include-superseded", action="store_true")
+    cx.add_argument("--json", action="store_true")
+    cx.set_defaults(fn=cmd_context)
 
     return p, sub, mut
 

@@ -137,6 +137,26 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "decision.ack":     {"id": True, "action": True},
     "decision.resolve": {"id": True, "resolution": True},
     "notification.intent": {"key": True, "kind": True, "payload": True},
+    # Phase 4 (knowledge model): additive continuity events. Old readers
+    # reject unknown types fail-closed; replay of pre-Phase-4 journals is
+    # unaffected.
+    "knowledge.add":      {"entry": True},
+    "knowledge.validate": {"entry_id": True, "standing": True, "by": True,
+                           "evidence": False},
+    "knowledge.dispute":  {"entry_id": True, "reason": True, "by": True,
+                           "evidence": False},
+    "knowledge.withdraw": {"entry_id": True, "reason": True, "by": True},
+    "knowledge.supersede": {"new_id": True, "old_id": True, "reason": True,
+                            "by": True},
+    "knowledge.link":     {"entry_id": True, "link_type": True, "target": True,
+                           "by": True},
+    "note.add":           {"id": True, "session": True, "text": True,
+                           "ticket": False, "lease_epoch": False},
+    "checkpoint.record":  {"id": True, "session": True, "wip": True,
+                           "sha": False, "artifacts": False, "ticket": False,
+                           "lease_epoch": False},
+    "checkpoint.verify":  {"checkpoint_id": True, "ok": True, "by": True,
+                           "reason": False},
 }
 
 ACTOR_ROLES = ("maintainer", "controller", "implementer", "reviewer",

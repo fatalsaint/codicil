@@ -112,6 +112,12 @@ class Codic:
     def board_path(self) -> Path:
         return self.state / "BOARD.md"
 
+    @property
+    def knowledge_path(self) -> Path:
+        """Curated knowledge projection (Phase 4). Generated, verifiable,
+        never authoritative: the journal is the truth."""
+        return self.state / "knowledge.md"
+
     # control
     @property
     def locks_dir(self) -> Path:

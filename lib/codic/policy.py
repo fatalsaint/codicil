@@ -66,6 +66,20 @@ class Policy:
     protected: list = field(default_factory=list)
     # #243: review-pairing scope ("[pairing] scope" in policy.toml).
     pairing_scope: str = "implementation"
+    # Phase 4 (knowledge model): which actor roles may set accepted/refuted
+    # standing, and may supersede ("[knowledge]" in policy.toml). Authority is
+    # a policy grant; Core never judges engineering truth, only who may record
+    # which standing.
+    knowledge_validate_roles: list = field(
+        default_factory=lambda: ["maintainer"])
+    knowledge_supersede_roles: list = field(
+        default_factory=lambda: ["maintainer"])
+    # Phase 4 (context reconstruction): default estimated-token budgets per
+    # view and session-note retention ("[context]" in policy.toml).
+    context_ticket: int = 6000
+    context_objective: int = 8000
+    context_project: int = 10000
+    context_notes_per_ticket: int = 2
 
     @classmethod
     def load(cls, path: Path) -> "Policy":
@@ -134,6 +148,25 @@ class Policy:
             if not g or any(c in g for c in "\r\n"):
                 raise PolicyError("scope.protected entries must be non-empty globs")
             protected.append(g)
+
+        def _roles(section, key, default):
+            vals = (raw.get(section) or {}).get(key)
+            if vals is None:
+                return list(default)
+            if not isinstance(vals, list) or not all(
+                    isinstance(v, str) and v.strip() for v in vals):
+                raise PolicyError(f"[{section}] {key} must be a list of role names")
+            return [str(v).strip() for v in vals]
+
+        def _posint(section, key, default):
+            try:
+                v = int((raw.get(section) or {}).get(key, default))
+            except (TypeError, ValueError):
+                raise PolicyError(f"[{section}] {key} must be an integer")
+            if v <= 0:
+                raise PolicyError(f"[{section}] {key} must be > 0")
+            return v
+
         return cls(
             spend_classes=[str(x) for x in auth.get("spend_classes", [])],
             auto_amend=auto,
@@ -145,6 +178,14 @@ class Policy:
             caps=caps,
             protected=protected,
             pairing_scope=scope,
+            knowledge_validate_roles=_roles("knowledge", "validate_roles",
+                                            ["maintainer"]),
+            knowledge_supersede_roles=_roles("knowledge", "supersede_roles",
+                                             ["maintainer"]),
+            context_ticket=_posint("context", "ticket", 6000),
+            context_objective=_posint("context", "objective", 8000),
+            context_project=_posint("context", "project", 10000),
+            context_notes_per_ticket=_posint("context", "notes_per_ticket", 2),
         )
 
     @property

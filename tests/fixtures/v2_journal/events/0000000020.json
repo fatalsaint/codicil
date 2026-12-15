@@ -1,0 +1,1 @@
+{"actor": {"id": "runner", "role": "controller"}, "at": "2026-12-15T16:06:24Z", "op_id": "ms-T2-c-T2-e1", "payload": {}, "result": {"status": "merging", "ticket": "T2"}, "seq": 20, "ticket": "T2", "type": "ticket.merge_start", "v": 1}

@@ -1,0 +1,1 @@
+{"actor": {"id": "reconcile", "role": "controller"}, "at": "2026-12-15T16:06:24Z", "op_id": "wend-r-t2-c-t2-e1-a4415aec", "payload": {"session": "r-t2-c-t2-e1"}, "result": {"released": true, "session": "r-t2-c-t2-e1"}, "seq": 18, "ticket": null, "type": "worker.end", "v": 1}

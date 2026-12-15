@@ -1,0 +1,1 @@
+{"actor": {"id": "w-t2", "role": "implementer"}, "at": "2026-12-15T16:06:21Z", "op_id": "hb-T2-1", "payload": {"deadline": "2026-12-15T17:06:21Z", "lease_epoch": 1, "worker": "w-t2"}, "result": {"lease_deadline": "2026-12-15T17:06:21Z", "ticket": "T2"}, "seq": 6, "ticket": "T2", "type": "ticket.heartbeat", "v": 1}

@@ -9,7 +9,7 @@ projection can never disagree with the journal about what is claimable.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 import re
 
 from . import budgets, contracts, resources
@@ -153,8 +153,63 @@ class Ticket:
 
 
 @dataclass
+class KnowledgeEntry:
+    """A curated continuity record (docs/design/knowledge-model.md).
+
+    Six orthogonal axes, deliberately flat: kind, record lifecycle, validation
+    standing, authority/provenance, applicability, relationships. Core records
+    and enforces who may set what; it never judges engineering truth.
+    """
+    id: str
+    kind: str
+    lifecycle: str = "active"          # active | withdrawn | superseded
+    standing: str = "asserted"         # asserted | accepted | disputed | refuted
+    title: str = ""
+    body: str = ""
+    scope: str = "project"             # project | objective:<id> | ticket:<id>
+    conditions: dict = field(default_factory=dict)   # str -> str, literal
+    generalization: str = ""           # mandatory for negative_result
+    links: list = field(default_factory=list)        # [{type, target}]
+    evidence: list = field(default_factory=list)     # content digests
+    # provenance: who says
+    asserted_by: dict = field(default_factory=dict)  # {role, id, op_id, at}
+    validated_by: list = field(default_factory=list)  # [{standing, by, at, evidence}]
+    disputes: list = field(default_factory=list)      # [{by, reason, at, evidence}]
+    # session continuity payloads (session_note / checkpoint kinds)
+    session: str = ""
+    ticket: str = ""
+    lease_epoch: int = 0
+    sha: str = ""
+    artifacts: list = field(default_factory=list)
+    verified: dict = field(default_factory=dict)      # {ok, reason, by, at}
+    created_at: str = ""
+    updated_at: str = ""
+    created_seq: int = 0
+    updated_seq: int = 0
+
+    def projection(self) -> dict:
+        return {"id": self.id, "kind": self.kind, "lifecycle": self.lifecycle,
+                "standing": self.standing, "title": self.title,
+                "body": self.body, "scope": self.scope,
+                "conditions": dict(self.conditions),
+                "generalization": self.generalization,
+                "links": [dict(l) for l in self.links],
+                "evidence": list(self.evidence),
+                "asserted_by": dict(self.asserted_by),
+                "validated_by": [dict(v) for v in self.validated_by],
+                "disputes": [dict(d) for d in self.disputes],
+                "session": self.session, "ticket": self.ticket,
+                "lease_epoch": self.lease_epoch, "sha": self.sha,
+                "artifacts": list(self.artifacts),
+                "verified": dict(self.verified),
+                "created_at": self.created_at, "updated_at": self.updated_at,
+                "created_seq": self.created_seq, "updated_seq": self.updated_seq}
+
+
+@dataclass
 class State:
     tickets: dict = field(default_factory=dict)   # id -> Ticket
+    knowledge: dict = field(default_factory=dict)  # entry id -> KnowledgeEntry
     reservations: dict = field(default_factory=dict)  # session -> slot record
     resource_ledger: dict = field(default_factory=dict)  # resource -> lifecycle
     budgets: dict = field(default_factory=dict)  # cap instance key -> spend ledger
@@ -1080,6 +1135,91 @@ def apply(state: State, ev: Event) -> State:
                    m.get("priority_class"), m.get("by", ""), at, m.get("profile"))
     elif ev.type == "plan.trigger":
         state.plan_sig = p["sig"]
+    elif ev.type == "knowledge.add":
+        fields_ = {k: v for k, v in p["entry"].items()
+                   if k in {f.name for f in fields(KnowledgeEntry)}}
+        e = KnowledgeEntry(**fields_)
+        e.created_at = e.created_at or at
+        e.updated_at = e.updated_at or at
+        e.created_seq = ev.seq
+        e.updated_seq = ev.seq
+        state.knowledge[e.id] = e
+    elif ev.type == "knowledge.validate":
+        e = state.knowledge[str(p["entry_id"])]
+        e.standing = str(p["standing"])
+        e.validated_by.append({"standing": str(p["standing"]),
+                               "by": str(p.get("by", "")), "at": at,
+                               "evidence": str(p.get("evidence", ""))})
+        e.updated_at, e.updated_seq = at, ev.seq
+    elif ev.type == "knowledge.dispute":
+        e = state.knowledge[str(p["entry_id"])]
+        e.standing = "disputed"
+        e.disputes.append({"by": str(p.get("by", "")),
+                           "reason": str(p.get("reason", "")), "at": at,
+                           "evidence": str(p.get("evidence", ""))})
+        e.updated_at, e.updated_seq = at, ev.seq
+    elif ev.type == "knowledge.withdraw":
+        e = state.knowledge[str(p["entry_id"])]
+        e.lifecycle = "withdrawn"
+        e.updated_at, e.updated_seq = at, ev.seq
+        # a retracted correction re-activates the entry it superseded: the
+        # chain stays linear per entry (knowledge-model §7.1), so an entry
+        # with no remaining active superseder is current again
+        for other in state.knowledge.values():
+            if other.lifecycle != "superseded":
+                continue
+            if not any(x.lifecycle == "active" and any(
+                    l.get("type") == "supersedes" and l.get("target") == other.id
+                    for l in x.links)
+                    for x in state.knowledge.values()):
+                other.lifecycle = "active"
+                other.updated_at, other.updated_seq = at, ev.seq
+    elif ev.type == "knowledge.supersede":
+        old = state.knowledge[str(p["old_id"])]
+        new = state.knowledge[str(p["new_id"])]
+        old.lifecycle = "superseded"
+        old.updated_at, old.updated_seq = at, ev.seq
+        new.links.append({"type": "supersedes", "target": old.id})
+        new.updated_at, new.updated_seq = at, ev.seq
+    elif ev.type == "knowledge.link":
+        e = state.knowledge[str(p["entry_id"])]
+        e.links.append({"type": str(p["link_type"]), "target": str(p["target"])})
+        e.updated_at, e.updated_seq = at, ev.seq
+    elif ev.type == "note.add":
+        e = KnowledgeEntry(id=str(p["id"]), kind="session_note",
+                           title="session note", body=str(p["text"]),
+                           scope=(f"ticket:{p['ticket']}" if p.get("ticket")
+                                  else f"session:{p['session']}"),
+                           session=str(p["session"]),
+                           ticket=str(p.get("ticket", "")),
+                           lease_epoch=int(p.get("lease_epoch") or 0),
+                           asserted_by={"role": ev.actor.get("role", ""),
+                                        "id": str(ev.actor.get("id", "")),
+                                        "op_id": ev.op_id, "at": at})
+        e.created_at = e.updated_at = at
+        e.created_seq = e.updated_seq = ev.seq
+        state.knowledge[e.id] = e
+    elif ev.type == "checkpoint.record":
+        e = KnowledgeEntry(id=str(p["id"]), kind="checkpoint",
+                           title="checkpoint", body=str(p["wip"]),
+                           scope=(f"ticket:{p['ticket']}" if p.get("ticket")
+                                  else f"session:{p['session']}"),
+                           session=str(p["session"]),
+                           ticket=str(p.get("ticket", "")),
+                           lease_epoch=int(p.get("lease_epoch") or 0),
+                           sha=str(p.get("sha", "")),
+                           artifacts=list(p.get("artifacts") or []),
+                           asserted_by={"role": ev.actor.get("role", ""),
+                                        "id": str(ev.actor.get("id", "")),
+                                        "op_id": ev.op_id, "at": at})
+        e.created_at = e.updated_at = at
+        e.created_seq = e.updated_seq = ev.seq
+        state.knowledge[e.id] = e
+    elif ev.type == "checkpoint.verify":
+        e = state.knowledge[str(p["checkpoint_id"])]
+        e.verified = {"ok": bool(p["ok"]), "reason": str(p.get("reason", "")),
+                      "by": str(p.get("by", "")), "at": at}
+        e.updated_at, e.updated_seq = at, ev.seq
     else:  # events.from_dict already rejects unknown types; belt and braces
         raise ValueError(f"reducer: unhandled event type {ev.type}")
     state.op_results[ev.op_id] = ev.result
