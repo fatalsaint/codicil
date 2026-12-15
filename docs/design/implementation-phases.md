@@ -88,7 +88,9 @@ Contract and scope semantics per ADR 0001 Amendment B: contracts carry intent,
 outcomes, constraints, and acceptance criteria; expected file lists become
 optional coordination/conflict-detection metadata; write-scope enforcement is
 project-declared (default none) via `scope_check` preconditions; overlapping
-scopes surface as coordination conflicts, not automatic dependencies.
+scopes surface as coordination conflicts, not automatic dependencies. Role
+skills are re-derived from established field skillsets per
+`docs/design/role-skills.md`.
 
 Behavioral acceptance:
 - Policy-authority test set (`migration-validation.md` 6.6) green, including
