@@ -36,18 +36,25 @@ Dependency direction is one-way: Fleet imports Core; Core never imports Fleet.
 Core launches no processes (no `subprocess` import anywhere under
 `lib/codic/`).
 
-## 3. Temporary seams and removal phases
+## 3. Temporary seams, removal phases, and removal criteria
 
-| Seam | Location now | Removal phase |
-| --- | --- | --- |
-| `budgets` (controller reserves budget at claim) | Core | Phase 5 |
-| `costing` (used by the budgets seam) | Core | Phase 5, with budgets |
-| `capacity` (reducer fold entanglement) | Core | Phase 6 |
-| `attloop` (repeated-failure state in reducer) | Core | Phase 7 |
-| `resources` ledger | Core (permanent home: ledger of recorded facts per core-fleet-interface.md §2; execution window verbs moved to Fleet with `cmd_resource`) | n/a |
-| `codicil_cli` shim | top-level | Phase 5, when the surface splits into `codic` and `codic-fleet` |
-| `codic_fleet/__main__.py` (`codic-fleet` entry) | Fleet | Phase 5 |
-| Fleet-side read verbs (`status`, `doctor`, `plan`, `blockers`, `decisions`, `query`, `serve`) | `codic_fleet/cli.py` (they call fleet helpers) | Phase 5 surface decision |
+All seams are removed no later than Phase 7. Phase 8 (final offline
+validation and migration authorization) contains no architectural
+refactoring; production migration must not include any of these removals.
+This matches the approved sequence in `docs/design/implementation-phases.md`
+(budgets seam removal listed under Phase 5, capacity under Phase 6, attloop
+under Phase 7).
+
+| Seam | Location now | Removal phase | Removal criteria (all must hold) |
+| --- | --- | --- | --- |
+| `budgets` (controller reserves budget at claim) | Core | Phase 5 | Precondition evaluator owns claim gating; Fleet records spend via recorded facts; `verdict.record`-style generic verb carries budget events; budget-cap tests pass with the accounting path in Fleet |
+| `costing` (used by the budgets seam) | Core | Phase 5, with budgets | Moves with `budgets`; no Core module imports it after the budgets seam is gone |
+| `capacity` (reducer fold entanglement) | Core | Phase 6 | Model selection, pairings, and family maps live in the Ninox policy pack / project configuration; independence attestations replace kernel capacity checks; capacity-sweep and device-lane tests pass against the relocated configuration |
+| `attloop` (repeated-failure state in reducer) | Core | Phase 7 | Repeated-failure state is a recorded fact consumed via derived views; reducer no longer folds attempt-loop state; attempt-loop tests pass on the recorded-fact path |
+| `resources` ledger | Core (permanent home: ledger of recorded facts per core-fleet-interface.md §2; execution window verbs moved to Fleet with `cmd_resource`) | n/a (not a seam) | n/a |
+| `codicil_cli` shim | top-level | Phase 5 | `codic` and `codic-fleet` ship as separate surfaces; every verb is registered by exactly one package; surface-split tests replace the composition check |
+| `codic_fleet/__main__.py` (`codic-fleet` entry) | Fleet | Phase 5 | `codic-fleet` console script carries only execution verbs; `python -m codic_fleet` composes nothing from the Core parser |
+| Fleet-side read verbs (`status`, `doctor`, `plan`, `blockers`, `decisions`, `query`, `serve`) | `codic_fleet/cli.py` (they call fleet helpers) | Phase 5 surface decision | Each verb is assigned to one package after the surface split; no verb needs the other package's internals at call time |
 
 ## 4. Import-boundary verification
 
@@ -77,7 +84,10 @@ etc.) all pass.
 One flake observed: `test_m1.py` "worker fail then repair" failed once in the
 acceptance run with the ticket still `implementing` (timing-sensitive
 subprocess settle), passed on immediate rerun and in the prior full run.
-Pre-existing sensitivity, not introduced by the split.
+Pre-existing sensitivity, not introduced by the split. Handling policy per
+review: the failure stays on record; no automatic retry is added to the suite
+and no assertion is weakened; if it recurs it gets investigated as its own
+issue.
 
 ## 6. Baseline vs post-split comparison
 
