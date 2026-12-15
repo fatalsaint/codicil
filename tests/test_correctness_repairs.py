@@ -18,11 +18,11 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
 from codic import objectives as obj_mod  # noqa: E402
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
-from codic.merge import GitMergeBackend  # noqa: E402
+from codic_fleet.merge import GitMergeBackend  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -359,7 +359,7 @@ class FakeAgents:
 
 
 def t_repair_clone_starts_at_rejected_commit_with_findings(tmp):
-    from codic import worktree
+    from codic_fleet import worktree
     f, repo = base(tmp)
     c = Controller(f)
     a = commit_file(repo, "A", "a.txt", "A\n")
@@ -404,7 +404,7 @@ def t_repair_clone_starts_at_rejected_commit_with_findings(tmp):
 
 
 def t_repair_scope_covers_the_whole_branch(tmp):
-    from codic import worktree
+    from codic_fleet import worktree
     f, repo = base(tmp)
     # implementation A adds its file plus an out-of-scope sneaky file
     sha = git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -467,7 +467,7 @@ def t_resource_pass_ignores_ordinary_dead_workers(tmp):
 def t_worker_run_log_lands_in_submission_evidence(tmp):
     # T24: an implementer ran the full gate yet submitted evidence with
     # only `model=... commit=...`; the reviewer could not verify the tip.
-    from codic import agent_worker, worktree
+    from codic_fleet import agent_worker, worktree
     f, repo = base(tmp)
     c = Controller(f)
     c.add_ticket("add-1", "1", title="t1", role="implementer", question="Q?",

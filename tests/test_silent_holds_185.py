@@ -35,7 +35,7 @@ sys.path.insert(0, str(REPO / "lib"))
 from codic import attloop  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}

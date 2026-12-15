@@ -40,7 +40,7 @@ import os
 import secrets
 from datetime import datetime, timezone
 
-from . import resources as res_mod
+from codic import resources as res_mod
 
 ISSUER = "supervisor:runner"
 FIELDS = ("ticket", "epoch", "resource", "issuer", "issued_at",
@@ -130,7 +130,7 @@ def verify(f, handoff_b64: str, sig: str, state=None):
     if not tid:
         return False, "no-ticket", payload
     if state is None:
-        from .controller import Controller      # lazy: cli imports both
+        from codic.controller import Controller      # lazy: cli imports both
         state = Controller(f).state()
     t = state.tickets.get(tid)
     if t is None:

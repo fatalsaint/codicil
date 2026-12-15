@@ -34,8 +34,8 @@ sys.path.insert(0, str(REPO / "lib"))
 from codic.capacity import usage_from  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.reconciler import reconcile  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.reconciler import reconcile  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 
@@ -290,7 +290,7 @@ def t_doctor_reports_recover_zombie(tmp):
     import io
     import json
     from types import SimpleNamespace
-    from codic.cli import cmd_doctor
+    from codic_fleet.cli import cmd_doctor
     f, c, r, ag, impl = conflicted(tmp)
     name = "int-t44"
     ag.statuses[name] = "gone"

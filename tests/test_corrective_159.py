@@ -25,7 +25,7 @@ sys.path.insert(0, str(REPO / "lib"))
 from codic.controller import Controller  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner, read_corrections, write_corrections  # noqa: E402
+from codic_fleet.runner import Runner, read_corrections, write_corrections  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -292,7 +292,7 @@ def t_rework_section_only_after_engineering_rejection(tmp):
     # The model correctly found nothing to fix and settled empty, forever.
     import os
     os.environ["CODIC_ROOT"] = str(tmp / ".codic")
-    from codic.agent_worker import implement_prompt
+    from codic_fleet.agent_worker import implement_prompt
     base = {"title": "x", "role": "implementer", "files": ["a.py"]}
     infra = dict(base, repairs=55, findings=[
         {"quarantine": "stale worker session corr-t2-e1; lease superseded",

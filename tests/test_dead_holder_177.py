@@ -30,8 +30,8 @@ sys.path.insert(0, str(REPO / "lib"))
 
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.reconciler import reconcile  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.reconciler import reconcile  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -168,7 +168,7 @@ def t_drain_block_decision(tmp):
     # age the note past the threshold
     path = Path(f.state) / "lifecycle" / "drain_blocks.json"
     notes = json.loads(path.read_text())
-    from codic.runner import _fmt, _parse
+    from codic_fleet.runner import _fmt, _parse
     from codic.fs import now_utc
     from datetime import timedelta
     old = _fmt(_parse(now_utc()) - timedelta(seconds=r.DRAIN_BLOCK_NOTICE_SECS + 5))

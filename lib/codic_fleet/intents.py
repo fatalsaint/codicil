@@ -20,7 +20,7 @@ import json
 import re
 from pathlib import Path
 
-from . import fs
+from codic import fs
 
 _OPID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 

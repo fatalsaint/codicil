@@ -36,8 +36,8 @@ from pathlib import Path
 
 from datetime import timedelta
 
-from .controller import Controller, Rejection, _fmt, _parse
-from .fs import atomic_write, now_utc
+from codic.controller import Controller, Rejection, _fmt, _parse
+from codic.fs import atomic_write, now_utc
 from .intents import Intents
 
 ACTOR = {"role": "controller", "id": "reconcile"}
@@ -141,7 +141,7 @@ def _note_window_fail(c: Controller, tid: str, phase: str) -> int:
     dispatcher, and at the cap the ticket is held and a maintainer decision
     opens - a durable cause (missing pointer, stale payload, absent image)
     must stop burning the exclusive device."""
-    from . import fs
+    from codic import fs
     notes = read_window_fails(c)
     rec = notes.get(tid) or {}
     count = int(rec.get("count", 0)) + 1
@@ -179,7 +179,7 @@ def _note_window_fail(c: Controller, tid: str, phase: str) -> int:
 
 
 def _clear_window_failures(c: Controller, tid: str) -> None:
-    from . import fs
+    from codic import fs
     notes = read_window_fails(c)
     if notes.pop(tid, None) is not None:
         fs.atomic_write(_wf_path(c), json.dumps(notes, sort_keys=True))

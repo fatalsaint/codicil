@@ -23,13 +23,13 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.reconciler import reconcile  # noqa: E402
+from codic_fleet.reconciler import reconcile  # noqa: E402
 from codic.resources import in_use  # noqa: E402
-from codic.runner import Runner  # noqa: E402
-from codic.supervisor import Supervisor  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet.supervisor import Supervisor  # noqa: E402
 from codic.fs import now_utc  # noqa: E402
 from codic.controller import _fmt, _parse  # noqa: E402
 import json  # noqa: E402

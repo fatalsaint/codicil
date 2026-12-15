@@ -308,7 +308,7 @@ def get_backend(name: str, f) -> Backend:
     if name == "herdr":
         harness = {}
         try:
-            from .capacity import Capacity
+            from codic.capacity import Capacity
             harness = Capacity.load(f.capacity_path).harness
         except Exception:  # noqa: BLE001 - config is best-effort for the backend
             harness = {}

@@ -18,13 +18,14 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
 from codic import cli, eligibility, projections  # noqa: E402
-from codic.agent_worker import _build_planner_prompt  # noqa: E402
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet import cli as fcli
+from codic_fleet.agent_worker import _build_planner_prompt  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.model import State, Ticket  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "w1"}
@@ -175,7 +176,7 @@ def t_journal_and_surfaces(tmp):
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        assert cli.cmd_status(f, SimpleNamespace()) == 0
+        assert fcli.cmd_status(f, SimpleNamespace()) == 0
     status = json.loads(buf.getvalue())
     ranked = {r["id"]: r for r in status["priorities"]["tickets"]}
     assert ranked["A"]["declared"] == 50, ranked

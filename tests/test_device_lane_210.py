@@ -43,7 +43,7 @@ from codic import resources as res_mod  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}

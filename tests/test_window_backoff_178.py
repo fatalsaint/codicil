@@ -29,9 +29,9 @@ sys.path.insert(0, str(REPO / "lib"))
 
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.reconciler import (_clear_window_failures, _fail_phase,  # noqa: E402
+from codic_fleet.reconciler import (_clear_window_failures, _fail_phase,  # noqa: E402
                               _note_window_fail, read_window_fails, WF_CAP)
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -157,7 +157,7 @@ def t_window_fail_records_phase(tmp):
 def t_backoff_grows_then_caps_with_hold(tmp):
     f, c, r = rig(tmp)
     add_window(c)
-    from codic.runner import _parse
+    from codic_fleet.runner import _parse
     from codic.fs import now_utc
     prev = None
     for i in range(1, WF_CAP + 1):

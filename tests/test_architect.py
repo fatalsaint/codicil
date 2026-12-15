@@ -25,8 +25,8 @@ from codic.controller import Controller, Rejection, _fmt, _parse  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.fs import now_utc  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
-from codic.reconciler import reconcile  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet.reconciler import reconcile  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -347,7 +347,7 @@ def t_scope_retry_rearms_on_amend(tmp):
 
 
 def t_attempts_clear_rearms_scoping(tmp):
-    from codic.runner import clear_scope_retries
+    from codic_fleet.runner import clear_scope_retries
     f, c, r, ag = rig(tmp)
     add(c)
 
@@ -431,7 +431,7 @@ def t_idle_without_scope_gets_correction_then_fences(tmp):
 # -- guidance reaches the implementer prompt ----------------------------------
 
 def t_implementer_prompt_renders_guidance(tmp):
-    from codic.agent_worker import implement_prompt, architect_scope_prompt
+    from codic_fleet.agent_worker import implement_prompt, architect_scope_prompt
     t = {"title": "x", "role": "implementer", "files": ["a.py"]}
     text = implement_prompt("T1", t, "",
                             guidance="1. open a.py\n2. change f()\n")

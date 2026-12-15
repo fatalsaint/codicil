@@ -22,7 +22,7 @@ sys.path.insert(0, str(REPO / "lib"))
 
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner, read_variant_probes  # noqa: E402
+from codic_fleet.runner import Runner, read_variant_probes  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}

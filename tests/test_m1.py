@@ -24,12 +24,12 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
 from codic import model  # noqa: E402
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
-from codic.intents import Intents  # noqa: E402
+from codic_fleet.intents import Intents  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.reconciler import reconcile  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.reconciler import reconcile  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}

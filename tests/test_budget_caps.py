@@ -20,12 +20,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic.policy import Policy, PolicyError  # noqa: E402
-from codic.runner import Runner  # noqa: E402
-from codic import worktree  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet import worktree  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}

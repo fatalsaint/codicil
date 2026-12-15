@@ -23,7 +23,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import agent_worker, worktree  # noqa: E402
+from codic_fleet import agent_worker, worktree  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 
@@ -272,8 +272,8 @@ def t_mechanical_delta_carries_verdict(tmp):
         assert "delta author" in str(e), e
     # the runner's authoritative approve template must carry the SAME
     # binding the carve-out demands, or the approver is in a refusal loop
-    from codic.backend import MockBackend
-    from codic.runner import Runner
+    from codic_fleet.backend import MockBackend
+    from codic_fleet.runner import Runner
     r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root),
                max_workers=2, bin_path=BIN)
     cmd = r._submission_command("approve", c.state().get("T24"),
@@ -298,8 +298,8 @@ def t_mechanical_delta_carries_verdict(tmp):
 # -- (d) dispatch-time exclusion + prompt provenance -------------------------
 
 def t_dispatch_and_prompt(tmp):
-    from codic.backend import MockBackend
-    from codic.runner import Runner, _differ_families
+    from codic_fleet.backend import MockBackend
+    from codic_fleet.runner import Runner, _differ_families
     f, c = rig(tmp, pairing=POLICY_ON)
     impl, _ = to_conflict(f, c)
     rec, res = resolve(f, tmp / "rec", impl)

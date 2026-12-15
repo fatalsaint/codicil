@@ -25,7 +25,7 @@ from codic import attloop, blockers, contracts  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -56,7 +56,7 @@ class NoBackend:
 
 
 def rig(tmp):
-    from codic.backend import MockBackend
+    from codic_fleet.backend import MockBackend
     (tmp / "repo").mkdir()
     f = Codic(tmp / ".codic")
     f.ensure()

@@ -34,14 +34,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.fs import now_utc  # noqa: E402
-from codic.intents import Intents  # noqa: E402
+from codic_fleet.intents import Intents  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.reconciler import reconcile  # noqa: E402
-from codic.runner import Runner  # noqa: E402
-from codic.supervisor import Supervisor  # noqa: E402
+from codic_fleet.reconciler import reconcile  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet.supervisor import Supervisor  # noqa: E402
 from codic.controller import _fmt, _parse  # noqa: E402
 from datetime import timedelta  # noqa: E402
 
@@ -310,8 +310,8 @@ def t_restore_after_controller_kill(tmp):
         f"sys.path.insert(0, {str(REPO / 'lib')!r})\n"
         "from codic.paths import Codic\n"
         "from codic.controller import Controller\n"
-        "from codic.backend import MockBackend\n"
-        "from codic.runner import Runner\n"
+        "from codic_fleet.backend import MockBackend\n"
+        "from codic_fleet.runner import Runner\n"
         f"f = Codic({str(f.root)!r})\n"
         "c = Controller(f)\n"
         f"r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root), "

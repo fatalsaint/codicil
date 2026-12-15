@@ -38,11 +38,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import handoff as hf  # noqa: E402
+from codic_fleet import handoff as hf  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
-from codic.supervisor import Supervisor  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet.supervisor import Supervisor  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -440,7 +440,7 @@ def t_serve_read_only(tmp):
     # B1: a wrong or empty --codic root must NEVER answer admit. The socket
     # dispatch shares the CLI's fail-closed guards; a missing journal is an
     # error, not an all-free ledger.
-    from codic.cli import serve_respond
+    from codic_fleet.cli import serve_respond
     bogus = Codic(tmp / "nowhere" / ".codic")
     rep = serve_respond(bogus, {"cmd": "admission", "resource": "gpu0"}, None)
     assert not rep["ok"] and ("admission-unknown" in rep["error"]

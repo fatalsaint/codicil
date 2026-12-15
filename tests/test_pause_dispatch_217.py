@@ -31,11 +31,11 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 sys.path.insert(0, str(REPO / "tests"))
 
-from codic import cache_gc  # noqa: E402,F401  (import smoke: lib intact)
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet import cache_gc  # noqa: E402,F401  (import smoke: lib intact)
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 import test_integration_recovery as R  # noqa: E402  (native rig reuse)
 
 MAINT = {"role": "maintainer", "id": "test"}

@@ -11,7 +11,8 @@ license = { text = "MIT" }
 readme = "README.md"
 
 [project.scripts]
-codic = "codic.cli:main"
+codic = "codicil_cli:main"
+codic-fleet = "codic_fleet.__main__:main"
 
 [tool.setuptools]
 package-dir = { "" = "lib" }

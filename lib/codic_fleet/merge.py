@@ -18,7 +18,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .fs import single_writer
+from codic.fs import single_writer
 
 
 @dataclass

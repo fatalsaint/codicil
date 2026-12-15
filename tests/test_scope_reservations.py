@@ -21,8 +21,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import worktree  # noqa: E402
-from codic.agent_worker import finalize_implement  # noqa: E402
+from codic_fleet import worktree  # noqa: E402
+from codic_fleet.agent_worker import finalize_implement  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 

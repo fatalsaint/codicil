@@ -35,11 +35,12 @@ from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 
-from . import attloop, blockers, cache_gc, contracts, eligibility, fs, handoff as handoff_mod, laws, model, objectives as obj_mod, planning, worktree
+from codic import attloop, blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, planning
+from . import cache_gc, handoff as handoff_mod, worktree
 from .backend import BackendError
-from .capacity import usage_from
-from .controller import Controller, Rejection, _fmt, _parse
-from .fs import now_utc, sha256_bytes
+from codic.capacity import usage_from
+from codic.controller import Controller, Rejection, _fmt, _parse
+from codic.fs import now_utc, sha256_bytes
 from .intents import Intents
 from .merge import GitMergeBackend, MockMergeBackend
 from .reconciler import reconcile, miss_bump, miss_clear
@@ -133,7 +134,7 @@ def _differ_families(cap, role: str, t, delta_family: str = "") -> set[str]:
 MERGE_CHILD = r"""
 import dataclasses, json, sys
 from pathlib import Path
-from codic.merge import GitMergeBackend
+from codic_fleet.merge import GitMergeBackend
 repo, ticket, commit, target, gates, timeout, out = sys.argv[1:]
 try:
     res = GitMergeBackend(Path(repo)).integrate_verified(
@@ -605,7 +606,7 @@ sys.exit(0 if ok else 1)
         return "\n".join(lines)
 
     def _launch_acceptance_window(self, t, intent: dict, session: str) -> bool:
-        from . import resources as res_mod
+        from codic import resources as res_mod
         state = self.c.state()
         env = intent.get("env") or {}
         # #210: read the contract too - a post-claim amendment declared
@@ -748,7 +749,7 @@ sys.exit(0 if ok else 1)
 
     def _acceptance_execution(self) -> list[str]:
         """Launch and finish detached acceptance command jobs."""
-        from . import resources as res_mod
+        from codic import resources as res_mod
         state = self.c.state()
         acts: list[str] = []
         by_session = self.intents.by_session()
@@ -1261,7 +1262,7 @@ sys.exit(0 if ok else 1)
         launched: list[str] = []
         failures = read_launch_failures(self.c.f)
         al = attloop.read(self.c.f)
-        from .model import LAUNCH_LIMIT   # `model` is reassigned per ticket below
+        from codic.model import LAUNCH_LIMIT   # `model` is reassigned per ticket below
         for t in eligibility.claimable(state):
             if attloop.blocked(al, t.id, contracts.digest(t.contract)):
                 # #158: repeated non-substantive failures on this exact
@@ -2580,7 +2581,7 @@ sys.exit(0 if ok else 1)
     def _decided_index(self, kind: str) -> dict:
         """(ticket, commit, evidence digest) -> the journalled review or
         approval decision for that exact revision."""
-        from .journal import Journal
+        from codic.journal import Journal
         etype = "verdict.record" if kind == "review" else "ticket.approve"
         idx: dict = {}
         try:
@@ -2721,7 +2722,7 @@ sys.exit(0 if ok else 1)
 
     # -- resources: acquire, deferred launch, restore, release ------------
     def _resources(self) -> list[str]:
-        from . import resources as res_mod
+        from codic import resources as res_mod
         c = self.c
         cap = c.capacity
         state = c.state()
@@ -3823,7 +3824,8 @@ sys.exit(0 if ok else 1)
         exhausted apply the cap's on_exhaustion action - stop the agent and
         fence the attempt (optionally quarantining the ticket), or refuse
         further admission only. Never silently one completion more."""
-        from . import costing, worktree
+        from codic import costing
+        from . import worktree
         state = self.c.state()
         if not state.budgets:
             return []

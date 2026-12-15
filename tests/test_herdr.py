@@ -25,7 +25,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic.backend import HerdrBackend  # noqa: E402
+from codic_fleet.backend import HerdrBackend  # noqa: E402
 
 FAILURES: list[str] = []
 
@@ -181,7 +181,7 @@ def t_session_prefix(tmp):
 
 
 def t_native_agent_args(tmp):
-    from codic.agent_worker import native_agent_args
+    from codic_fleet.agent_worker import native_agent_args
 
     class OmpCap:
         def agent_kind(self, m):
@@ -215,7 +215,7 @@ def t_write_agent_model_config(tmp):
     per-clone config must carry the variant on the agent-scoped entry and
     keep a plain model at top level for headless paths."""
     import json
-    from codic.runner import Runner
+    from codic_fleet.runner import Runner
 
     class Cap:
         def agent_model(self, m):
@@ -270,7 +270,8 @@ def t_boot_planner_gets_project_pin(tmp):
     # Without the per-project opencode.json the TUI drafted the plan on the
     # operator's global (possibly metered) model with nothing surfacing it.
     import json
-    from codic import cli, harness
+    from codic import cli
+    from codic_fleet import harness, cli as fcli
     from codic.controller import Controller
     from codic.paths import Codic
 
@@ -333,7 +334,7 @@ timeout_secs = 30
     real_h = harness.HerdrAgents
     harness.HerdrAgents = FakeH
     try:
-        cli._plan_native(f, Controller(f), [spec])
+        fcli._plan_native(f, Controller(f), [spec])
     finally:
         harness.HerdrAgents = real_h
     assert starts, "planner pane launched"
@@ -348,7 +349,7 @@ timeout_secs = 30
 
 def t_press_enter(tmp):
     log = fake_herdr(tmp)
-    from codic.harness import HerdrAgents
+    from codic_fleet.harness import HerdrAgents
     h = HerdrAgents(workspace="codic")
     h.press_enter("impl-1")
     cs = calls(log)
@@ -356,7 +357,7 @@ def t_press_enter(tmp):
 
 
 def t_backend_scoping_fails_safe(tmp):
-    from codic.harness import AgentBackend
+    from codic_fleet.harness import AgentBackend
 
     class FakeAgents:
         def __init__(self, ws):
@@ -386,7 +387,7 @@ def t_prompt_submission_contract(tmp):
     files as authority (sampler incidents: relative marker paths resolved
     against the wrong repository root)."""
     import os
-    from codic import agent_worker as aw
+    from codic_fleet import agent_worker as aw
     os.environ["CODIC_ROOT"] = str(tmp / ".codic")
     try:
         t = {"title": "x", "question": "q", "acceptance": "a",

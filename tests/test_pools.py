@@ -283,8 +283,8 @@ def t_restart_recomputes_usage(tmp):
 def t_failed_launch_no_leak(tmp):
     # a claim reserves a slot; if the worker never runs and the lease expires,
     # reconciliation releases it (no permanent capacity leak).
-    from codic.backend import NoneBackend
-    from codic.reconciler import reconcile
+    from codic_fleet.backend import NoneBackend
+    from codic_fleet.reconciler import reconcile
     f = new_codic(tmp, cfg(glob=1))
     c = Controller(f, lease_ttl_secs=1)
     add(c, "1"); add(c, "2")

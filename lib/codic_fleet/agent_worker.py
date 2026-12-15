@@ -22,7 +22,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .capacity import Capacity
+from codic.capacity import Capacity
 from . import worktree
 
 DECISION_RE = re.compile(r"(?im)^\s*DECISION:\s*(accept|reject)\b")
@@ -1194,7 +1194,7 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
     # #256: gate output the worker ran during its turns (long host suites the
     # collect harness cannot re-run) rides in bound to these exact bytes.
     from . import attachments
-    from .paths import Codic
+    from codic.paths import Codic
     att_block, _ = attachments.ingest(Codic(Path(root)), tid, epoch,
                                       clone, sha)
     if att_block:
