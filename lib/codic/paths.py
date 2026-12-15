@@ -240,6 +240,15 @@ CAPACITY_TEMPLATE = """\
 POLICY_TEMPLATE = """\
 # policy.toml -- standing authority + monetary budget (default deny).
 #
+# V3 default lifecycle: generic declared mode. With no [[preconditions.rule]]
+# entries a ticket moves proposed -> active -> done with no qualification,
+# review, approval, integration, or file-scope requirement. Add typed rules to
+# declare exactly the gates this project needs. To reproduce the V2 pipeline
+# (qualification + review + approval + integration gates, strict scope) instead,
+# set mode = "v2-compat"; that profile is compatibility, not the default.
+[preconditions]
+mode = "declared"
+#
 # [authority]
 # spend_classes = ["prepaid"]      # metered classes runnable without asking
 # [amendment]
