@@ -25,6 +25,7 @@ from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic.policy import Policy, PolicyError  # noqa: E402
 from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet import spend as fleet_spend  # noqa: E402
 from codic_fleet import worktree  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
@@ -93,7 +94,9 @@ def ctl(tmp, *, policy, cap=CAP):
     f.ensure()
     f.capacity_path.write_text(cap)
     f.policy_path.write_text(policy)
-    return f, Controller(f)
+    c = Controller(f)
+    fleet_spend.install(c)   # monetary admission lives in Fleet
+    return f, c
 
 
 def add(c, tid, *, role="deep", profile=None):
@@ -219,6 +222,7 @@ limit_usd = 5.0
     # an opencode db appears -> the cost is readable -> admitted
     fake_opencode_db(tmp / "xdg", {})
     c2 = Controller(f)
+    fleet_spend.install(c2)
     c2.claim("c-2", "1", worker="w-1", actor=IMPL)
 
 

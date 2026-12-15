@@ -308,6 +308,10 @@ class Runner:
                  max_workers: int = 3, bin_path: str = "", merge_backend=None,
                  supervisor=None):
         self.c = c
+        # Monetary admission is Fleet policy; attach it to the Core controller
+        # so metered claims reserve against caps atomically (codic_fleet.spend).
+        from . import spend as _spend
+        _spend.install(self.c)
         self.backend = backend
         self.intents = Intents(c.f.intents_dir)
         self.control = control
@@ -4012,7 +4016,7 @@ sys.exit(0 if ok else 1)
         exhausted apply the cap's on_exhaustion action - stop the agent and
         fence the attempt (optionally quarantining the ticket), or refuse
         further admission only. Never silently one completion more."""
-        from codic import costing
+        from . import costing
         from . import worktree
         state = self.c.state()
         if not state.budgets:

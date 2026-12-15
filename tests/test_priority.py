@@ -26,6 +26,7 @@ from codic.journal import Journal  # noqa: E402
 from codic.model import State, Ticket  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet import spend as fleet_spend  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "w1"}
@@ -96,7 +97,9 @@ def ctl(tmp):
     f = Codic(tmp / ".codic")
     f.ensure()
     f.capacity_path.write_text(CAP)
-    return f, Controller(f)
+    c = Controller(f)
+    fleet_spend.install(c)
+    return f, c
 
 
 def add(c, tid, *, priority=None, deps=(), role="implementer"):
@@ -327,6 +330,7 @@ capacity = 2
 pre_exec = ["true"]
 """)
     c = Controller(f)
+    fleet_spend.install(c)
     add(c, "A", priority="low")
     add(c, "B", priority="high")
     add(c, "C")  # ordinary ticket: no resource, no hook

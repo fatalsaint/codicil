@@ -1,4 +1,4 @@
-"""codic.costing — actual metered usage read from the agent harness.
+"""codic_fleet.costing — actual metered usage read from the agent harness.
 
 OpenCode persists every session's cumulative cost and tokens in its SQLite
 database, keyed by the directory the session ran in. Codic launches each

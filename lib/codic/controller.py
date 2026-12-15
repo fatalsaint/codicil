@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import capacity as capacity_mod
-from . import (budgets, contracts, costing, eligibility, knowledge, laws, model, preconditions,
+from . import (budgets, contracts, eligibility, knowledge, laws, model, preconditions,
                planning, policy as policy_mod, projections)
 from . import resources as res_mod
 from . import attloop
@@ -74,6 +74,10 @@ class Controller:
                 "lease_ttl_secs") or 3600)
         self.lease_ttl = lease_ttl_secs
         self.policy = policy_mod.Policy.load(f.policy_path)
+        # Monetary admission is Fleet policy (codic_fleet.spend), not Core.
+        # Fleet installs a hook; a Core-only controller leaves it None and
+        # claims carry no monetary reservations (declared-mode behavior).
+        self.spend_admission = None
 
     # -- read-only ---------------------------------------------------------
     def state(self) -> model.State:
@@ -369,74 +373,15 @@ class Controller:
                                               sel_model, res, usage)
                 if not ok:
                     raise Rejection(f"capacity: {why}")
-            # authority laws are enforced mechanically, separate from policy:
-            # a spending_class authority law caps which cost classes may run.
-            if sel_model:
-                auth = laws.authority_spend_classes(laws.load(self.f.laws_dir))
-                cost = self.capacity.model_cost(sel_model)
-                if auth is not None and cost != "free" and cost not in auth:
-                    raise Rejection(f"authority law: cost class {cost!r} not permitted "
-                                    f"(allowed {sorted(auth)})")
-            # monetary authority + budget, separate from concurrency and quota:
-            # a metered model needs standing spend authority and budget headroom.
-            if self.capacity.enabled and sel_model and self.capacity.is_metered(sel_model):
-                ok, why = self.policy.authorize_spend(self.capacity.model_cost(sel_model))
-                if not ok:
-                    raise Rejection(f"authority: {why}")
-                if not declared:
-                    ok, why = self.policy.budget_allows(True, self._metered_claims(state))
-                    if not ok:
-                        raise Rejection(f"budget: {why}")
-            # spend caps: bounded monetary/token ceilings. A metered claim
-            # matches the caps scoped to its ticket/profile/model; the claim
-            # reserves its estimated cost against the window instance and is
-            # refused when the cap is exhausted or the estimate exceeds the
-            # remaining budget. Unknown/unreadable cost fails closed unless
-            # the cap explicitly allows it. A cap never authorizes a model
-            # for a ticket it does not name.
-            # Declared mode: claim-time budget reservation is a v2-compat
-            # mechanism; budget accounting is Fleet-side (Amendment A.3).
-            if self.capacity.enabled and sel_model and \
-                    self.capacity.is_metered(sel_model) and not declared:
-                prof = model.effective_profile(t, self.capacity.profile_default)
-                matching = self.policy.caps_for(ticket=str(tid), profile=prof,
-                                                model=sel_model)
-                if self.policy.require_cap and not matching:
-                    raise Rejection(
-                        f"budget: metered model {sel_model!r} needs an open spend "
-                        f"cap; no [budget.caps.*] matches ticket {tid} "
-                        f"profile {prof!r} (default-deny)")
-                est = float(self.capacity.models.get(sel_model, {}).get("est_usd", 0) or 0)
-                today = now_utc()[:10]
-                for cname, cc in sorted(matching.items()):
-                    ckey = budgets.instance_key(cname, cc["window"], str(tid),
-                                                t.lease_epoch + 1, today)
-                    ce = state.budgets.get(ckey) or {}
-                    if ce.get("exhausted"):
-                        raise Rejection(
-                            f"budget: cap {cname!r} exhausted at "
-                            f"{ce.get('spent_usd', 0)} USD / "
-                            f"{ce.get('spent_tokens', 0)} tokens ({ckey})")
-                    if cc["limit_usd"] and est > 0:
-                        remaining = cc["limit_usd"] - ce.get("spent_usd", 0.0) \
-                            - ce.get("reserved_usd", 0.0)
-                        if est > remaining + 1e-9:
-                            raise Rejection(
-                                f"budget: estimated cost {est} USD for "
-                                f"{sel_model} exceeds the remaining {round(remaining, 6)} "
-                                f"USD of cap {cname!r}")
-                    if not cc["allow_unknown"] and not costing.cost_reportable(
-                            self.capacity, sel_model):
-                        raise Rejection(
-                            f"budget: cap {cname!r} requires readable cost; no "
-                            f"cost reader for agent kind "
-                            f"{self.capacity.agent_kind(sel_model)!r} (set "
-                            f"allow_unknown only for trusted free-tier keys)")
-                    cap_locks[cname] = {"key": ckey, "est": est,
-                                        "window": cc["window"],
-                                        "limit_usd": cc["limit_usd"],
-                                        "limit_tokens": cc["limit_tokens"],
-                                        "on_exhaustion": cc["on_exhaustion"]}
+            # Monetary authority, budget headroom, spend caps, and the
+            # authority-law cost-class restriction are execution admission:
+            # Fleet provides them via spend_admission (codic_fleet.spend).
+            # Core carries no monetary vocabulary; a Core-only project (no
+            # hook) claims with no monetary reservations.
+            if self.spend_admission is not None and sel_model:
+                cap_locks = self.spend_admission(state, t, sel_model,
+                                                   declared) or {}
+
             drains: list[str] = []
             if is_window:
                 for r in res:
