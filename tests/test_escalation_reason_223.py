@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO / "lib"))
 from codic.controller import Controller  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "w1"}
@@ -112,7 +113,7 @@ def ctl(tmp):
     f = Codic(tmp / ".codic")
     f.ensure()
     f.capacity_path.write_text(CAP)
-    return f, Controller(f)
+    return f, fleet_install(Controller(f))
 
 
 def add(c, tid):

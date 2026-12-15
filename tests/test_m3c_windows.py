@@ -43,6 +43,7 @@ from codic_fleet.reconciler import reconcile  # noqa: E402
 from codic_fleet.runner import Runner  # noqa: E402
 from codic_fleet.supervisor import Supervisor  # noqa: E402
 from codic.controller import _fmt, _parse  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 from datetime import timedelta  # noqa: E402
 
 FAILURES: list[str] = []
@@ -173,7 +174,7 @@ def setup(tmp: Path, config: str = CAP):
     f = Codic(repo / ".codic")
     f.ensure()
     f.capacity_path.write_text(config.replace("{svc}", str(svc)))
-    return f, Controller(f), svc
+    return f, fleet_install(Controller(f)), svc
 
 
 def add(c, tid, role="implementer", *, resources=None, kind="", workload="",
@@ -313,7 +314,7 @@ def t_restore_after_controller_kill(tmp):
         "from codic_fleet.backend import MockBackend\n"
         "from codic_fleet.runner import Runner\n"
         f"f = Codic({str(f.root)!r})\n"
-        "c = Controller(f)\n"
+        "c = Controller(f)\nfrom codic_fleet import install as _fi\n_fi(c)\n"
         f"r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root), "
         f"bin_path={BIN!r}, max_workers=4)\n"
         "while True:\n"
@@ -369,7 +370,7 @@ def t_quarantine_needs_verified_resume(tmp):
     cap = f.capacity_path.read_text().replace('restore = ["false"]',
                                               'restore = ["true"]')
     f.capacity_path.write_text(cap)
-    c2 = Controller(f)
+    c2 = fleet_install(Controller(f))
     session = "sup-badwin-verify"
     c2.resource_verify("verify", "badwin", session=session,
                        deadline=_fmt(_parse(now_utc()) + timedelta(seconds=30)),

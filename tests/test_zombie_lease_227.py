@@ -33,6 +33,7 @@ from codic_fleet.intents import Intents  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic_fleet.reconciler import reconcile  # noqa: E402
 from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -139,7 +140,7 @@ def setup(tmp: Path, gpu: bool = False):
     block = GPU_BLOCK.replace("{svc}", str(svc)) if gpu else ""
     f.capacity_path.write_text(
         BASE_CAP.replace("{resources}", block).replace("{svc}", str(svc)))
-    return f, Controller(f), svc
+    return f, fleet_install(Controller(f)), svc
 
 
 def add(c, tid, *, resources=None, files=None):

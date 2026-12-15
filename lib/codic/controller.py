@@ -78,6 +78,12 @@ class Controller:
         # Fleet installs a hook; a Core-only controller leaves it None and
         # claims carry no monetary reservations (declared-mode behavior).
         self.spend_admission = None
+        # Execution admission (model selection, provider resolution, resource
+        # and concurrency admission, family, window drains) is Fleet policy
+        # (codic_fleet.exec_admission), not Core. Fleet installs a hook; a
+        # Core-only controller leaves it None and claims with the caller's
+        # model and resources and no capacity admission (declared mode).
+        self.exec_admission = None
 
     # -- read-only ---------------------------------------------------------
     def state(self) -> model.State:
@@ -300,79 +306,35 @@ class Controller:
             kind = str(t.contract.get("kind", ""))
             is_acceptance = kind == "acceptance"
             is_window = kind in ("validation", "acceptance")
-            provider = None
-            explicit = list(resources or [])
-            ticket_res = [str(r) for r in (t.contract.get("resources", []) or [])]
-            if explicit:
-                # A manual claim names its exact resources (low-level protocol).
-                res = explicit + [r for r in ticket_res if r not in explicit]
+            # Execution admission — model selection, provider resolution,
+            # resource-closure admission, concurrency admission, family
+            # attribution and window drain resolution — is Fleet policy:
+            # codic_fleet.exec_admission installs it as `exec_admission`.
+            # Core carries no model, provider, family or quota semantics; a
+            # Core-only controller (no hook) claims with the caller's model
+            # and resources and performs no capacity admission (the
+            # declared-mode behavior).
+            if self.exec_admission is not None:
+                adm = self.exec_admission(state, t, model_id, resources,
+                                          is_window, is_acceptance) or {}
+                sel_model = adm.get("model")
+                provider = adm.get("provider")
+                res = list(adm.get("resources", []))
+                family = str(adm.get("family", ""))
+                drains = [str(d) for d in adm.get("drains", [])]
+                charge_role = str(adm.get("charge_role", t.role))
+                resource_restore = dict(adm.get("resource_restore", {}))
             else:
-                # Normal scheduling: role defaults plus the ticket's additions.
-                res = list(self.capacity.role_resources(t.role))
-                for r in ticket_res:
-                    if r not in res:
-                        res.append(r)
-            if bool(t.contract.get("requires_device")):
-                # #210: the contract-level device obligation resolves to
-                # the fleet's configured lane, so the exclusive resource
-                # serializes the attempt, the hooks wrap it and the ledger
-                # tells the truth while a pane holds the device.
-                dev = self.capacity.device_resource
-                if dev and dev not in res:
-                    res.append(dev)
-            sel_model = model_id
-            usage = usage_from(state) if self.capacity.enabled else None
-            if self.capacity.enabled and (not is_window or is_acceptance):
-                # The ticket's execution profile bounds eligibility: an
-                # explicitly named model outside the profile is refused, and
-                # selection prefers within the profile and never reaches a
-                # model outside it. If no profile-eligible model is usable
-                # the claim holds; work waits rather than silently
-                # downgrading to an incapable model.
-                restricted = eligibility.profile_models(self.capacity, t, t.role)
-                prof_name = model.effective_profile(
-                    t, self.capacity.profile_default)
-                if sel_model is None:
-                    sel_model = self.capacity.select_model(
-                        t.role, usage, ledger=state.resource_ledger,
-                        restrict=restricted)
-                    if sel_model is None:
-                        if restricted is not None:
-                            raise Rejection(
-                                f"no eligible model with capacity for role "
-                                f"{t.role!r} under execution profile "
-                                f"{prof_name!r} (profile allows "
-                                f"{restricted or 'nothing'}; limits, provider "
-                                f"or spend refuse the rest)")
-                        raise Rejection(f"no eligible model with capacity for role "
-                                        f"{t.role!r} (limits, provider or spend)")
-                elif restricted is not None and sel_model not in restricted:
-                    raise Rejection(
-                        f"model {sel_model!r} is not eligible for ticket {tid} "
-                        f"under execution profile {prof_name!r} (eligible: "
-                        f"{restricted or 'none'}); refusing rather than "
-                        f"silently switching capability class")
-                provider = self.capacity.provider_of(sel_model)
-                # A model's provider may depend on a managed service; hold it
-                # for the worker's lifetime so a window can drain it.
-                for r in self.capacity.model_resources(sel_model):
-                    if r not in res:
-                        res.append(r)
-            if res:
-                # reserve the resource dependency closure atomically with the
-                # lease; a resource that is drained, fenced or full refuses.
-                res = self.capacity.resource_closure(res)
-                ok, why = res_mod.admit(self.capacity, state.resource_ledger, res)
-                if not ok:
-                    raise Rejection(f"resource: {why}")
-            if self.capacity.enabled and (not is_window or is_acceptance):
-                # #173: concurrency is charged by the stage being executed
-                # (a claim is always the implement stage), while eligibility
-                # above stays keyed on the ticket's role.
-                ok, why = self.capacity.admit(capacity_mod.stage_charge(t.role),
-                                              sel_model, res, usage)
-                if not ok:
-                    raise Rejection(f"capacity: {why}")
+                sel_model = model_id
+                provider = None
+                res = [str(r) for r in (resources or [])]
+                for r in (t.contract.get("resources", []) or []):
+                    if str(r) not in res:
+                        res.append(str(r))
+                family = ""
+                drains: list[str] = []
+                charge_role = t.role
+                resource_restore = {}
             # Monetary authority, budget headroom, spend caps, and the
             # authority-law cost-class restriction are execution admission:
             # Fleet provides them via spend_admission (codic_fleet.spend).
@@ -381,18 +343,6 @@ class Controller:
             if self.spend_admission is not None and sel_model:
                 cap_locks = self.spend_admission(state, t, sel_model,
                                                    declared) or {}
-
-            drains: list[str] = []
-            if is_window:
-                for r in res:
-                    if not self.capacity.resource_needs_restore(r):
-                        raise Rejection(
-                            f"window resource {r!r} needs restore/health hooks; "
-                            f"refusing an unverifiable external window")
-                    for d in self.capacity.resource_drains(r):
-                        if d not in drains and d not in res:
-                            drains.append(d)
-            family = self.capacity.family(sel_model) if (self.capacity.enabled and sel_model) else ""
             epoch = t.lease_epoch + 1
             deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
             payload = {"worker": worker, "lease_epoch": epoch,
@@ -401,15 +351,13 @@ class Controller:
                        "provider": provider, "resources": res, "session": session,
                        "family": family,
                        "kind": "window" if is_window else "implement",
-                       "charge_role": (capacity_mod.stage_charge(t.role)
-                                       if self.capacity.enabled else t.role),
+                       "charge_role": charge_role,
                        "cap_locks": cap_locks,
                        "drains": drains,
                        "drain_reason": (f"window {tid}" if is_window else ""),
                        "workload": (str(t.contract.get("workload", "")) if is_window else ""),
                        "workload_timeout": int(t.contract.get("workload_timeout", 0) or 0),
-                       "resource_restore": {r: self.capacity.resource_needs_restore(r)
-                                            for r in res},
+                       "resource_restore": resource_restore,
                         "policy_rev": state.policy_rev}
             result = {"ticket": str(tid), "lease_epoch": epoch,
                       "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,

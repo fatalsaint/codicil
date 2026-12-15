@@ -21,7 +21,8 @@ from pathlib import Path
 
 from codic import (attloop, contracts, eligibility, laws, model, projections,
                    resources as res_mod)
-from codic.cli import (MAINT, SERVE_COMMANDS, _agent_env, _codic, _emit, _exec_mode,
+from codic.cli import (MAINT, SERVE_COMMANDS, _agent_env, _codic, _controller, _emit,
+                       _exec_mode,
                        _findings, _op, _payload_text, _ready_ids)
 from codic import __version__
 from codic.controller import Controller, Outcome, Rejection
@@ -32,6 +33,15 @@ from codic.paths import Codic
 
 def register(sub, mut):
     """Register Fleet verbs onto the Core CLI subparser."""
+    # Fleet policy rides every CLI-built Controller: monetary admission and
+    # execution admission are installed as composition hooks (codic.cli
+    # ._controller applies them). Core never imports Fleet; this is the
+    # Fleet side of the composition seam.
+    from codic.cli import CONTROLLER_HOOKS
+    from . import exec_admission as _ea, spend as _spend
+    for hook in (_spend.install, _ea.install):
+        if hook not in CONTROLLER_HOOKS:
+            CONTROLLER_HOOKS.append(hook)
     # --- registrations (moved from codic.cli.build_parser) ---
     ev = sub.add_parser("evidence")
     evs = ev.add_subparsers(dest="action", required=True)
@@ -188,7 +198,7 @@ def cmd_evidence(f: Codic, a) -> int:
 def cmd_reconcile(f: Codic, a) -> int:
     from . import backend as backend_mod
     from .reconciler import reconcile
-    c = Controller(f, lease_ttl_secs=a.lease_ttl)
+    c = _controller(f, lease_ttl_secs=a.lease_ttl)
     report = reconcile(c, backend_mod.get_backend(a.backend, f), now=a.now or None)
     print(json.dumps(report, sort_keys=True))
     return 0
@@ -197,7 +207,7 @@ def cmd_run(f: Codic, a) -> int:
     from . import backend as backend_mod
     from .merge import GitMergeBackend, MockMergeBackend
     from .runner import Runner
-    c = Controller(f, lease_ttl_secs=a.lease_ttl)
+    c = _controller(f, lease_ttl_secs=a.lease_ttl)
     backend_name = a.backend or str(c.capacity.harness.get("backend", ""))
     if backend_name not in ("mock", "herdr", "none"):
         print("run: no backend configured; pass --backend or set [harness].backend",
@@ -267,7 +277,7 @@ def cmd_resolve(f: Codic, a) -> int:
     resolver role, submit a resolution for focused re-review, or escalate a
     non-mechanical conflict back to implementation."""
     from . import worktree
-    c = Controller(f)
+    c = _controller(f)
     integrator = str(a.integrator or "").strip()
     actor = {"role": "integrator", "id": integrator or "integrator"}
     if a.action == "show":
@@ -367,7 +377,7 @@ def cmd_attempts(f: Codic, a) -> int:
     return 0
 
 def cmd_status(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     state = c.state()
     counts: dict[str, int] = {}
     for t in state.tickets.values():
@@ -424,7 +434,7 @@ def admission_view(f: Codic, res: str):
     else (None, reason). Missing journal, unreadable state, or unknown
     resource is never an admit."""
     try:
-        c = Controller(f)
+        c = _controller(f)
         if not f.events_dir.exists():
             return None, f"admission-unknown: no journal at {f.events_dir}"
         state = c.state()
@@ -441,7 +451,7 @@ def cmd_handoff_verify(f: Codic, a) -> int:
     reason for every refusal is recorded in the reply (signature,
     stale-epoch, future-epoch, quarantine-drift, fenced-since-issue,
     drain-drift, unknown-ticket)."""
-    state = Controller(f).state()
+    state = _controller(f).state()
     ok, reason, payload = handoff.verify(f, a.payload, a.sig, state=state)
     rep: dict = {"ok": ok, "reason": reason, "handoff": payload}
     if ok and payload.get("resource"):
@@ -483,7 +493,7 @@ def serve_respond(f: Codic, req: dict, peer_uid) -> dict:
                     "error": f"state unavailable: no journal at {f.events_dir}"})
         return out
     try:
-        c = Controller(f)
+        c = _controller(f)
         if cmd == "ping":
             out.update({"ok": True, "pong": True})
         elif cmd == "ticket":
@@ -594,7 +604,7 @@ def cmd_serve(f: Codic, a) -> int:
 
 def cmd_resource(f: Codic, a) -> int:
     from datetime import datetime, timedelta, timezone
-    c = Controller(f)
+    c = _controller(f)
     if a.action == "drain":
         return _emit(c.resource_drain(_op(a), a.name, actor=MAINT))
     if a.action == "resume":
@@ -628,7 +638,7 @@ def cmd_blockers(f: Codic, a) -> int:
     from codic import blockers, objectives as obj_mod
     from .runner import (read_launch_failures, read_merge_infra,
                          read_orphans)
-    c = Controller(f)
+    c = _controller(f)
     state = c.state()
     out = blockers.compute(state, capacity=c.capacity, policy=c.policy,
                            laws_list=laws.load(f.laws_dir),
@@ -642,7 +652,7 @@ def cmd_blockers(f: Codic, a) -> int:
 
 def cmd_plan(f: Codic, a) -> int:
     from codic import objectives as obj_mod, planning
-    c = Controller(f)
+    c = _controller(f)
     actor = {"role": a.role, "id": a.actor_id or "planner"}
     if getattr(a, "from_", None):
         from .agent_worker import plan_from_spec
@@ -759,7 +769,7 @@ def cmd_boot(f: Codic, a) -> int:
     from .agent_worker import plan_from_spec
     f.ensure()
     f.write_defaults()
-    c = Controller(f)
+    c = _controller(f)
     specs = [Path(p) for p in (getattr(a, "from_", None) or [])] or [f.spec_path]
     if getattr(a, "plan", ""):
         specs.append(Path(a.plan))
@@ -815,7 +825,7 @@ def cmd_planner(f: Codic, a) -> int:
     as `codic boot`, applied under standing authority, then the exhaustion
     trigger is recorded and the planner slot released."""
     from .agent_worker import plan_from_spec
-    c = Controller(f)
+    c = _controller(f)
     specs = [p for p in (f.spec_path, f.repo / "PLAN.md") if Path(p).exists()]
     if not specs:
         print("planner: no SPEC.md", file=sys.stderr)
@@ -867,7 +877,7 @@ def _human_decisions(c: Controller) -> list[dict]:
 def cmd_decisions(f: Codic, a) -> int:
     """Journal new human decisions, resolve cleared ones, then list live ones."""
     from codic import blockers
-    c = Controller(f)
+    c = _controller(f)
     blockers.sync(c, _human_decisions(c), actor=MAINT)
     print(json.dumps(_human_decisions(c), sort_keys=True))
     return 0
@@ -877,7 +887,7 @@ def cmd_agents(f: Codic, a) -> int:
     own workspace; --focus brings one into view."""
     from .harness import HerdrAgents
     from .intents import Intents
-    c = Controller(f)
+    c = _controller(f)
     hc = c.capacity.harness
     h = HerdrAgents(session=str(hc.get("herdr_session", "")),
                     workspace=str(hc.get("workspace", "codic")))
@@ -914,7 +924,7 @@ def cmd_agents(f: Codic, a) -> int:
 def cmd_watch(f: Codic, a) -> int:
     """Print an agent's live viewport (safe while it is working)."""
     from .harness import HerdrAgents
-    c = Controller(f)
+    c = _controller(f)
     hc = c.capacity.harness
     h = HerdrAgents(session=str(hc.get("herdr_session", "")),
                     workspace=str(hc.get("workspace", "codic")))
@@ -925,7 +935,7 @@ def cmd_watch(f: Codic, a) -> int:
 def _migrate_legacy(f: Codic, a, root: Path) -> int:
     from . import legacy as legacy_mod
     from codic.fs import sha256_bytes
-    c = Controller(f)
+    c = _controller(f)
     project = legacy_mod.read(root)
     data = legacy_mod.plan(project, c.state())
     if not getattr(a, "apply", False):
@@ -970,7 +980,7 @@ def _migrate_legacy(f: Codic, a, root: Path) -> int:
 def cmd_migrate(f: Codic, a) -> int:
     from . import legacy as legacy_mod, migration
     from codic.fs import sha256_bytes
-    c = Controller(f)
+    c = _controller(f)
     source = getattr(a, "legacy", "") or getattr(a, "from_path", "")
     legacy_root = legacy_mod.find(Path(source)) if source else None
     if legacy_root is not None:
@@ -995,7 +1005,7 @@ def cmd_migrate(f: Codic, a) -> int:
 def cmd_doctor(f: Codic, a) -> int:
     from codic import blockers, objectives as obj_mod
     try:
-        c = Controller(f, lease_ttl_secs=a.lease_ttl)
+        c = _controller(f, lease_ttl_secs=a.lease_ttl)
         report = c.reconcile(now=a.now)
     except JournalError as e:
         print(f"journal unrecoverable: {e}", file=sys.stderr)

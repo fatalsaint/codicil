@@ -308,10 +308,12 @@ class Runner:
                  max_workers: int = 3, bin_path: str = "", merge_backend=None,
                  supervisor=None):
         self.c = c
-        # Monetary admission is Fleet policy; attach it to the Core controller
-        # so metered claims reserve against caps atomically (codic_fleet.spend).
-        from . import spend as _spend
-        _spend.install(self.c)
+        # Fleet policy on the Core controller: monetary admission
+        # (codic_fleet.spend) and execution admission (model selection,
+        # provider/resource/concurrency admission, family, window drains —
+        # codic_fleet.exec_admission). Core claim owns only the lease.
+        from . import install as _install
+        _install(self.c)
         self.backend = backend
         self.intents = Intents(c.f.intents_dir)
         self.control = control

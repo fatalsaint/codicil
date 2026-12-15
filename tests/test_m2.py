@@ -39,6 +39,7 @@ from codic_fleet.merge import MockMergeBackend  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic_fleet.reconciler import reconcile  # noqa: E402
 from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -118,7 +119,7 @@ def control(tmp: Path, worker, review, approver=None) -> str:
 
 
 def runner_for(f: Codic, ctrl: str, *, max_workers=3, ttl=3600, merge_backend=None):
-    c = Controller(f, lease_ttl_secs=ttl)
+    c = fleet_install(Controller(f, lease_ttl_secs=ttl))
     b = MockBackend(f.sessions_dir)
     return Runner(c, b, control=ctrl, cwd=str(f.root), max_workers=max_workers,
                   bin_path=BIN, merge_backend=merge_backend)
@@ -145,7 +146,7 @@ def to_review(c: Controller, tid, commit="c1", ev="evidence-body"):
 
 # -- canonical lifecycle ---------------------------------------------------
 def t_full_lifecycle(tmp):
-    c = Controller(new_codic(tmp))
+    c = fleet_install(Controller(new_codic(tmp)))
     add(c, "1")
     to_review(c, "1")
     assert c.state().get("1").status == "review_ready"
@@ -164,7 +165,7 @@ def t_full_lifecycle(tmp):
 
 def t_no_skip_stages(tmp):
     # approval cannot precede review; merge cannot precede approval
-    c = Controller(new_codic(tmp))
+    c = fleet_install(Controller(new_codic(tmp)))
     add(c, "1")
     to_review(c, "1")
     try:
@@ -185,7 +186,7 @@ def t_no_skip_stages(tmp):
 # -- verdict binding -------------------------------------------------------
 def t_verdict_binds_commit_contract_evidence(tmp):
     f = new_codic(tmp)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     to_review(c, "1", commit="c1", ev="the-evidence-body")
     t = c.state().get("1")
@@ -208,7 +209,7 @@ def t_verdict_binds_commit_contract_evidence(tmp):
 
 # -- mechanical independence ----------------------------------------------
 def t_independence_enforced(tmp):
-    c = Controller(new_codic(tmp, capacity=CAPACITY))
+    c = fleet_install(Controller(new_codic(tmp, capacity=CAPACITY)))
     add(c, "1")
     c.claim("c1", "1", worker="w1", model_id="impl-a", actor=IMPL)   # family alpha
     c.submit("s1", "1", worker="w1", lease_epoch=1, commit="c1", evidence="e", actor=IMPL)
@@ -238,7 +239,7 @@ def t_independence_enforced(tmp):
 
 def t_independence_fails_closed(tmp):
     # independence configured but the actor's family is unknown -> refuse
-    c = Controller(new_codic(tmp, capacity=CAPACITY))
+    c = fleet_install(Controller(new_codic(tmp, capacity=CAPACITY)))
     add(c, "1")
     c.claim("c1", "1", worker="w1", model_id="impl-a", actor=IMPL)
     c.submit("s1", "1", worker="w1", lease_epoch=1, commit="c1", evidence="e", actor=IMPL)
@@ -252,7 +253,7 @@ def t_independence_fails_closed(tmp):
 
 # -- stale-verdict invalidation -------------------------------------------
 def t_source_change_invalidates_verdict(tmp):
-    c = Controller(new_codic(tmp))
+    c = fleet_install(Controller(new_codic(tmp)))
     add(c, "1")
     to_review(c, "1", commit="c1")
     c.verdict("v1", "1", reviewer="r1", decision="accept", findings=[],
@@ -278,7 +279,7 @@ def t_source_change_invalidates_verdict(tmp):
 # -- merge verification ----------------------------------------------------
 def t_merge_verified_before_done(tmp):
     f = new_codic(tmp)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     mb = MockMergeBackend(f.sessions_dir / "refs")
     add(c, "1")
     to_review(c, "1", commit="c1")
@@ -304,7 +305,7 @@ def t_merge_failure_reworks(tmp):
     fail = f.sessions_dir / "fail.txt"
     fail.write_text("c1\n")
     mb = MockMergeBackend(f.sessions_dir / "refs", fail_file=fail)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     to_review(c, "1", commit="c1")
     c.verdict("v1", "1", reviewer="r1", decision="accept", findings=[],
@@ -322,7 +323,7 @@ def t_merge_failure_reworks(tmp):
 
 # -- dependency gated on integration --------------------------------------
 def t_dependency_after_integration(tmp):
-    c = Controller(new_codic(tmp))
+    c = fleet_install(Controller(new_codic(tmp)))
     add(c, "1"); add(c, "2", deps=["1"])
     to_review(c, "1", commit="c1")
     c.verdict("v1", "1", reviewer="r1", decision="accept", findings=[],
@@ -345,7 +346,7 @@ def t_dependency_after_integration(tmp):
 # -- runner: intent before git, interrupted merge reconciled --------------
 def t_runner_intent_before_git_and_done(tmp):
     f = new_codic(tmp)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     ctrl = control(tmp, {"*": "submit"}, {"*": "accept"}, {"*": "accept"})
     mb = MockMergeBackend(f.sessions_dir / "refs")
@@ -363,7 +364,7 @@ def t_runner_intent_before_git_and_done(tmp):
 def t_interrupted_merge_reconciled(tmp):
     # crash after integrate but before merge_complete: reconcile from actual state
     f = new_codic(tmp)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     mb = MockMergeBackend(f.sessions_dir / "refs")
     add(c, "1")
     to_review(c, "1", commit="c1")
@@ -387,7 +388,7 @@ def t_interrupted_merge_reconciled(tmp):
 
 # -- reject preserves work -------------------------------------------------
 def t_reject_preserves_work(tmp):
-    c = Controller(new_codic(tmp))
+    c = fleet_install(Controller(new_codic(tmp)))
     add(c, "1")
     to_review(c, "1", commit="c1")
     c.verdict("v1", "1", reviewer="r1", decision="reject",
@@ -405,7 +406,7 @@ def t_reject_preserves_work(tmp):
 # -- crash between claim, intent, launch ----------------------------------
 def t_crash_between_claim_and_launch(tmp):
     f = new_codic(tmp)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     b = MockBackend(f.sessions_dir)
     add(c, "1")
     # claim committed and a launch intent recorded, but the worker never started
@@ -424,7 +425,7 @@ def t_crash_between_claim_and_launch(tmp):
 
 # -- terminated worker cannot touch a newer assignment --------------------
 def t_termination_cannot_affect_newer(tmp):
-    c = Controller(new_codic(tmp))
+    c = fleet_install(Controller(new_codic(tmp)))
     add(c, "1")
     ep = to_review(c, "1", commit="c1")
     # maintainer requeues: epoch advances, the old worker is fenced out
@@ -447,7 +448,7 @@ def t_termination_cannot_affect_newer(tmp):
 # -- runner: approval rejection reworks -----------------------------------
 def t_approval_reject_reworks(tmp):
     f = new_codic(tmp)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     # reviewer accepts, approver rejects once then accepts
     ctrl = control(tmp, {"*": "submit"}, {"*": "accept"},

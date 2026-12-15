@@ -32,6 +32,7 @@ from codic_fleet.runner import Runner  # noqa: E402
 from codic_fleet.supervisor import Supervisor  # noqa: E402
 from codic.fs import now_utc  # noqa: E402
 from codic.controller import _fmt, _parse  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 import json  # noqa: E402
 
 FAILURES: list[str] = []
@@ -111,7 +112,7 @@ def ctl(tmp):
     f = Codic(tmp / ".codic")
     f.ensure()
     f.capacity_path.write_text(CAP)
-    return f, Controller(f)
+    return f, fleet_install(Controller(f))
 
 
 def add(c, tid, role="implementer"):
@@ -285,7 +286,7 @@ def t_unrelated_work_continues(tmp):
     f = Codic(tmp / ".codic")
     f.ensure()
     f.capacity_path.write_text(CAP)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")                                  # implementer, needs the drained gpu0
     add(c, "2", role="other")                    # needs nothing
     c.resource_drain("d", "gpu0", actor=MAINT)

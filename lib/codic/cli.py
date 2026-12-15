@@ -31,6 +31,24 @@ from .paths import Codic
 
 MAINT = {"role": "maintainer", "id": "cli"}
 
+# Composition hook registry: Fleet installs its admission hooks here (at CLI
+# composition time) so every Controller the CLI builds carries Fleet policy
+# — monetary admission (codic_fleet.spend) and execution admission
+# (codic_fleet.exec_admission). Core never imports Fleet; an empty registry
+# means a Core-only deployment, where claims carry no capacity or monetary
+# admission (declared-mode behavior).
+CONTROLLER_HOOKS: list = []
+
+
+def _controller(f, **kw) -> Controller:
+    """Build a Controller and apply the composition hooks. The single place
+    the CLI obtains a Controller, so Fleet policy can never be bypassed by
+    an operator verb in a Fleet deployment."""
+    c = Controller(f, **kw)
+    for hook in CONTROLLER_HOOKS:
+        hook(c)
+    return c
+
 
 def _codic(args) -> Codic:
     return Codic(Path(args.codic).resolve())
@@ -59,7 +77,7 @@ def cmd_init(f: Codic, a) -> int:
 
 
 def cmd_ticket_add(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.add_ticket(_op(a), a.id, title=a.title, role=a.role,
                               question=a.question, acceptance=a.accept,
                               files=a.file or [], deps=a.blocked_by or [],
@@ -77,7 +95,7 @@ def cmd_ticket_add(f: Codic, a) -> int:
 
 
 def cmd_ticket_scope(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     g = getattr(a, "guidance", "") or ""
     if getattr(a, "guidance_file", ""):
         g = Path(a.guidance_file).read_text(errors="replace")
@@ -88,7 +106,7 @@ def cmd_ticket_scope(f: Codic, a) -> int:
 
 
 def cmd_ticket_qualify(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     g = getattr(a, "guidance", "") or ""
     if getattr(a, "guidance_file", ""):
         g = Path(a.guidance_file).read_text(errors="replace")
@@ -104,13 +122,13 @@ def cmd_ticket_qualify(f: Codic, a) -> int:
 
 
 def cmd_ticket_qual_override(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.qual_override(_op(a), a.id, by=a.by, reason=a.reason,
                                  actor=MAINT))
 
 
 def cmd_ticket_amend(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     if getattr(a, "clear_producer", False):
         if any(v not in (None, [], "") for v in (
                 a.question, a.accept, a.file, a.blocked_by, a.resource,
@@ -152,16 +170,16 @@ def cmd_ticket_amend(f: Codic, a) -> int:
 
 
 def cmd_ticket_profile(f: Codic, a) -> int:
-    return _emit(Controller(f).set_profile(_op(a), a.id, profile=a.profile,
+    return _emit(_controller(f).set_profile(_op(a), a.id, profile=a.profile,
                                            actor=MAINT))
 
 
 def cmd_ticket_priority(f: Codic, a) -> int:
-    return _emit(Controller(f).set_priority(_op(a), a.id, priority=a.priority, actor=MAINT))
+    return _emit(_controller(f).set_priority(_op(a), a.id, priority=a.priority, actor=MAINT))
 
 
 def cmd_ticket_show(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     state = c.state()
     t = state.get(a.id)
     if t is None:
@@ -187,7 +205,7 @@ def cmd_ticket_move(f: Codic, a) -> int:
 
 
 def cmd_claim(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     tid = a.id
     if tid is None or a.next:
         ready = _ready_ids(c)
@@ -214,7 +232,7 @@ def _payload_text(inline: str, path: str) -> str | None:
 
 
 def cmd_submit(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     evidence = _payload_text(a.evidence, getattr(a, "evidence_file", ""))
     if evidence is None:
         print(f"submit: cannot read --evidence-file {a.evidence_file}",
@@ -229,7 +247,7 @@ def cmd_submit(f: Codic, a) -> int:
 
 def cmd_scope(f: Codic, a) -> int:
     from . import model, planning
-    c = Controller(f)
+    c = _controller(f)
     if a.action == "show":
         t = c.state().get(a.id)
         if t is None:
@@ -282,26 +300,26 @@ def cmd_scope(f: Codic, a) -> int:
 
 
 def cmd_attempt_fail(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.attempt_fail(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
                                 reason=a.reason, actor={"role": a.role, "id": a.worker},
                                 substantive=getattr(a, "substantive", False)))
 
 
 def cmd_heartbeat(f: Codic, a) -> int:
-    c = Controller(f, lease_ttl_secs=a.lease_ttl)
+    c = _controller(f, lease_ttl_secs=a.lease_ttl)
     return _emit(c.heartbeat(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
                              actor={"role": a.role, "id": a.worker}))
 
 
 def cmd_checkpoint(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.checkpoint(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
                               note=a.note, actor={"role": a.role, "id": a.worker}))
 
 
 def cmd_quarantine(f: Codic, a) -> int:
-    return _emit(Controller(f).quarantine(_op(a), a.id, reason=a.reason, actor=MAINT))
+    return _emit(_controller(f).quarantine(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
 
@@ -338,7 +356,7 @@ def _findings(a) -> tuple[list[str], str]:
 
 
 def cmd_verdict(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     findings, bad = _findings(a)
     if bad:
         print(f"verdict: cannot read {bad}", file=sys.stderr)
@@ -352,7 +370,7 @@ def cmd_verdict(f: Codic, a) -> int:
 def cmd_accept(f: Codic, a) -> int:
     """Close a milestone/project acceptance gate. Corrective proposals are
     applied through the normal proposal/authority path after a rejection."""
-    c = Controller(f)
+    c = _controller(f)
     actor = {"role": a.role, "id": a.actor_id or a.worker}
     try:
         evidence = (Path(a.evidence_file).read_text(errors="replace")
@@ -381,7 +399,7 @@ def cmd_accept(f: Codic, a) -> int:
 
 
 def cmd_approve(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     findings, bad = _findings(a)
     if bad:
         print(f"approve: cannot read {bad}", file=sys.stderr)
@@ -393,11 +411,11 @@ def cmd_approve(f: Codic, a) -> int:
 
 
 def cmd_requeue(f: Codic, a) -> int:
-    return _emit(Controller(f).requeue(_op(a), a.id, reason=a.reason, actor=MAINT))
+    return _emit(_controller(f).requeue(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
 def cmd_hold(f: Codic, a) -> int:
-    return _emit(Controller(f).hold(_op(a), a.id, reason=a.reason, actor=MAINT))
+    return _emit(_controller(f).hold(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
 
@@ -409,16 +427,16 @@ def cmd_hold(f: Codic, a) -> int:
 def cmd_resume(f: Codic, a) -> int:
     # `codic resume` (no id) resumes the fleet; `codic resume <id>` the ticket.
     if not getattr(a, "id", None):
-        return _emit(Controller(f).fleet_control(_op(a), admission="running", actor=MAINT))
-    return _emit(Controller(f).resume(_op(a), a.id, actor=MAINT))
+        return _emit(_controller(f).fleet_control(_op(a), admission="running", actor=MAINT))
+    return _emit(_controller(f).resume(_op(a), a.id, actor=MAINT))
 
 
 def cmd_cancel(f: Codic, a) -> int:
-    return _emit(Controller(f).cancel(_op(a), a.id, reason=a.reason, actor=MAINT))
+    return _emit(_controller(f).cancel(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
 def cmd_fleet(f: Codic, a) -> int:
-    return _emit(Controller(f).fleet_control(_op(a), admission=a.action, actor=MAINT))
+    return _emit(_controller(f).fleet_control(_op(a), admission=a.action, actor=MAINT))
 
 
 def _ready_ids(c: Controller) -> list[str]:
@@ -435,7 +453,7 @@ def _ready_ids(c: Controller) -> list[str]:
 
 
 def cmd_board(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     state = c.state()
     projections.render(f, state, capacity=c.capacity)
     print(f.board_path.read_text())
@@ -445,7 +463,7 @@ def cmd_board(f: Codic, a) -> int:
 
 
 def cmd_resources(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     state = c.state()
     cap = c.capacity
     out: dict[str, dict] = {}
@@ -485,7 +503,7 @@ SERVE_COMMANDS = ("ping", "ticket", "resources", "admission", "handoff")
 
 
 def cmd_budget(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     if a.action == "list":
         state = c.state()
         print(json.dumps({"currency": c.policy.currency,
@@ -521,7 +539,7 @@ def cmd_policy(f: Codic, a) -> int:
         return 0
     if action in ("apply", "revoke", "history"):
         import hashlib
-        c = Controller(f)
+        c = _controller(f)
         if action == "apply":
             digest = hashlib.sha256(
                 f.policy_path.read_bytes() if f.policy_path.exists()
@@ -548,7 +566,7 @@ def cmd_policy(f: Codic, a) -> int:
 
 
 def cmd_fact(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     act = _kactor(a, f, a.id)
     if a.action == "verdict":
         return _emit(c.verdict_record(_op(a), a.id, kind=a.kind,
@@ -572,19 +590,19 @@ def cmd_fact(f: Codic, a) -> int:
 
 
 def cmd_override(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.override_record(_op(a), a.id, precondition=a.precondition,
                                    reason=a.reason, actor=_kactor(a, f, a.id)))
 
 
 def cmd_complete(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.work_complete(_op(a), a.id, actor=_kactor(a, f, a.id)))
 
 
 def cmd_objectives(f: Codic, a) -> int:
     from . import objectives as obj_mod
-    c = Controller(f)
+    c = _controller(f)
     declared = obj_mod.load(f.objectives_path)
     print(json.dumps(obj_mod.report(c.state(), declared), sort_keys=True))
     return 0
@@ -618,7 +636,7 @@ def cmd_decide(f: Codic, a) -> int:
     """Resolve one decision by stable id (legacy: list index). Safe mechanical
     resolutions act; other decisions are acknowledged and print the action."""
     from . import blockers
-    c = Controller(f)
+    c = _controller(f)
     human = _human_decisions(c)
     blockers.sync(c, human, actor=MAINT)
     human = _human_decisions(c)
@@ -687,7 +705,7 @@ def cmd_runner(f: Codic, a) -> int:
 
 
 def cmd_ticket_prioritize(f: Codic, a) -> int:
-    return _emit(Controller(f).set_priority(_op(a), a.id, priority=a.level,
+    return _emit(_controller(f).set_priority(_op(a), a.id, priority=a.level,
                                             actor=MAINT))
 
 
@@ -741,7 +759,7 @@ def cmd_law(f: Codic, a) -> int:
         loaded = laws.load(f.laws_dir)  # validates schema; fails closed
         rev = max((l["revision"] for l in loaded), default=0)
         digest = contracts.digest({"laws": sorted(l["id"] for l in loaded)})
-        return _emit(Controller(f).apply_law(_op(a), law_rev=rev, digest=digest,
+        return _emit(_controller(f).apply_law(_op(a), law_rev=rev, digest=digest,
                                              actor=MAINT, laws_summary=laws.summary(loaded)))
     if a.action == "validate":
         try:
@@ -802,7 +820,7 @@ def _kv_pairs(pairs):
 
 def cmd_knowledge(f: Codic, a) -> int:
     from . import knowledge as kmod
-    c = Controller(f)
+    c = _controller(f)
     act = _kactor(a)
     if a.action == "add":
         links = []
@@ -903,7 +921,7 @@ def _print_entries(rows, nxt) -> int:
 
 def cmd_context(f: Codic, a) -> int:
     from . import context as ctx_mod, objectives as obj_mod
-    c = Controller(f)
+    c = _controller(f)
     pol = c.policy
     if a.ticket:
         view, budget_default = "ticket", pol.context_ticket

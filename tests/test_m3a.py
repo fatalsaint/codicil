@@ -27,6 +27,7 @@ sys.path.insert(0, str(REPO / "lib"))
 
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -83,7 +84,7 @@ def ctl(tmp, *, capacity=BASE, worker="w1"):
     f.ensure()
     if capacity:
         f.capacity_path.write_text(capacity)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     c.add_ticket("add", "1", title="t1", role="implementer", question="Q?",
                  acceptance="true", files=["a.py"], deps=[], priority=0, actor=MAINT)
     c.claim("c1", "1", worker=worker, model_id="impl-a", actor=IMPL)

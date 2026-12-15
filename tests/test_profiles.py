@@ -24,6 +24,7 @@ from codic.capacity import Capacity, Usage  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "w1"}
@@ -109,7 +110,7 @@ def ctl(tmp, cap_text=CAP):
     f = Codic(tmp / ".codic")
     f.ensure()
     f.capacity_path.write_text(cap_text)
-    return f, Controller(f)
+    return f, fleet_install(Controller(f))
 
 
 def add(c, tid, *, profile=None, role="implementer"):
@@ -485,7 +486,7 @@ def t_legacy_journals_replay(tmp):
     f = Codic(tmp / ".codic")
     f.ensure()
     f.capacity_path.write_text(CAP)
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     c.add_ticket("a1", "L", title="legacy", role="implementer", question="Q?",
                  acceptance="true", files=["src/l.py"], deps=[], actor=MAINT)
     from codic import model
