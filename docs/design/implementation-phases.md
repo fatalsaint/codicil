@@ -84,6 +84,11 @@ closed-grammar evaluator with the v1 predicate allowlist including
 `attestation_recorded`, revocation, overrides, launch-issued actor identity
 tokens, recorded-fact verbs replacing hardcoded stage enforcement paths.
 Removal of the budgets seam from Core (budget accounting becomes Fleet).
+Contract and scope semantics per ADR 0001 Amendment B: contracts carry intent,
+outcomes, constraints, and acceptance criteria; expected file lists become
+optional coordination/conflict-detection metadata; write-scope enforcement is
+project-declared (default none) via `scope_check` preconditions; overlapping
+scopes surface as coordination conflicts, not automatic dependencies.
 
 Behavioral acceptance:
 - Policy-authority test set (`migration-validation.md` 6.6) green, including

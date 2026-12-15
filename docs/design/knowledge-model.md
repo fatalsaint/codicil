@@ -135,6 +135,13 @@ generic `done` transition; integration is one recorded fact type among others.
 Ninox's "implementation must integrate before done" remains true as a declared
 precondition on its implementation-class contracts, not as kernel behavior.
 
+Per ADR 0001 Amendment B: ticket completion never by itself demonstrates
+objective advancement. An objective advances when the project's declared
+outcomes are met and their supporting evidence is recorded; ticket counts are
+one input the project may weigh, never an automatic proof. A ticket whose
+delivered outcome does not serve the objective's declared outcome advances
+nothing, however cleanly it closed.
+
 ## 9. Session notes vs operational checkpoints
 
 - `session_note`: narrative continuation state ("what I did, learned, where I

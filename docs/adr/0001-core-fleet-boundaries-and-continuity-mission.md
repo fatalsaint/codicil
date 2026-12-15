@@ -280,6 +280,50 @@ attloop) remain as documented temporary seams with a named removal phase.
 Phase 0 closes by pinning the reproducible V2 deployment artifact,
 configuration, dependencies, and policy identity.
 
+## Amendment B (2026-12-15): contract and scope semantics
+
+Incident (Ninox, reported 2026-12-15): Ninox discovered that its optimized
+stacked and fused QKV execution paths already existed, but production never
+supplied the stacked tensors to the Executor. Production therefore performed
+147,456 individual GEMV operations where a batched route could perform
+approximately 48 wide GEMMs for the measured workload.
+
+Suspected cause, recorded as a hypothesis and not yet a verified historical
+finding: Codicil's prescriptive ticket methodology, particularly explicit
+file-scope restrictions, allowed agents to implement and test functionality
+within authorized files while blocking modification of the central integration
+files required to make that functionality operational.
+
+The distinction this establishes: preventing overlapping changes is a
+coordination problem; determining which files must change to deliver working
+functionality is an engineering decision.
+
+Binding principles for the design (implementation deferred to Phase 5, where
+engineering methodology separates from generic coordination):
+
+1. Contracts define engineering intent, desired outcomes, constraints, and
+   acceptance criteria. They do not prescribe implementation details.
+2. Expected file lists are optional coordination and conflict-detection
+   metadata, not universal write restrictions.
+3. Projects may explicitly protect files or enforce strict scope where
+   necessary. Core imposes no write-scope restriction by default.
+4. Agents may discover that additional files require modification and make
+   those changes within the authorized engineering intent without
+   unnecessary administrative intervention.
+5. Overlapping file changes indicate a potential coordination conflict, not
+   an automatic technical dependency.
+6. Review assesses whether the intended outcome was delivered, not whether a
+   narrowly prescribed implementation contract was satisfied.
+7. Completing a ticket does not by itself demonstrate objective advancement.
+   Objective advancement reflects the project's declared outcomes and
+   supporting evidence.
+
+No Ninox-specific mechanism and no production-integration requirement enters
+Core. Projects express these concerns through contracts and acceptance policy
+(declared preconditions, attestations, review criteria). Phase 3 remains
+strictly behavior-preserving: today's scope enforcement stays exactly where it
+is until Phase 5 relocates it to declared project policy.
+
 ## Consequences
 
 **Positive**

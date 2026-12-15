@@ -227,6 +227,11 @@ proposed → active → done
   held (orthogonal flag), blocked (derived), cancelled
 ```
 
+Contract semantics follow ADR 0001 Amendment B: contracts state intent,
+outcomes, constraints, and acceptance criteria; expected file lists are
+coordination metadata for conflict detection, not default write restrictions;
+strict scope is a project declaration, never a kernel default.
+
 Recorded engineering facts (Core-stored, any authorized actor may record,
 bound to ticket + revision + evidence digest): verdicts (review, approval, or
 other named kinds), qualification outcomes, integration facts (commit, target),

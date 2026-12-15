@@ -77,6 +77,12 @@ record the check is separated from the authority to integrate. The guarantee is
 relocated, not weakened. The same pattern covers gate re-runs (`check_passed`)
 and acceptance windows.
 
+Per ADR 0001 Amendment B, from Phase 5 this enforcement is project-declared
+rather than kernel-default: a project that wants scope enforcement declares the
+`scope_check_passed` precondition and protects the files it cares about; a
+project that does not, imposes nothing on its agents. The relocation mechanism
+above is what makes the declared form as strong as the hardcoded form was.
+
 ## 7. Interaction with knowledge entries
 
 Knowledge entries are not revision-bound facts; they carry applicability
