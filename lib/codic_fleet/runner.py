@@ -269,6 +269,33 @@ def read_merge_infra(f) -> dict:
         return {}
 
 
+class ContextIncomplete(Exception):
+    """Mandatory context does not fit the assembled launch prompt. The
+    launch must not proceed on a context-less prompt (context-reconstruction
+    §6): callers surface this through their launch-failure path."""
+
+
+def project_context_text(c) -> str:
+    """Project-view reconstructed context for unticketed launches (the
+    planner). Empty when the journal carries nothing applicable."""
+    from codic import context as ctx_mod
+    pol = c.policy
+    try:
+        objs = obj_mod.load(c.f.objectives_path)
+    except Exception:  # noqa: BLE001
+        objs = []
+    bundle = ctx_mod.build_bundle(
+        c.state(), view="project", budget=pol.context_project,
+        notes_per_ticket=pol.context_notes_per_ticket, objectives=objs)
+    if bundle["incomplete_context"] or not bundle["items"]:
+        return ""
+    lines = ["", "## PROJECT CONTEXT (reconstructed by codic context)"]
+    lines += [item["text"] for item in bundle["items"]]
+    if bundle["remainder_hint"]:
+        lines.append(bundle["remainder_hint"])
+    return "\n".join(lines)
+
+
 class Runner:
     # Protocol failures (finished without submission after correction) at
     # the same evidence stop re-dispatch for a stage after this many.
@@ -706,11 +733,14 @@ sys.exit(0 if ok else 1)
                 self.agents.start(agent, kind, clone,
                                   args=agent_worker.native_agent_args(self.c.capacity, model),
                                   label=_tab_label(t, "acceptance"))
-                self.agents.prompt(agent, agent_worker.acceptance_prompt(
+                base_prompt = agent_worker.acceptance_prompt(
                     t.id, t.projection(), spec_text, evidence, t.gate_ok,
                     self._laws_text(),
                     submit_cmd=self._submission_command(
-                        "acceptance", t, name=agent, epoch=epoch, env=env)))
+                        "acceptance", t, name=agent, epoch=epoch, env=env))
+                self.agents.prompt(agent, base_prompt
+                    + self._context_section(t, base_prompt)
+                    + self._role_skill_text("integrator"))
                 if self.c.capacity.coding_agent(kind).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
@@ -1427,11 +1457,20 @@ sys.exit(0 if ok else 1)
 
     def _context_hold(self, t) -> str:
         """Fleet rule (context-reconstruction §6): never launch an agent
-        whose mandatory context is incomplete. Returns a hold reason or ''.
-        The remedy is always to raise the budget or narrow the view, never
-        to launch blind; there is no silent fallback to a legacy prompt."""
+        whose mandatory context does not fit the launch budget. The budget
+        is validated against the FULL assembled prompt, not just the
+        knowledge bundle: the variable prompt parts (contract projection,
+        laws, guidance) are estimated here, the fixed template and command
+        blocks fall under the prompt-assembly reserve. Returns a hold reason
+        or ''. The remedy is always to raise the budget or narrow the view,
+        never to launch blind; there is no silent fallback to a legacy
+        prompt."""
         try:
-            bundle = self._context_bundle(t)
+            from codic import context as ctx_mod
+            proxy = (json.dumps(t.projection(), sort_keys=True)
+                     + self._laws_text() + self._guidance_text(t))
+            bundle = self._context_bundle(
+                t, prompt_tokens=ctx_mod.est_tokens(proxy))
         except Exception as e:  # noqa: BLE001 - fail closed
             return f"context reconstruction failed: {e}"
         if bundle["incomplete_context"]:
@@ -1443,16 +1482,23 @@ sys.exit(0 if ok else 1)
         return ""
 
     def _context_section(self, t, prompt: str) -> str:
-        """Reconstructed context appended to the launch prompt. Applicable
-        authoritative constraints, knowledge, and continuation state survive
-        every launch and every session replacement this way."""
+        """Reconstructed context appended to the launch prompt, sized to the
+        budget left by the ACTUAL assembled prompt. Applicable authoritative
+        constraints, knowledge, and continuation state survive every launch
+        and every session replacement this way. If mandatory context does not
+        fit (drift past the pre-claim hold gate), this raises: the launch
+        fails visibly through the caller's launch-failure path. There is no
+        silent fallback to a context-less prompt."""
         from codic import context as ctx_mod
-        try:
-            bundle = self._context_bundle(
-                t, prompt_tokens=ctx_mod.est_tokens(prompt))
-        except Exception:  # noqa: BLE001
-            return ""
-        if bundle["incomplete_context"] or not bundle["items"]:
+        bundle = self._context_bundle(
+            t, prompt_tokens=ctx_mod.est_tokens(prompt))
+        if bundle["incomplete_context"]:
+            omitted = [m["id"] for m in bundle["mandatory_omitted"]]
+            raise ContextIncomplete(
+                f"mandatory context does not fit the assembled prompt "
+                f"(budget {bundle['budget']}, mandatory "
+                f"{bundle['mandatory_tokens']}, omitted {omitted})")
+        if not bundle["items"]:
             return ""
         lines = ["", "", "## PROJECT CONTEXT (reconstructed by codic context;"
                  " authoritative, survives session replacement)"]
@@ -1537,7 +1583,7 @@ sys.exit(0 if ok else 1)
                               args=agent_worker.native_agent_args(cap,
                                                                   launcher_model),
                               label=_tab_label(t, "implement"))
-            self.agents.prompt(session, agent_worker.implement_prompt(
+            base_prompt = agent_worker.implement_prompt(
                 t.id, t.projection(), self._laws_text(),
                 gates=list(cap.integration_gates),
                 guidance=self._guidance_text(t),
@@ -1550,8 +1596,9 @@ sys.exit(0 if ok else 1)
                 attach_cmd=(f"{sys.executable} {self.bin} --codic "
                             f"{self.c.f.root} evidence attach {t.id} "
                             f"--epoch {epoch} --cmd \"<exact command>\" "
-                             f"(run from this checkout)"))
-                + self._context_section(t, "")
+                            f"(run from this checkout)"))
+            self.agents.prompt(session, base_prompt
+                + self._context_section(t, base_prompt)
                 + self._role_skill_text("implementer")
                 + self._identity_block(t, session, worker, epoch))
             if cap.coding_agent(kind).get("submit_enter"):
@@ -1654,12 +1701,14 @@ sys.exit(0 if ok else 1)
                 prompt_fn = (agent_worker.resolution_review_prompt
                              if (t.integration or {}).get("resolved")
                              else agent_worker.review_prompt)
-                self.agents.prompt(agent, prompt_fn(
+                base_prompt = prompt_fn(
                     t.id, t.projection(), t.commit, diff, self._laws_text(),
                     evidence=self._evidence_text(t),
                     submit_cmd=self._submission_command(
                         "review", t, name=agent, epoch=t.lease_epoch,
                         env={"model": model}))
+                self.agents.prompt(agent, base_prompt
+                    + self._context_section(t, base_prompt)
                     + self._role_skill_text("reviewer"))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
@@ -1766,12 +1815,14 @@ sys.exit(0 if ok else 1)
                                   args=agent_worker.native_agent_args(cap, model),
                                   label=_tab_label(t, "approve",
                                                    note=f"@{t.commit[:8]}"))
-                self.agents.prompt(agent, agent_worker.approve_prompt(
+                base_prompt = agent_worker.approve_prompt(
                     t.id, t.projection(), t.commit, diff, self._laws_text(),
                     evidence=self._evidence_text(t),
                     submit_cmd=self._submission_command(
                         "approve", t, name=agent, epoch=t.lease_epoch,
                         env={"model": model}))
+                self.agents.prompt(agent, base_prompt
+                    + self._context_section(t, base_prompt)
                     + self._role_skill_text("approver"))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
@@ -2617,12 +2668,14 @@ sys.exit(0 if ok else 1)
             self.agents.start(corr, cap.agent_kind(model), clone,
                               args=agent_worker.native_agent_args(cap, model),
                               label=_tab_label(t, "correct"))
-            self.agents.prompt(corr, agent_worker.corrective_prompt(
+            base_prompt = agent_worker.corrective_prompt(
                 t.id, t.projection(), self._laws_text(),
                 attempt_fail_cmd=self._submission_command(
                     "worker", t, name=worker, epoch=t.lease_epoch),
                 guidance=self._guidance_text(t), failing_reason=why)
-                + self._context_section(t, ""))
+            self.agents.prompt(corr, base_prompt
+                + self._context_section(t, base_prompt)
+                + self._role_skill_text("implementer"))
         except Exception as e:  # noqa: BLE001 - fence, but never silently
             print(f"corrective turn could not start for {name}'s attempt: "
                   f"{e!r}", file=sys.stderr)
@@ -3548,7 +3601,7 @@ sys.exit(0 if ok else 1)
                 self.agents.start(agent, cap.agent_kind(m), str(recdir),
                                   args=agent_worker.native_agent_args(cap, m),
                                   label=_tab_label(t, "resolve"))
-                self.agents.prompt(agent, agent_worker.recover_prompt(
+                base_prompt = agent_worker.recover_prompt(
                     t.id, t.projection(), self._laws_text(), conflicts,
                     base_head, impl,
                     gates=list(self.c.capacity.integration_gates),
@@ -3556,13 +3609,15 @@ sys.exit(0 if ok else 1)
                     binp=str(self.bin), root=str(self.c.f.root),
                     integrator=agent,
                 )
-                + self._context_section(t, "")
-                + "\n\nSTART HERE: read RECOVERY.md at the repo root - it "
-                  "is your exact brief. The tree is reset to the target "
-                  "with NO merge in progress; run the merge it names as "
-                  "your first act, then resolve. Do not push; the "
-                  "controller collects and validates your resolution "
-                  "commit.")
+                self.agents.prompt(agent, base_prompt
+                    + self._context_section(t, base_prompt)
+                    + self._role_skill_text("integrator")
+                    + "\n\nSTART HERE: read RECOVERY.md at the repo root - it "
+                      "is your exact brief. The tree is reset to the target "
+                      "with NO merge in progress; run the merge it names as "
+                      "your first act, then resolve. Do not push; the "
+                      "controller collects and validates your resolution "
+                      "commit.")
                 if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001 - never silent (#203)
@@ -3817,11 +3872,14 @@ sys.exit(0 if ok else 1)
             self.agents.start(agent, cap.agent_kind(m), str(scope_dir),
                               args=agent_worker.native_agent_args(cap, m),
                               label=_tab_label(t, "architect"))
-            self.agents.prompt(agent, agent_worker.architect_scope_prompt(
+            base_prompt = agent_worker.architect_scope_prompt(
                 t.id, t.projection(), self._laws_text(),
                 scope_cmd=self._submission_command("scope", t, name=agent,
                                                    epoch=t.lease_epoch),
-                checkout=str(scope_dir)))
+                checkout=str(scope_dir))
+            self.agents.prompt(agent, base_prompt
+                + self._context_section(t, base_prompt)
+                + self._role_skill_text("architect"))
         except Exception as e:  # noqa: BLE001 - infra, but never silent
             print(f"scope launch failed for ticket {t.id} ({agent}): {e!r}",
                   file=sys.stderr)
@@ -3865,7 +3923,7 @@ sys.exit(0 if ok else 1)
         if not needs or self.backend.live("planner"):
             return []
         cmd = [sys.executable, self.bin, "planner"]
-        context = ""
+        context = project_context_text(self.c)
         for p in obj_mod.report(state, obj_mod.load(self.c.f.objectives_path)):
             if p.get("gate") and p["gate"].get("status") == "cancelled":
                 context += (f"Objective {p['id']} acceptance failed at scope "

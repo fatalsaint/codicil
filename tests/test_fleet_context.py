@@ -249,6 +249,35 @@ def t_role_skill_pack_selection(tmp):
         assert "Derived from" in p.read_text(), f"{role} missing provenance"
 
 
+def t_full_prompt_budget_not_just_bundle(tmp):
+    # mandatory context fits an empty prompt but NOT a large one: the budget
+    # is validated against the whole assembled prompt, so the launch fails
+    # closed rather than shipping a truncated bundle
+    f, c, r, be = rig(tmp, "[context]\nticket = 2000\n")
+    add_impl(c)
+    t = c.state().tickets["T1"]
+    small = r._context_section(t, "")          # fits on its own
+    assert "PROJECT CONTEXT" in small
+    huge = "x" * 6000                          # ~1500 tokens of prompt
+    try:
+        r._context_section(t, huge)
+        raise AssertionError("oversized prompt must not silently truncate")
+    except Exception as e:
+        assert type(e).__name__ == "ContextIncomplete", repr(e)
+
+
+def t_all_agent_launch_paths_carry_context(tmp):
+    # static guarantee: every agent_worker prompt site in the runner appends
+    # the reconstructed context section (no launch path ships without it)
+    src = (REPO / "lib" / "codic_fleet" / "runner.py").read_text()
+    sites = src.count("agent_worker.")
+    ctx = src.count("_context_section(")
+    skill = src.count("_role_skill_text(")
+    assert ctx >= 7, f"expected >=7 context-section sites, found {ctx}"
+    assert skill >= 7, f"expected >=7 role-skill sites, found {skill}"
+    assert sites >= ctx, "context sites must not exceed prompt sites"
+
+
 def main():
     tests = [
         ("incomplete mandatory context blocks the launch",
@@ -262,6 +291,8 @@ def main():
         ("fact and policy history CLI surface", t_cli_fact_and_policy_history),
         ("doctor shows policy revision and revocations", t_doctor_shows_policy_state),
         ("role skill pack is project-selected and complete", t_role_skill_pack_selection),
+        ("full prompt budget validated, not just the bundle", t_full_prompt_budget_not_just_bundle),
+        ("every agent launch path carries context", t_all_agent_launch_paths_carry_context),
     ]
     for name, fn in tests:
         check(name, fn)

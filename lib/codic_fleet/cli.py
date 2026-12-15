@@ -700,6 +700,8 @@ def _plan_native(f: Codic, c: Controller, specs: list[Path]) -> dict:
     spec_text = "\n\n".join(Path(p).read_text() for p in specs if Path(p).exists())
     roles = sorted(cap.roles.keys())
     prompt = agent_worker._build_planner_prompt(spec_text, roles)
+    from .runner import project_context_text
+    prompt += project_context_text(c)
     prompt += ("\n\nWrite the fenced JSON block to a file named "
                "bootstrap-plan.json in the current directory, then print "
                "CODIC_PLAN_DONE on its own line.")
@@ -820,8 +822,11 @@ def cmd_planner(f: Codic, a) -> int:
         return 2
     try:
         _agent_env(f)
-        data = plan_from_spec(specs, f.repo,
-                              context=os.environ.get("CODIC_PLAN_CONTEXT", ""))
+        ctx = os.environ.get("CODIC_PLAN_CONTEXT", "")
+        if not ctx:
+            from .runner import project_context_text
+            ctx = project_context_text(c)
+        data = plan_from_spec(specs, f.repo, context=ctx)
     except SystemExit as e:
         print(f"planner: {e}", file=sys.stderr)
         return 2
