@@ -1141,6 +1141,10 @@ sys.exit(0 if ok else 1)
                         f"{pc}; prepare the precondition, then the ticket "
                         "dispatches on its own (#186)"))
                     continue
+            ctx_hold = self._context_hold(t)
+            if ctx_hold:
+                self._blocked_note("implement", t.id, Rejection(ctx_hold))
+                continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
@@ -1315,6 +1319,10 @@ sys.exit(0 if ok else 1)
                         f"{pc}; prepare the precondition, then the ticket "
                         "dispatches on its own (#186)"))
                     continue
+            ctx_hold = self._context_hold(t)
+            if ctx_hold:
+                self._blocked_note("implement", t.id, Rejection(ctx_hold))
+                continue
             try:
                 out = self.c.claim(f"claim-{t.id}-a{attempt}", t.id, worker=f"w-{slug}",
                                    actor=IMPL, session=session)
@@ -1393,6 +1401,105 @@ sys.exit(0 if ok else 1)
                 launched.append(t.id)
         return launched
 
+    def _context_reserve(self) -> int:
+        # Fleet-side prompt accounting: the Core char estimator is not a
+        # tokenizer bound, so Fleet keeps a reserve for role instructions,
+        # tool definitions, and reserved execution context.
+        try:
+            return int(self.c.capacity.harness.get(
+                "context_reserve_tokens", 1500) or 0)
+        except Exception:  # noqa: BLE001
+            return 1500
+
+    def _context_bundle(self, t, prompt_tokens: int = 0):
+        from codic import context as ctx_mod
+        pol = self.c.policy
+        budget = pol.context_ticket - prompt_tokens - self._context_reserve()
+        objs = []
+        try:
+            from codic import objectives as obj_mod
+            objs = obj_mod.load(self.c.f.objectives_path)
+        except Exception:  # noqa: BLE001
+            pass
+        return ctx_mod.build_bundle(
+            self.c.state(), view="ticket", ticket=t.id, budget=max(budget, 0),
+            notes_per_ticket=pol.context_notes_per_ticket, objectives=objs)
+
+    def _context_hold(self, t) -> str:
+        """Fleet rule (context-reconstruction §6): never launch an agent
+        whose mandatory context is incomplete. Returns a hold reason or ''.
+        The remedy is always to raise the budget or narrow the view, never
+        to launch blind; there is no silent fallback to a legacy prompt."""
+        try:
+            bundle = self._context_bundle(t)
+        except Exception as e:  # noqa: BLE001 - fail closed
+            return f"context reconstruction failed: {e}"
+        if bundle["incomplete_context"]:
+            omitted = [m["id"] for m in bundle["mandatory_omitted"]]
+            return (f"mandatory context does not fit the launch budget "
+                    f"(budget {bundle['budget']}, mandatory "
+                    f"{bundle['mandatory_tokens']}, omitted {omitted}); "
+                    "raise [context] ticket or free launch headroom")
+        return ""
+
+    def _context_section(self, t, prompt: str) -> str:
+        """Reconstructed context appended to the launch prompt. Applicable
+        authoritative constraints, knowledge, and continuation state survive
+        every launch and every session replacement this way."""
+        from codic import context as ctx_mod
+        try:
+            bundle = self._context_bundle(
+                t, prompt_tokens=ctx_mod.est_tokens(prompt))
+        except Exception:  # noqa: BLE001
+            return ""
+        if bundle["incomplete_context"] or not bundle["items"]:
+            return ""
+        lines = ["", "", "## PROJECT CONTEXT (reconstructed by codic context;"
+                 " authoritative, survives session replacement)"]
+        for item in bundle["items"]:
+            lines.append(item["text"])
+        if bundle["remainder_hint"]:
+            lines.append(bundle["remainder_hint"])
+        return "\n".join(lines)
+
+    def _role_skill_text(self, role: str) -> str:
+        """Policy-pack role discipline (policies/skills/<role>.md in the
+        project repo, ADR 0001 §2). Fleet-selected: a project ships a file
+        and it rides every launch of that role; no file, no text. Core never
+        reads these."""
+        try:
+            p = Path(self.c.f.repo) / "policies" / "skills" / f"{role}.md"
+            if p.exists():
+                return ("\n\n## ROLE DISCIPLINE (project policy pack)\n"
+                        + p.read_text(errors="replace"))
+        except OSError:
+            pass
+        return ""
+
+    def _identity_block(self, t, session: str, worker: str, epoch: int) -> str:
+        """Launch-issued actor identity token (policy-authority.md). The
+        agent acts through this signed token instead of self-asserted
+        --by/--role values; it is bound to this ticket attempt and expires.
+        Fleet is the only issuer, so a launched implementer cannot claim a
+        reviewer or maintainer identity it was never issued."""
+        from codic import identity
+        try:
+            tok = identity.issue(self.c.f, actor_id=worker,
+                                 role="implementer", ticket=t.id,
+                                 epoch=epoch, session=session)
+        except Exception as e:  # noqa: BLE001 - loud, never silent
+            print(f"launch token could not be issued for {t.id}: {e!r}",
+                  file=sys.stderr)
+            return ""
+        return ("\n\n## ACTOR IDENTITY (launch-issued; do not self-assert)\n"
+                "Your identity for `codic` verbs is this signed token. Pass "
+                "`--token <TOKEN>` instead of `--by`/`--role` on fact, "
+                "override, and complete verbs; a self-asserted identity is "
+                "weaker and may be refused.\n"
+                f"- token: `{tok}`\n"
+                f"- bound to: ticket {t.id}, attempt {epoch}, session "
+                f"{session}, expires in 24h")
+
     def _lane_ready(self, res: list[str]) -> bool:
         """#210: a resource with pre-exec hooks is only workable once the
         hooks ran for its holders (phase ready); `free` means nobody has
@@ -1443,7 +1550,10 @@ sys.exit(0 if ok else 1)
                 attach_cmd=(f"{sys.executable} {self.bin} --codic "
                             f"{self.c.f.root} evidence attach {t.id} "
                             f"--epoch {epoch} --cmd \"<exact command>\" "
-                            f"(run from this checkout)")))
+                             f"(run from this checkout)"))
+                + self._context_section(t, "")
+                + self._role_skill_text("implementer")
+                + self._identity_block(t, session, worker, epoch))
             if cap.coding_agent(kind).get("submit_enter"):
                 self.agents.press_enter(session)
         except Exception as e:  # noqa: BLE001
@@ -1549,7 +1659,8 @@ sys.exit(0 if ok else 1)
                     evidence=self._evidence_text(t),
                     submit_cmd=self._submission_command(
                         "review", t, name=agent, epoch=t.lease_epoch,
-                        env={"model": model})))
+                        env={"model": model}))
+                    + self._role_skill_text("reviewer"))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001
@@ -1660,7 +1771,8 @@ sys.exit(0 if ok else 1)
                     evidence=self._evidence_text(t),
                     submit_cmd=self._submission_command(
                         "approve", t, name=agent, epoch=t.lease_epoch,
-                        env={"model": model})))
+                        env={"model": model}))
+                    + self._role_skill_text("approver"))
                 if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001
@@ -2509,7 +2621,8 @@ sys.exit(0 if ok else 1)
                 t.id, t.projection(), self._laws_text(),
                 attempt_fail_cmd=self._submission_command(
                     "worker", t, name=worker, epoch=t.lease_epoch),
-                guidance=self._guidance_text(t), failing_reason=why))
+                guidance=self._guidance_text(t), failing_reason=why)
+                + self._context_section(t, ""))
         except Exception as e:  # noqa: BLE001 - fence, but never silently
             print(f"corrective turn could not start for {name}'s attempt: "
                   f"{e!r}", file=sys.stderr)
@@ -3443,6 +3556,7 @@ sys.exit(0 if ok else 1)
                     binp=str(self.bin), root=str(self.c.f.root),
                     integrator=agent,
                 )
+                + self._context_section(t, "")
                 + "\n\nSTART HERE: read RECOVERY.md at the repo root - it "
                   "is your exact brief. The tree is reset to the target "
                   "with NO merge in progress; run the merge it names as "
@@ -3479,16 +3593,32 @@ sys.exit(0 if ok else 1)
     def _scope_violation(self, t) -> list[str]:
         """Changed paths in the commit outside the ticket's authorized scope
         (contract files plus granted reservations). Only
-        real Git integration can verify this; the mock backend returns none."""
+        real Git integration can verify this; the mock backend returns none.
+        Amendment B: strict scope is project-declared, not the default. When
+        enforcement is off, only explicitly protected globs are boundaries;
+        protected paths are boundaries in every mode."""
         from .merge import GitMergeBackend
         from . import worktree
         if str(t.contract.get("kind", "")) == "validation":
             return []       # a window's commit is its base, not a code change
         if not isinstance(self.merge, GitMergeBackend):
             return []
-        return worktree.verify_scope(self.merge.repo, t.commit,
-                                     model.effective_scope(t),
-                                     base=self.target)
+        pol = self.c.policy
+        if not pol.scope_enforced and not pol.scope_protected:
+            return []
+        if pol.scope_enforced:
+            viol = list(worktree.verify_scope(self.merge.repo, t.commit,
+                                              model.effective_scope(t),
+                                              base=self.target))
+        else:
+            viol = []
+        if pol.scope_protected:
+            import fnmatch
+            changed = worktree.changed_paths(self.merge.repo, t.commit,
+                                             base=self.target)
+            viol += [p for p in changed if any(
+                fnmatch.fnmatch(p, g) for g in pol.scope_protected)]
+        return sorted(set(viol))
 
     def _cleanup_worktree(self, t) -> None:
         from .merge import GitMergeBackend

@@ -512,12 +512,74 @@ def cmd_policy(f: Codic, a) -> int:
     summary = {"authority": {"spend_classes": p.spend_classes,
                              "auto_amend": p.auto_amend,
                              "scope_files": p.scope_files},
-               "budget": {"metered": p.metered, "cap_claims": p.cap_claims}}
+               "budget": {"metered": p.metered, "cap_claims": p.cap_claims},
+               "preconditions": {"mode": p.precond_mode,
+                                 "rules": len(p.precond_rules)},
+               "grants": "policy-declared" if p.grants else "builtin-baseline"}
     if action == "validate":
         print(json.dumps({"valid": True, **summary}, sort_keys=True))
         return 0
+    if action in ("apply", "revoke", "history"):
+        import hashlib
+        c = Controller(f)
+        if action == "apply":
+            digest = hashlib.sha256(
+                f.policy_path.read_bytes() if f.policy_path.exists()
+                else b"").hexdigest()
+            return _emit(c.policy_apply(_op(a), digest=digest,
+                                        reason=a.reason or "policy file applied",
+                                        actor=_kactor(a)))
+        if action == "revoke":
+            return _emit(c.policy_revoke(_op(a), scope=a.scope or "",
+                                         reason=a.reason or "",
+                                         actor=_kactor(a)))
+        from .journal import Journal
+        for ev in Journal(f.events_dir).read():
+            if ev.type == "policy.apply":
+                print(f"rev {ev.payload['new_rev']}: apply digest="
+                      f"{ev.payload['digest'][:12]} by {ev.payload['by']} "
+                      f"at {ev.at}: {ev.payload['reason']}")
+            elif ev.type == "policy.revoke":
+                print(f"rev {c.state().policy_rev}: revoke {ev.payload['scope']} "
+                      f"by {ev.payload['by']} at {ev.at}: {ev.payload['reason']}")
+        return 0
     print(json.dumps(summary, sort_keys=True))
     return 0
+
+
+def cmd_fact(f: Codic, a) -> int:
+    c = Controller(f)
+    act = _kactor(a, f, a.id)
+    if a.action == "verdict":
+        return _emit(c.verdict_record(_op(a), a.id, kind=a.kind,
+                                      decision=a.decision,
+                                      findings=a.findings or "",
+                                      evidence=a.evidence or "", actor=act))
+    if a.action == "integration":
+        return _emit(c.integration_record(_op(a), a.id, target=a.target,
+                                          commit=a.commit, actor=act))
+    if a.action == "scope-check":
+        return _emit(c.scope_check_record(_op(a), a.id, ok=not a.fail,
+                                          paths=a.path, actor=act))
+    if a.action == "attestation":
+        return _emit(c.attestation_record(_op(a), a.id,
+                                          attestation_kind=a.kind,
+                                          subject=a.subject, actor=act))
+    if a.action == "check":
+        return _emit(c.check_record(_op(a), a.id, name=a.name,
+                                    ok=not a.fail, actor=act))
+    raise SystemExit(f"unknown fact action {a.action!r}")
+
+
+def cmd_override(f: Codic, a) -> int:
+    c = Controller(f)
+    return _emit(c.override_record(_op(a), a.id, precondition=a.precondition,
+                                   reason=a.reason, actor=_kactor(a, f, a.id)))
+
+
+def cmd_complete(f: Codic, a) -> int:
+    c = Controller(f)
+    return _emit(c.work_complete(_op(a), a.id, actor=_kactor(a, f, a.id)))
 
 
 def cmd_objectives(f: Codic, a) -> int:
@@ -704,7 +766,19 @@ def cmd_law(f: Codic, a) -> int:
 # -- Phase 4: knowledge and context (core-side; docs/design/knowledge-model.md)
 
 
-def _kactor(a):
+def _kactor(a, f=None, tid=None):
+    """Actor for a mutating verb. A launch-issued --token overrides the
+    self-asserted --by/--role: the identity is whatever Fleet signed, so a
+    launched agent cannot claim a role it was not issued (policy-authority).
+    """
+    tok = str(getattr(a, "token", "") or "")
+    if tok:
+        from . import identity
+        try:
+            bound = identity.verify(f, tok, ticket=str(tid or ""))
+        except identity.TokenError as e:
+            raise SystemExit(f"launch token refused: {e}")
+        return {"role": bound["role"], "id": bound["id"]}
     return {"role": getattr(a, "role", "maintainer") or "maintainer",
             "id": str(getattr(a, "by", "") or "cli")}
 
@@ -896,6 +970,9 @@ def build_parser():
     def mut(sp):
         sp.add_argument("--op-id", dest="op_id", default="",
                         help="stable intent id; reuse to retry, omit for a new execution")
+        sp.add_argument("--token", default="",
+                        help="launch-issued actor identity token; replaces "
+                             "self-asserted --by/--role when present")
 
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)
 
@@ -1107,7 +1184,13 @@ def build_parser():
     bd.add_argument("--note", default="")
     mut(bd); bd.set_defaults(fn=cmd_budget)
     po = sub.add_parser("policy")
-    po.add_argument("action", nargs="?", default="show", choices=["show", "validate", "apply"])
+    po.add_argument("action", nargs="?", default="show",
+                    choices=["show", "validate", "apply", "revoke", "history"])
+    mut(po)
+    po.add_argument("--reason", default="")
+    po.add_argument("--scope", default="")
+    po.add_argument("--by", default="cli")
+    po.add_argument("--role", default="maintainer")
     po.set_defaults(fn=cmd_policy)
     ob = sub.add_parser("objectives"); ob.set_defaults(fn=cmd_objectives)
     ev = sub.add_parser("events"); ev.add_argument("--limit", type=int, default=0)
@@ -1208,6 +1291,43 @@ def build_parser():
     kck.add_argument("--by", default="cli")
     kck.add_argument("--role", default="maintainer")
     kck.set_defaults(fn=cmd_knowledge)
+
+    fa = sub.add_parser("fact")
+    faa = fa.add_subparsers(dest="action", required=True)
+    fv = faa.add_parser("verdict"); mut(fv); fv.add_argument("id")
+    fv.add_argument("--kind", required=True)
+    fv.add_argument("--decision", required=True, choices=["accept", "reject"])
+    fv.add_argument("--findings", default="")
+    fv.add_argument("--evidence", default="")
+    fv.add_argument("--by", default="cli"); fv.add_argument("--role",
+                                                           default="reviewer")
+    fv.set_defaults(fn=cmd_fact)
+    fi = faa.add_parser("integration"); mut(fi); fi.add_argument("id")
+    fi.add_argument("--target", required=True); fi.add_argument("--commit", required=True)
+    fi.add_argument("--by", default="cli"); fi.add_argument("--role", default="integrator")
+    fi.set_defaults(fn=cmd_fact)
+    fs = faa.add_parser("scope-check"); mut(fs); fs.add_argument("id")
+    fs.add_argument("--fail", action="store_true"); fs.add_argument("--path", action="append")
+    fs.add_argument("--by", default="cli"); fs.add_argument("--role", default="supervisor")
+    fs.set_defaults(fn=cmd_fact)
+    ft = faa.add_parser("attestation"); mut(ft); ft.add_argument("id")
+    ft.add_argument("--kind", required=True); ft.add_argument("--subject", required=True)
+    ft.add_argument("--by", default="cli"); ft.add_argument("--role", default="supervisor")
+    ft.set_defaults(fn=cmd_fact)
+    fc = faa.add_parser("check"); mut(fc); fc.add_argument("id")
+    fc.add_argument("--name", required=True); fc.add_argument("--fail", action="store_true")
+    fc.add_argument("--by", default="cli"); fc.add_argument("--role", default="supervisor")
+    fc.set_defaults(fn=cmd_fact)
+
+    ov = sub.add_parser("override"); mut(ov); ov.add_argument("id")
+    ov.add_argument("--precondition", required=True)
+    ov.add_argument("--reason", required=True)
+    ov.add_argument("--by", default="cli"); ov.add_argument("--role", default="maintainer")
+    ov.set_defaults(fn=cmd_override)
+
+    cp = sub.add_parser("complete"); mut(cp); cp.add_argument("id")
+    cp.add_argument("--by", default="cli"); cp.add_argument("--role", default="implementer")
+    cp.set_defaults(fn=cmd_complete)
 
     cx = sub.add_parser("context")
     cx.add_argument("--ticket", default=None)

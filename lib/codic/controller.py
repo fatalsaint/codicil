@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import capacity as capacity_mod
-from . import (budgets, contracts, costing, eligibility, knowledge, laws, model,
+from . import (budgets, contracts, costing, eligibility, knowledge, laws, model, preconditions,
                planning, policy as policy_mod, projections)
 from . import resources as res_mod
 from . import attloop
@@ -234,6 +234,15 @@ class Controller:
                 raise Rejection(f"ticket {tid} blocked on {', '.join(map(str, missing))}")
             if t.status != "proposed":
                 raise Rejection(f"ticket {tid} is {t.status}, not claimable")
+            declared = self.policy.precond_mode == "declared"
+            if declared:
+                # Declared mode: the evaluator is the only methodology gate.
+                ok, refusals = preconditions.evaluate(
+                    state, t, "claim", self.policy.precond_rules)
+                if not ok:
+                    raise Rejection(
+                        f"ticket {tid} cannot claim (policy rev "
+                        f"{state.policy_rev}): " + "; ".join(refusals))
             # #259: atomic, deterministic claim-time scope arbitration.
             # DECLARED scope (this ticket's contract files) is not yet a
             # reservation - it becomes one here, at claim. But a scope
@@ -248,7 +257,7 @@ class Controller:
             # automatically when the holder completes (qual_requalify).
             conflict = planning.reservation_conflict(
                 state, model.effective_scope(t), exclude=tid, active_only=True)
-            if conflict:
+            if conflict and not declared:
                 oid, pairs = conflict
                 detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])
                 raise Rejection(
@@ -262,7 +271,7 @@ class Controller:
             # disabled the requirement. The runner additionally checks
             # source-revision freshness before dispatch.
             if self.capacity.qualification_enforced and \
-                    not planning.skips_qualification(t):
+                    not planning.skips_qualification(t) and not declared:
                 # gate-m0-1 (#240, issue #239): mechanical gate kinds are
                 # exempt everywhere else - ticket_qualify REFUSES to qualify
                 # them ("mechanical, not qualified"), ticket_scope refuses
@@ -374,9 +383,10 @@ class Controller:
                 ok, why = self.policy.authorize_spend(self.capacity.model_cost(sel_model))
                 if not ok:
                     raise Rejection(f"authority: {why}")
-                ok, why = self.policy.budget_allows(True, self._metered_claims(state))
-                if not ok:
-                    raise Rejection(f"budget: {why}")
+                if not declared:
+                    ok, why = self.policy.budget_allows(True, self._metered_claims(state))
+                    if not ok:
+                        raise Rejection(f"budget: {why}")
             # spend caps: bounded monetary/token ceilings. A metered claim
             # matches the caps scoped to its ticket/profile/model; the claim
             # reserves its estimated cost against the window instance and is
@@ -384,7 +394,10 @@ class Controller:
             # remaining budget. Unknown/unreadable cost fails closed unless
             # the cap explicitly allows it. A cap never authorizes a model
             # for a ticket it does not name.
-            if self.capacity.enabled and sel_model and self.capacity.is_metered(sel_model):
+            # Declared mode: claim-time budget reservation is a v2-compat
+            # mechanism; budget accounting is Fleet-side (Amendment A.3).
+            if self.capacity.enabled and sel_model and \
+                    self.capacity.is_metered(sel_model) and not declared:
                 prof = model.effective_profile(t, self.capacity.profile_default)
                 matching = self.policy.caps_for(ticket=str(tid), profile=prof,
                                                 model=sel_model)
@@ -451,7 +464,8 @@ class Controller:
                        "workload": (str(t.contract.get("workload", "")) if is_window else ""),
                        "workload_timeout": int(t.contract.get("workload_timeout", 0) or 0),
                        "resource_restore": {r: self.capacity.resource_needs_restore(r)
-                                            for r in res}}
+                                            for r in res},
+                        "policy_rev": state.policy_rev}
             result = {"ticket": str(tid), "lease_epoch": epoch,
                       "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,
                       "lease_deadline": deadline, "model": sel_model, "provider": provider,
@@ -459,6 +473,14 @@ class Controller:
                       "kind": payload["kind"], "drains": drains,
                       "workload": payload["workload"],
                       "workload_timeout": payload["workload_timeout"]}
+            if declared and conflict:
+                # Amendment B: overlap is coordination metadata, not a
+                # dependency or a refusal, in declared mode.
+                oid, pairs = conflict
+                detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])
+                result["coordination"] = (
+                    f"write scope overlaps ticket {oid} ({detail}); overlap "
+                    "is coordination metadata, not a technical dependency")
             return payload, result
         return self._transact(op_id, "ticket.claim", str(tid), actor, build)
 
@@ -2438,3 +2460,136 @@ class Controller:
                     {"checkpoint": str(checkpoint_id),
                      "verified": bool(ok)})
         return self._transact(op_id, "checkpoint.verify", None, actor, build)
+
+    # -- Phase 5: policy identity, authority, recorded facts ---------------
+    # docs/design/policy-authority.md. Declared-mode transitions are gated by
+    # the precondition evaluator; v2-compat mode keeps the V2 code paths.
+
+    def _bound(self, t) -> dict:
+        return {"contract_digest": t.contract_digest,
+                "commit": t.commit or "", "evidence": t.evidence or ""}
+
+    def _require(self, actor, verb, kind=None):
+        ok, _via = self.policy.authorize(actor, verb, kind)
+        if not ok:
+            raise Rejection(
+                f"{verb} refused for actor {actor.get('id')!r} "
+                f"({actor.get('role')}): no grant (default deny)")
+
+    def policy_apply(self, op_id, *, digest, reason, actor) -> Outcome:
+        self._require(actor, "policy.apply")
+        if not str(digest).strip() or not str(reason).strip():
+            raise Rejection("policy apply needs the new digest and a reason")
+
+        def build(state: model.State):
+            old = state.policy_rev
+            return ({"old_rev": old, "new_rev": old + 1, "digest": str(digest),
+                     "reason": str(reason), "by": str(actor.get("id", ""))},
+                    {"policy_rev": old + 1, "digest": str(digest)})
+        return self._transact(op_id, "policy.apply", None, actor, build)
+
+    def policy_revoke(self, op_id, *, scope, reason, actor) -> Outcome:
+        self._require(actor, "policy.revoke")
+        if not str(scope).strip() or not str(reason).strip():
+            raise Rejection("policy revoke needs a scope and a reason")
+
+        def build(state: model.State):
+            return ({"scope": str(scope), "reason": str(reason),
+                     "by": str(actor.get("id", "")),
+                     "rev": state.policy_rev},
+                    {"revoked": str(scope), "policy_rev": state.policy_rev})
+        return self._transact(op_id, "policy.revoke", None, actor, build)
+
+    def _fact(self, op_id, tid, etype, payload, actor, *, lease_check=True):
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if lease_check and t.leased_to and \
+                    str(actor.get("id", "")) == str(t.leased_to):
+                raise Rejection(
+                    f"an actor may not record {etype} on ticket {tid} whose "
+                    "current lease they hold (self-certification)")
+            payload["bound"] = self._bound(t)
+            return (payload, {"ticket": str(tid), **{
+                k: v for k, v in payload.items() if k != "bound"}})
+        return self._transact(op_id, etype, str(tid), actor, build)
+
+    def verdict_record(self, op_id, tid, *, kind, decision, findings="",
+                       evidence="", actor) -> Outcome:
+        self._require(actor, "verdict.record", kind)
+        if decision not in ("accept", "reject"):
+            raise Rejection("verdict decision must be accept or reject")
+        return self._fact(op_id, tid, "verdict.fact",
+                          {"kind": str(kind), "decision": decision,
+                           "by": str(actor.get("id", "")),
+                           "findings": str(findings or ""),
+                           "evidence": str(evidence or "")}, actor)
+
+    def integration_record(self, op_id, tid, *, target, commit, actor) -> Outcome:
+        self._require(actor, "integration.record")
+
+        def build(state: model.State):
+            t = self._need(state, tid)
+            return ({"target": str(target), "commit": str(commit),
+                     "by": str(actor.get("id", "")),
+                     "bound": self._bound(t)},
+                    {"ticket": str(tid), "target": str(target)})
+        return self._transact(op_id, "integration.fact", str(tid), actor, build)
+
+    def scope_check_record(self, op_id, tid, *, ok, paths=None, actor) -> Outcome:
+        self._require(actor, "scope_check.record")
+        return self._fact(op_id, tid, "scope_check.fact",
+                          {"result": "pass" if ok else "fail",
+                           "by": str(actor.get("id", "")),
+                           "paths": [str(p) for p in (paths or [])]},
+                          actor, lease_check=False)
+
+    def attestation_record(self, op_id, tid, *, attestation_kind, subject,
+                           actor) -> Outcome:
+        self._require(actor, "attestation.record")
+        return self._fact(op_id, tid, "attestation.fact",
+                          {"attestation_kind": str(attestation_kind),
+                           "subject": str(subject),
+                           "by": str(actor.get("id", ""))},
+                          actor, lease_check=False)
+
+    def check_record(self, op_id, tid, *, name, ok, actor) -> Outcome:
+        self._require(actor, "check.record")
+        return self._fact(op_id, tid, "check.fact",
+                          {"name": str(name),
+                           "result": "pass" if ok else "fail",
+                           "by": str(actor.get("id", ""))},
+                          actor, lease_check=False)
+
+    def override_record(self, op_id, tid, *, precondition, reason,
+                        actor) -> Outcome:
+        self._require(actor, "override.record")
+        if not str(precondition).strip() or not str(reason).strip():
+            raise Rejection("an override must name the precondition it "
+                            "bypasses and carry a reason")
+        return self._fact(op_id, tid, "override.record",
+                          {"precondition": str(precondition),
+                           "reason": str(reason),
+                           "by": str(actor.get("id", ""))},
+                          actor, lease_check=False)
+
+    def work_complete(self, op_id, tid, *, actor) -> Outcome:
+        """Declared-mode generic completion: the evaluator decides. With no
+        declared done-preconditions, completion needs no verdict,
+        qualification, or integration fact (policy-authority §4)."""
+        if self.policy.precond_mode != "declared":
+            raise Rejection("generic completion is available in declared "
+                            "policy mode; v2-compat mode keeps the V2 flow")
+
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status in ("done", "cancelled"):
+                raise Rejection(f"ticket {tid} is {t.status}")
+            ok, refusals = preconditions.evaluate(
+                state, t, "done", self.policy.precond_rules)
+            if not ok:
+                raise Rejection(
+                    f"ticket {tid} cannot complete (policy rev "
+                    f"{state.policy_rev}): " + "; ".join(refusals))
+            return ({"by": str(actor.get("id", "")), "bound": self._bound(t)},
+                    {"ticket": str(tid), "status": "done"})
+        return self._transact(op_id, "work.complete", str(tid), actor, build)

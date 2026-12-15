@@ -210,6 +210,9 @@ class KnowledgeEntry:
 class State:
     tickets: dict = field(default_factory=dict)   # id -> Ticket
     knowledge: dict = field(default_factory=dict)  # entry id -> KnowledgeEntry
+    facts: dict = field(default_factory=dict)   # fact id -> recorded fact
+    policy_rev: int = 0                         # policy identity in effect
+    revocations: list = field(default_factory=list)  # audited revocation acts
     reservations: dict = field(default_factory=dict)  # session -> slot record
     resource_ledger: dict = field(default_factory=dict)  # resource -> lifecycle
     budgets: dict = field(default_factory=dict)  # cap instance key -> spend ledger
@@ -533,6 +536,22 @@ def apply(state: State, ev: Event) -> State:
         if t.status == "implementing" and t.lease_epoch == int(p["lease_epoch"]):
             t.checkpoints.append({"at": at, "worker": p["worker"], "note": p["note"]})
             t.updated_at = at
+            # Phase 5 checkpoint unification: the knowledge layer is the
+            # single authoritative recoverable work state. A V2
+            # ticket.checkpoint folds into it here, so recovery reads one
+            # place (context bundles) and there are no competing sources.
+            e = KnowledgeEntry(id=f"ckpt-{ev.seq:010d}", kind="checkpoint",
+                               title="checkpoint", body=str(p["note"]),
+                               scope=f"ticket:{ev.ticket}",
+                               session=str(p["worker"]),
+                               ticket=str(ev.ticket),
+                               lease_epoch=int(p["lease_epoch"]),
+                               asserted_by={"role": "implementer",
+                                            "id": str(p["worker"]),
+                                            "op_id": ev.op_id, "at": at})
+            e.created_at = e.updated_at = at
+            e.created_seq = e.updated_seq = ev.seq
+            state.knowledge[e.id] = e
     elif ev.type == "ticket.quarantine":
         t = state.tickets[str(ev.ticket)]
         t.quarantined = True
@@ -1220,6 +1239,29 @@ def apply(state: State, ev: Event) -> State:
         e.verified = {"ok": bool(p["ok"]), "reason": str(p.get("reason", "")),
                       "by": str(p.get("by", "")), "at": at}
         e.updated_at, e.updated_seq = at, ev.seq
+    elif ev.type == "policy.apply":
+        state.policy_rev = int(p["new_rev"])
+    elif ev.type == "policy.revoke":
+        state.revocations.append({"scope": str(p["scope"]),
+                                  "reason": str(p["reason"]),
+                                  "by": str(p.get("by", "")), "at": at,
+                                  "seq": ev.seq,
+                                  "rev": int(p.get("rev") or state.policy_rev)})
+    elif ev.type == "work.complete":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "done"
+        t.updated_at, t.updated_seq = at, ev.seq
+    elif ev.type in ("verdict.fact", "integration.fact", "scope_check.fact",
+                     "attestation.fact", "check.fact", "override.record"):
+        short = {"verdict.fact": "verdict", "integration.fact": "integration",
+                 "scope_check.fact": "scope_check",
+                 "attestation.fact": "attestation", "check.fact": "check",
+                 "override.record": "override"}[ev.type]
+        fid = f"{short}-{ev.seq:010d}"
+        fact = {"type": short, "ticket": str(ev.ticket or ""), "at": at,
+                "seq": ev.seq}
+        fact.update(p)
+        state.facts[fid] = fact
     else:  # events.from_dict already rejects unknown types; belt and braces
         raise ValueError(f"reducer: unhandled event type {ev.type}")
     state.op_results[ev.op_id] = ev.result

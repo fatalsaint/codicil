@@ -1005,6 +1005,16 @@ def cmd_doctor(f: Codic, a) -> int:
         objectives_declared=declared)
     report["objectives"] = obj_mod.report(st, obj_mod.load(f.objectives_path))
     report["needs_planning"], _ = c.needs_planning(st)
+    # Phase 5 (policy-authority.md 6.6): the policy identity in effect and
+    # every revocation act must be visible to an operator here.
+    report["policy"] = {
+        "revision": st.policy_rev,
+        "preconditions": c.policy.precond_mode,
+        "declared_rules": len(c.policy.precond_rules),
+        "grants": "policy-declared" if c.policy.grants else "builtin-baseline",
+        "revocations": [{"scope": r["scope"], "by": r["by"], "at": r["at"],
+                         "reason": r["reason"]} for r in st.revocations],
+    }
     report["resources_quarantined"] = sorted(
         n for n, e in st.resource_ledger.items() if e.get("phase") == "quarantined")
     if c.capacity.qualification_enforced:
