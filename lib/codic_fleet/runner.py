@@ -39,6 +39,7 @@ from codic import attloop, blockers, contracts, eligibility, fs, laws, model, ob
 from . import cache_gc, handoff as handoff_mod, worktree
 from .backend import BackendError
 from codic.capacity import usage_from
+from . import fleet_capacity as fc
 from codic.controller import Controller, Rejection, _fmt, _parse
 from codic.fs import now_utc, sha256_bytes
 from .intents import Intents
@@ -120,7 +121,7 @@ def _differ_families(cap, role: str, t, delta_family: str = "") -> set[str]:
         if t.impl_family:
             differ.add(t.impl_family)
         elif t.impl_model:
-            differ.add(cap.family(t.impl_model))
+            differ.add(fc.family(cap, t.impl_model))
         if delta_family:
             differ.add(delta_family)
     if role == "approver" and "reviewer" in indep and t.review.get("family"):
@@ -702,7 +703,7 @@ sys.exit(0 if ok else 1)
         agent = f"gateagent-{_slug(t.id)}-a{attempt}"[:32]
         model = t.model
         if self.c.capacity.enabled and model is None:
-            model = self.c.capacity.select_model(
+            model = fc.select_model(self.c.capacity, 
                 t.role, usage_from(self.c.state()), set(),
                 ledger=self.c.state().resource_ledger)
         if self.c.capacity.enabled and model is None:
@@ -732,7 +733,7 @@ sys.exit(0 if ok else 1)
                 self.c.worker_end(f"wend-{agent}-{uuid.uuid4().hex[:8]}",
                                   agent, actor=INTEG)
                 return False
-            kind = self.c.capacity.agent_kind(model)
+            kind = fc.agent_kind(self.c.capacity, model)
             try:
                 clone = str(env.get("clone") or "")
                 self._write_agent_model(clone, model)
@@ -747,7 +748,7 @@ sys.exit(0 if ok else 1)
                 self.agents.prompt(agent, base_prompt
                     + self._context_section(t, base_prompt)
                     + self._role_skill_text("integrator"))
-                if self.c.capacity.coding_agent(kind).get("submit_enter"):
+                if fc.coding_agent(self.c.capacity, kind).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception:  # noqa: BLE001
                 try:
@@ -1244,7 +1245,7 @@ sys.exit(0 if ok else 1)
         cap = self.c.capacity
         out = list(cap.role_resources(role))
         if model:
-            for r in cap.model_resources(model):
+            for r in fc.model_resources(cap, model):
                 if r not in out:
                     out.append(r)
         return out
@@ -1584,7 +1585,7 @@ sys.exit(0 if ok else 1)
             base = implementation_base(t, self.target)
             clone = worktree.ensure(self.c.f.repo, t.id, epoch, base)
             self._write_agent_model(clone, launcher_model)
-            kind = cap.agent_kind(launcher_model)
+            kind = fc.agent_kind(cap, launcher_model)
             self.agents.start(session, kind, str(clone),
                               args=agent_worker.native_agent_args(cap,
                                                                   launcher_model),
@@ -1607,7 +1608,7 @@ sys.exit(0 if ok else 1)
                 + self._context_section(t, base_prompt)
                 + self._role_skill_text("implementer")
                 + self._identity_block(t, session, worker, epoch))
-            if cap.coding_agent(kind).get("submit_enter"):
+            if fc.coding_agent(cap, kind).get("submit_enter"):
                 self.agents.press_enter(session)
         except Exception as e:  # noqa: BLE001
             try:
@@ -1656,7 +1657,7 @@ sys.exit(0 if ok else 1)
                     and str(t.contract.get("kind", "")) != "validation"):
                 differ = _differ_families(cap, "reviewer", t,
                              self._delta_family(t))  # #231/#243
-            model = cap.select_model(
+            model = fc.select_model(cap, 
                 "reviewer", usage_from(state), differ,
                 ledger=state.resource_ledger,
                 restrict=eligibility.profile_models(cap, t, "reviewer"),
@@ -1700,7 +1701,7 @@ sys.exit(0 if ok else 1)
                     subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
                                    capture_output=True, text=True).stdout)
             try:
-                self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
+                self.agents.start(agent, fc.agent_kind(cap, model), str(reviewdir),
                                   args=agent_worker.native_agent_args(cap, model),
                                   label=_tab_label(t, "review",
                                                    note=f"@{t.commit[:8]}"))
@@ -1716,7 +1717,7 @@ sys.exit(0 if ok else 1)
                 self.agents.prompt(agent, base_prompt
                     + self._context_section(t, base_prompt)
                     + self._role_skill_text("reviewer"))
-                if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
+                if fc.coding_agent(cap, fc.agent_kind(cap, model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001
                 # #203: never silent - a swallowed launch error looked
@@ -1764,13 +1765,13 @@ sys.exit(0 if ok else 1)
                     and str(t.contract.get("kind", "")) != "validation"):
                 differ = _differ_families(cap, "approver", t,
                              self._delta_family(t))  # #231/#243
-            model = cap.select_model(
+            model = fc.select_model(cap, 
                 "approver", usage_from(state), differ,
                 ledger=state.resource_ledger,
                 restrict=eligibility.profile_models(cap, t, "approver"),
             ) if cap.enabled else None
             if cap.enabled and model is None:
-                probe = cap.select_model(          # #231: capacity or family?
+                probe = fc.select_model(cap,           # #231: capacity or family?
                     "approver", usage_from(state), set(),
                     ledger=state.resource_ledger,
                     restrict=eligibility.profile_models(cap, t, "approver"))
@@ -1817,7 +1818,7 @@ sys.exit(0 if ok else 1)
                     subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
                                    capture_output=True, text=True).stdout)
             try:
-                self.agents.start(agent, cap.agent_kind(model), str(reviewdir),
+                self.agents.start(agent, fc.agent_kind(cap, model), str(reviewdir),
                                   args=agent_worker.native_agent_args(cap, model),
                                   label=_tab_label(t, "approve",
                                                    note=f"@{t.commit[:8]}"))
@@ -1830,7 +1831,7 @@ sys.exit(0 if ok else 1)
                 self.agents.prompt(agent, base_prompt
                     + self._context_section(t, base_prompt)
                     + self._role_skill_text("approver"))
-                if cap.coding_agent(cap.agent_kind(model)).get("submit_enter"):
+                if fc.coding_agent(cap, fc.agent_kind(cap, model)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001
                 # #203: never silent - a swallowed launch error looked
@@ -1882,13 +1883,13 @@ sys.exit(0 if ok else 1)
             if note.get("done"):
                 continue
             lm = str((intent.get("env") or {}).get("model") or "")
-            spec = cap.agent_model(lm) or ""
+            spec = fc.agent_model(cap, lm) or ""
             model_, _, variant = spec.partition("#")
             if not variant:
                 notes[name] = {"done": True}
                 changed = True
                 continue
-            tmpl = str(cap.coding_agent(cap.agent_kind(lm)).get(
+            tmpl = str(fc.coding_agent(cap, fc.agent_kind(cap, lm)).get(
                 "variant_probe") or "")
             if not tmpl:
                 notes[name] = {"done": True}
@@ -2660,7 +2661,7 @@ sys.exit(0 if ok else 1)
             return False
         cap = self.c.capacity
         env = intent.get("env") or {}
-        model = str(env.get("model") or "") or (cap.select_model(
+        model = str(env.get("model") or "") or (fc.select_model(cap, 
             "implementer", usage_from(self.c.state()), set(),
             ledger=self.c.state().resource_ledger) or "")
         if not model:
@@ -2671,7 +2672,7 @@ sys.exit(0 if ok else 1)
         try:
             if self.agents.live(corr):
                 return False
-            self.agents.start(corr, cap.agent_kind(model), clone,
+            self.agents.start(corr, fc.agent_kind(cap, model), clone,
                               args=agent_worker.native_agent_args(cap, model),
                               label=_tab_label(t, "correct"))
             base_prompt = agent_worker.corrective_prompt(
@@ -2717,19 +2718,19 @@ sys.exit(0 if ok else 1)
             return ""
         if str(t.contract.get("kind", "")) == "validation":
             return ""
-        if not cap.model_usable(model_id):
+        if not fc.model_usable(cap, model_id):
             return f"model {model_id!r} is no longer available"
         restricted = eligibility.profile_models(
             cap, t, "reviewer" if kind == "review" else "approver")
         if restricted is not None and model_id not in restricted:
             return f"model {model_id!r} is outside the ticket's execution profile"
-        if cap.pairing(model_id, t.impl_model) == "prohibited":
+        if fc.pairing(cap, model_id, t.impl_model) == "prohibited":
             return f"the configured pairing prohibits {model_id!r} here"
-        if kind == "approve" and cap.pairing(model_id,
+        if kind == "approve" and fc.pairing(cap, model_id,
                                              (t.review or {}).get("model")) == "prohibited":
             return f"the configured pairing prohibits {model_id!r} against this review"
         if cap.strict_family_separation:
-            fam = cap.family(model_id)
+            fam = fc.family(cap, model_id)
             if fam and t.impl_family and fam == t.impl_family:
                 return (f"model {model_id!r} shares the implementer family "
                         f"{fam!r}")
@@ -2744,7 +2745,7 @@ sys.exit(0 if ok else 1)
             if (fam and self.c.policy.pairing_covers_deltas
                     and _integ.get("resolved")
                     and fam == _integ.get("delta_family")
-                    and cap.pairing(model_id,
+                    and fc.pairing(cap, model_id,
                                     _integ.get("delta_model")) != "permitted"):
                 return (f"model {model_id!r} shares the integration delta "
                         f"author family {fam!r}")
@@ -3081,7 +3082,7 @@ sys.exit(0 if ok else 1)
                     and str(t.contract.get("kind", "")) != "validation"):
                 differ = _differ_families(cap, "reviewer", t,
                              self._delta_family(t))  # #231/#243
-            model = cap.select_model(
+            model = fc.select_model(cap, 
                 "reviewer", usage_from(state), differ,
                 ledger=state.resource_ledger,
                 restrict=eligibility.profile_models(cap, t, "reviewer"),
@@ -3137,14 +3138,14 @@ sys.exit(0 if ok else 1)
                     and str(t.contract.get("kind", "")) != "validation"):
                 differ = _differ_families(cap, "approver", t,
                              self._delta_family(t))  # #231/#243
-            model = cap.select_model(
+            model = fc.select_model(cap, 
                 "approver", usage_from(state), differ,
                 ledger=state.resource_ledger,
                 restrict=eligibility.profile_models(cap, t, "approver"),
             ) if cap.enabled else None
             if cap.enabled and model is None:
                 held.append(t.id)   # no independent approver capacity: hold
-                probe = cap.select_model(          # #231: capacity or family?
+                probe = fc.select_model(cap,           # #231: capacity or family?
                     "approver", usage_from(state), set(),
                     ledger=state.resource_ledger,
                     restrict=eligibility.profile_models(cap, t, "approver"))
@@ -3465,7 +3466,7 @@ sys.exit(0 if ok else 1)
             role = "integrator" if (cap.enabled
                                     and cap.role_models("integrator")) \
                 else "implementer"
-            m = cap.select_model(
+            m = fc.select_model(cap, 
                 role, usage_from(state), set(),
                 ledger=state.resource_ledger,
                 restrict=eligibility.profile_models(cap, t, role),
@@ -3604,7 +3605,7 @@ sys.exit(0 if ok else 1)
                 + "".join(f"- `{p.split(chr(9), 1)[-1]}`\n"
                           for p in conflicts))
             try:
-                self.agents.start(agent, cap.agent_kind(m), str(recdir),
+                self.agents.start(agent, fc.agent_kind(cap, m), str(recdir),
                                   args=agent_worker.native_agent_args(cap, m),
                                   label=_tab_label(t, "resolve"))
                 base_prompt = agent_worker.recover_prompt(
@@ -3624,7 +3625,7 @@ sys.exit(0 if ok else 1)
                       "your first act, then resolve. Do not push; the "
                       "controller collects and validates your resolution "
                       "commit.")
-                if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
+                if fc.coding_agent(cap, fc.agent_kind(cap, m)).get("submit_enter"):
                     self.agents.press_enter(agent)
             except Exception as e:  # noqa: BLE001 - never silent (#203)
                 worktree.cleanup(recdir)
@@ -3838,7 +3839,7 @@ sys.exit(0 if ok else 1)
         if not cands:
             return []
         t = eligibility.priority_order(state, cands)[0]
-        m = cap.select_model("architect", usage_from(state), None,
+        m = fc.select_model(cap, "architect", usage_from(state), None,
                              ledger=state.resource_ledger)
         if m is None:
             return []   # no architect capacity free: every slot has an owner
@@ -3875,7 +3876,7 @@ sys.exit(0 if ok else 1)
             scope_dir = worktree.checkout_at(self.c.f.repo, scope_tag,
                                              self._head())
             self._write_agent_model(scope_dir, m)
-            self.agents.start(agent, cap.agent_kind(m), str(scope_dir),
+            self.agents.start(agent, fc.agent_kind(cap, m), str(scope_dir),
                               args=agent_worker.native_agent_args(cap, m),
                               label=_tab_label(t, "architect"))
             base_prompt = agent_worker.architect_scope_prompt(
@@ -3907,7 +3908,7 @@ sys.exit(0 if ok else 1)
                 pass
             return []
         try:
-            if cap.coding_agent(cap.agent_kind(m)).get("submit_enter"):
+            if fc.coding_agent(cap, fc.agent_kind(cap, m)).get("submit_enter"):
                 self.agents.press_enter(agent)
         except Exception:  # noqa: BLE001 - enter is a convenience, not a launch
             pass

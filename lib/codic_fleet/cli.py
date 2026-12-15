@@ -29,6 +29,7 @@ from codic.controller import Controller, Outcome, Rejection
 from . import handoff
 from codic.journal import Journal, JournalError
 from codic.paths import Codic
+from . import fleet_capacity as fc
 
 
 def register(sub, mut):
@@ -214,7 +215,7 @@ def cmd_run(f: Codic, a) -> int:
               file=sys.stderr)
         return 2
     if backend_name == "herdr":
-        if not c.capacity.real_agent_ready():
+        if not fc.real_agent_ready(c.capacity, ):
             print("run: [harness].backend=herdr but no real coding agent is configured "
                   "(every model needs agent_model and a [coding_agents.<kind>].launch); "
                   "refusing to fall back to mock", file=sys.stderr)
@@ -704,8 +705,8 @@ def _plan_native(f: Codic, c: Controller, specs: list[Path]) -> dict:
     from .harness import HerdrAgents
     cap = c.capacity
     model = agent_worker._planner_model(cap)
-    kind = cap.agent_kind(model)
-    if not cap.agent_model(model):
+    kind = fc.agent_kind(cap, model)
+    if not fc.agent_model(cap, model):
         raise SystemExit("planner has no agent_model")
     spec_text = "\n\n".join(Path(p).read_text() for p in specs if Path(p).exists())
     roles = sorted(cap.roles.keys())
@@ -719,7 +720,7 @@ def _plan_native(f: Codic, c: Controller, specs: list[Path]) -> dict:
     base.mkdir(parents=True, exist_ok=True)
     for p in specs:
         shutil.copy2(p, base / Path(p).name)
-    if not cap.coding_agent(kind).get("cli_model"):
+    if not fc.coding_agent(cap, kind).get("cli_model"):
         # #194: a config-file launcher takes no --model on the CLI; without
         # this project pin the TUI resolves the operator's global config -
         # a possibly metered model the fleet never provisioned. The plan
@@ -735,7 +736,7 @@ def _plan_native(f: Codic, c: Controller, specs: list[Path]) -> dict:
     data: dict = {}
     try:
         h.prompt(name, prompt)
-        if cap.coding_agent(kind).get("submit_enter"):
+        if fc.coding_agent(cap, kind).get("submit_enter"):
             try:
                 h.press_enter(name)
             except Exception:  # noqa: BLE001
@@ -781,7 +782,7 @@ def cmd_boot(f: Codic, a) -> int:
     if backend not in ("mock", "herdr", "none"):
         print("boot: no backend; pass --backend or set [harness].backend", file=sys.stderr)
         return 2
-    if backend == "herdr" and not c.capacity.real_agent_ready():
+    if backend == "herdr" and not fc.real_agent_ready(c.capacity, ):
         print("boot: herdr requires a configured real coding agent; refusing mock fallback",
               file=sys.stderr)
         return 2

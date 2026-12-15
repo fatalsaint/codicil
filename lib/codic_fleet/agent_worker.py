@@ -24,6 +24,7 @@ from pathlib import Path
 
 from codic.capacity import Capacity
 from . import worktree
+from . import fleet_capacity as fc
 
 DECISION_RE = re.compile(r"(?im)^\s*DECISION:\s*(accept|reject)\b")
 
@@ -86,13 +87,13 @@ def _laws_text() -> str:
 
 # -- agent invocation ------------------------------------------------------
 def _agent_argv(cap: Capacity, model: str, prompt: str) -> list[str]:
-    kind = cap.agent_kind(model)
-    launcher = cap.coding_agent(kind)
+    kind = fc.agent_kind(cap, model)
+    launcher = fc.coding_agent(cap, kind)
     launch = shlex.split(str(launcher.get("launch", "")))
     if not launch:
         raise SystemExit(f"agent_worker: model {model!r} has no [coding_agents.<kind>] "
                          f"launcher (kind={kind!r}); refusing to fall back to mock")
-    real = cap.agent_model(model)
+    real = fc.agent_model(cap, model)
     if not real:
         raise SystemExit(f"agent_worker: model {model!r} has no agent_model; refusing "
                          f"to fall back to mock")
@@ -118,9 +119,9 @@ def native_agent_args(cap: Capacity, model: str) -> list[str]:
     omp); agents that read a project config file (the opencode TUI) get no
     model argument. `extra_args` applies to every launcher either way -
     dropping them for config-file agents lost flags like --auto (#169)."""
-    kind = cap.agent_kind(model)
-    spec = cap.coding_agent(kind)
-    real = cap.agent_model(model)
+    kind = fc.agent_kind(cap, model)
+    spec = fc.coding_agent(cap, kind)
+    real = fc.agent_model(cap, model)
     args: list[str] = []
     if real and spec.get("cli_model"):
         flag = str(spec.get("model_flag", "") or "")
@@ -137,14 +138,14 @@ def write_agent_model(cap: Capacity, cwd, model: str) -> None:
     GLOBAL config - a possibly metered model the fleet never provisioned.
     Fails closed: no bound agent_model means no pin, and an unpinned
     interactive launch is the silent fallback this exists to prevent."""
-    real = str(cap.agent_model(model) or "")
+    real = str(fc.agent_model(cap, model) or "")
     if not real:
         raise RuntimeError(
             f"model {model!r} has no agent_model configured; refusing to "
             "launch without a project pin (would fall back to the "
             "operator's global model)")
-    kind = cap.agent_kind(model)
-    agent = str(cap.coding_agent(kind).get("default_agent") or "build")
+    kind = fc.agent_kind(cap, model)
+    agent = str(fc.coding_agent(cap, kind).get("default_agent") or "build")
     name, _, variant = real.partition("#")
     entry: dict = {"model": name}
     if variant:
@@ -544,7 +545,7 @@ def run_worker() -> int:
         return _attempt_fail(tid, worker, epoch,
                              f"write-scope violation (outside ticket files): {viol}")
 
-    evidence = (f"model={cap.agent_model(model)} commit={sha}\n"
+    evidence = (f"model={fc.agent_model(cap, model)} commit={sha}\n"
                 f"agent-output:\n{out[-4000:]}")
     return _submit(tid, worker, epoch, sha, evidence)
 
@@ -611,10 +612,10 @@ def run_approver() -> int:
 def _planner_model(cap: Capacity) -> str:
     for role in ("planner", "architect", "implementer"):
         for m in cap.role_models(role):
-            if cap.agent_model(m):
+            if fc.agent_model(cap, m):
                 return m
     for m in cap.models:
-        if cap.agent_model(m):
+        if fc.agent_model(cap, m):
             return m
     raise SystemExit("agent_worker: no model has an agent_model for the planner")
 

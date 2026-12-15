@@ -18,11 +18,50 @@ from codic.fs import now_utc
 from codic.budgets import instance_key
 
 from . import costing
+from . import fleet_capacity as fc
 
 
 class Rejection(Exception):
     """Re-raised from the Core rejection type so the caller's transaction
     treats a monetary refusal exactly like any other claim rejection."""
+
+
+def metered_claims(c, state) -> int:
+    """Conservatively reserved metered spend: active claims on metered
+    models. Derived from the journal, so a restart recomputes it exactly."""
+    if not c.capacity.enabled:
+        return 0
+    return sum(1 for t in state.tickets.values()
+               if t.status == "implementing" and t.model
+               and fc.is_metered(c.capacity, t.model))
+
+
+def authority_blocker(state, *, capacity, policy) -> list:
+    """Fleet's monetary blocker for Core's derived blocker view: a ready
+    ticket whose role has only metered/unknown models and no standing spend
+    authority. Registered on codic.blockers.EXTRA at Fleet composition."""
+    from codic import blockers, model as cmodel
+    out = []
+    if not capacity.enabled:
+        return out
+    for t in state.tickets.values():
+        if not cmodel.is_ready(state, t):
+            continue
+        usable = [m for m in capacity.role_models(t.role)
+                  if fc.model_usable(capacity, m)]
+        if usable and all(not policy.authorize_spend(fc.model_cost(capacity, m))[0]
+                          for m in usable):
+            out.append(blockers._condition(
+                "authority", f"ticket {t.id}", "high",
+                f"role {t.role!r} has only metered/unknown models and no "
+                f"standing spend authority",
+                tickets=[t.id],
+                evidence={"role": t.role, "models": usable,
+                          "costs": {m: fc.model_cost(capacity, m) for m in usable}},
+                actions=[{"label": "grant spend authority or assign a free model",
+                          "command": "codic policy"}],
+                seed={"role": t.role, "models": sorted(usable)}))
+    return out
 
 
 def admission(c):
@@ -40,18 +79,18 @@ def admission(c):
         if sel_model:
             from codic import laws
             auth = laws.authority_spend_classes(laws.load(c.f.laws_dir))
-            cost = cap.model_cost(sel_model)
+            cost = fc.model_cost(cap, sel_model)
             if auth is not None and cost != "free" and cost not in auth:
                 raise _Rejection(
                     f"authority law: cost class {cost!r} not permitted "
                     f"(allowed {sorted(auth)})")
         # monetary authority + budget headroom (separate from concurrency)
-        if cap.is_metered(sel_model):
-            ok, why = policy.authorize_spend(cap.model_cost(sel_model))
+        if fc.is_metered(cap, sel_model):
+            ok, why = policy.authorize_spend(fc.model_cost(cap, sel_model))
             if not ok:
                 raise _Rejection(f"authority: {why}")
             if not declared:
-                ok, why = policy.budget_allows(True, c._metered_claims(state))
+                ok, why = policy.budget_allows(True, metered_claims(c, state))
                 if not ok:
                     raise _Rejection(f"budget: {why}")
         # spend caps: bounded ceilings. A metered claim matches the caps
@@ -62,7 +101,7 @@ def admission(c):
         if declared:
             return {}
         cap_locks: dict[str, dict] = {}
-        if cap.is_metered(sel_model):
+        if fc.is_metered(cap, sel_model):
             prof = model.effective_profile(t, cap.profile_default)
             matching = policy.caps_for(ticket=str(t.id), profile=prof,
                                        model=sel_model)
@@ -95,7 +134,7 @@ def admission(c):
                     raise _Rejection(
                         f"budget: cap {cname!r} requires readable cost; no "
                         f"cost reader for agent kind "
-                        f"{cap.agent_kind(sel_model)!r} (set allow_unknown "
+                        f"{fc.agent_kind(cap, sel_model)!r} (set allow_unknown "
                         f"only for trusted free-tier keys)")
                 cap_locks[cname] = {"key": ckey, "est": est,
                                     "window": cc["window"],

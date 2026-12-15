@@ -1,29 +1,17 @@
-"""codic.capacity — the dynamic generic worker-pool capacity model (SPEC 7).
+"""codic.capacity — generic worker-pool slot accounting and resource policy.
 
-Worker slots are fungible execution capacity, never fixed per-role seats. This
-module loads the pool configuration and answers two questions used by the
-runner and the controller:
+This module parses the project's capacity.toml and answers the *generic*
+questions: how many workers are active (usage_from, always DERIVED from the
+journal's durable reservations, never an in-memory counter, so a restart
+recomputes exactly), whether a new worker for a role fits the global and
+per-role concurrency limits and the reserved/shared split (admit), and the
+resource ledger policy (closure, drains, hooks, exclusivity).
 
-  select_model(role, usage, differ_families)
-      the first eligible model for a role that has capacity, a usable provider,
-      satisfies spending authorization, and (for review/approval) whose model
-      family differs from the given families. None means "hold" — do not run
-      non-independently or on an unauthorized paid model. With `restrict` (an
-      execution profile) the restricted list replaces the role order and
-      bounds eligibility; no usable restricted model means hold, never a
-      downgrade outside the profile.
-
-  admit(role, model, resources, usage)
-      whether a new worker for (role, model) with these resources fits every
-      independent concurrency limit and leaves its exclusive resources free.
-
-`usage` is always DERIVED from the journal's active leases (see usage_from),
-never from an in-memory counter, so a restart recomputes it and a failed or
-uncertain launch cannot leak capacity. Concurrency (global/role/model/provider)
-is kept strictly separate from provider availability, quota and spending
-authorization, which gate eligibility but are not concurrency. A quota that
-cannot be measured is "unknown"; it is never a fabricated balance and never a
-claim to enforce a limit the provider does not expose.
+Execution policy is NOT here. Model selection, provider availability and
+quota, per-model/per-provider concurrency limits, the family map, pairing
+rules, cost classes and real-agent mapping are Fleet policy and live in
+codic_fleet.fleet_capacity, which reads the parsed config held here. A
+Core-only deployment has slot counting and no model/provider semantics.
 
 If no capacity file is present the pool is unconfigured and unlimited: a
 deployment that has not declared limits still runs.
@@ -393,69 +381,7 @@ class Capacity:
                     f"profile {name} escalates to unknown profile {tgt!r}")
 
     # -- model / provider eligibility -------------------------------------
-    def family(self, model: str) -> str:
-        return self.models.get(model, {}).get("family", model)
-
-    def provider_of(self, model: str) -> str | None:
-        return self.models.get(model, {}).get("provider")
-
     # -- real coding-agent mapping (V1 [coding_agents]/[agents] vocabulary) ---
-    def agent_model(self, model: str) -> str | None:
-        """The upstream model string a real launcher receives for this logical
-        model (e.g. 'opencode-go/deepseek-v4.1-flash#low'). None means the
-        deployment did not bind a real agent model to this logical model."""
-        return self.models.get(model, {}).get("agent_model")
-
-    def agent_kind(self, model: str) -> str:
-        """Which [coding_agents.<kind>] launcher runs this logical model."""
-        mc = self.models.get(model, {})
-        return str(mc.get("agent") or self.coding_agent_default or "")
-
-    def coding_agent(self, kind: str) -> dict:
-        return dict(self.coding_agents.get(kind, {}))
-
-    def real_agent_ready(self) -> bool:
-        """True only when every role model can be launched by a configured
-        real agent launcher (launch + agent_model). A production run must
-        fail closed rather than silently fall back to mock workers."""
-        for name in self.models:
-            if not self.agent_model(name):
-                return False
-            kind = self.agent_kind(name)
-            if not kind or not self.coding_agent(kind).get("launch"):
-                return False
-        return bool(self.models) and bool(self.coding_agents)
-
-    def model_cost(self, model: str) -> str:
-        """Declared cost class for monetary authority/budget, separate from
-        concurrency and provider quota. 'free'/'local' need no spend authority;
-        'unknown' is never treated as free; any other class (prepaid, metered,
-        api, ...) is a metered class requiring standing spend authority."""
-        mc = self.models.get(model, {})
-        c = mc.get("cost")
-        if c is not None:
-            c = str(c)
-            return "free" if c in ("free", "local") else c
-        if mc.get("paid"):
-            return "metered"
-        return "free"
-
-    def is_metered(self, model: str) -> bool:
-        return self.model_cost(model) != "free"
-
-    def model_usable(self, model: str) -> bool:
-        mc = self.models.get(model)
-        if not mc:
-            return False
-        prov = self.providers.get(mc.get("provider", ""), {})
-        if prov.get("available", True) is False:
-            return False
-        if prov.get("quota", "unknown") == "exhausted":
-            return False
-        if mc.get("paid") and not prov.get("spend_authorized", False):
-            return False   # no automatic escalation to unauthorized paid
-        return True
-
     def role_models(self, role: str) -> list[str]:
         return list(self.roles.get(role, {}).get("models", []))
 
@@ -512,22 +438,6 @@ class Capacity:
         """Resources a window on this resource must suspend and drain first."""
         return [str(r) for r in self.resources.get(name, {}).get("drains", [])]
 
-    def model_resources(self, model: str) -> list[str]:
-        """Managed services/resources a model depends on, via the model or its
-        provider. A worker using such a model holds these for its lifetime."""
-        mc = self.models.get(model, {})
-        out = [str(r) for r in (mc.get("depends_on") or [])]
-        prov = self.provider_of(model)
-        if prov:
-            out += [str(r) for r in
-                    ((self.providers.get(prov) or {}).get("depends_on") or [])]
-        seen, deduped = set(), []
-        for r in out:
-            if r not in seen:
-                seen.add(r)
-                deduped.append(r)
-        return deduped
-
     def resource_usable(self, name: str, ledger: dict) -> bool:
         """A model may use a service resource only while it is free/ready and
         not drained or fenced."""
@@ -563,63 +473,12 @@ class Capacity:
             visit(n, set())
         return out
 
-    @staticmethod
-    def _match(pattern: str, model: str | None, family_of) -> bool:
-        if pattern in ("*", None, ""):
-            return True
-        if pattern.startswith("family:"):
-            fam = pattern.split(":", 1)[1]
-            return bool(model) and family_of(model) == fam
-        return bool(model) and model == pattern
-
-    def pairing(self, actor_model: str | None, target_model: str | None) -> str | None:
-        """Explicit maintainer decision for an (actor, target) pairing:
-        'permitted', 'prohibited', or None when no rule matches. The first
-        matching rule wins; a prohibited rule is never overridden."""
-        for pr in self.pairings:
-            if (self._match(pr.get("actor"), actor_model, self.family)
-                    and self._match(pr.get("target"), target_model, self.family)):
-                return pr.get("decision")
-        return None
-
-    def select_model(self, role: str, usage: Usage,
-                     differ_families: set[str] | None = None,
-                     ledger: dict | None = None,
-                     restrict: list[str] | None = None) -> str | None:
-        """First eligible model for the role. `restrict` (an execution
-        profile's ordered eligible list) replaces the role's declaration
-        order as the preference AND bounds eligibility: when no restricted
-        model is usable, the answer is None (hold) — the ticket never
-        silently downgrades to a model outside its profile."""
-        differ_families = differ_families or set()
-        order = self.role_models(role) if restrict is None else list(restrict)
-        for m in order:
-            if not self.model_usable(m):
-                continue
-            if ledger is not None and any(
-                    not self.resource_usable(r, ledger)
-                    for r in self.model_resources(m)):
-                continue
-            if self.family(m) in differ_families:
-                continue
-            ok, _ = self._model_capacity(m, usage)
-            if not ok:
-                continue
-            return m
-        return None
-
     # -- concurrency admission --------------------------------------------
-    def _model_capacity(self, model: str, usage: Usage):
-        mc = self.models.get(model, {})
-        if mc.get("limit") is not None and usage.model.get(model, 0) >= int(mc["limit"]):
-            return False, f"model {model} at concurrency limit {mc['limit']}"
-        prov = self.provider_of(model)
-        pc = self.providers.get(prov, {}) if prov else {}
-        if pc.get("limit") is not None and usage.provider.get(prov, 0) >= int(pc["limit"]):
-            return False, f"provider {prov} at shared concurrency limit {pc['limit']}"
-        return True, ""
-
-    def admit(self, role: str, model: str, resources: list[str], usage: Usage):
+    def admit(self, role: str, usage: Usage):
+        """Generic slot admission: global and per-role concurrency counts and
+        the reserved/shared split. Model and provider concurrency limits are
+        provider quota semantics and live in Fleet
+        (codic_fleet.fleet_capacity.model_capacity)."""
         if self.global_limit is not None and usage.global_used >= self.global_limit:
             return False, f"global worker limit {self.global_limit} reached"
         rc = self.roles.get(role, {})
@@ -635,10 +494,4 @@ class Capacity:
             if used >= reserved and shared_used >= shared:
                 return False, (f"role {role} reserved capacity {reserved} used and "
                                f"shared pool ({shared}) full")
-        if model is not None:
-            if not self.model_usable(model):
-                return False, f"model {model} not usable (provider/quota/spend)"
-            ok, why = self._model_capacity(model, usage)
-            if not ok:
-                return False, why
         return True, ""

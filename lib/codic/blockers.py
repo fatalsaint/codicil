@@ -87,6 +87,13 @@ def operational(state, *, capacity, policy, laws_list, objectives_declared) -> l
     return [_attach_created(state, d) for d in out]
 
 
+# Extra detector callables installed by Fleet at composition:
+# f(state, *, capacity, policy) -> list of condition dicts. Core carries no
+# monetary or provider-quota semantics, so the monetary "authority" blocker
+# is registered here by codic_fleet (empty registry = Core-only).
+EXTRA: list = []
+
+
 def compute(state, *, capacity, policy, laws_list, objectives_declared,
             worker_orphans=None, launch_failures=None, merge_infra=None,
             attempt_loop=None) -> list[dict]:
@@ -236,20 +243,12 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                           "command": f"codic amend {t.id} ..."},
                          {"label": "raise the repair law", "command": "codic law apply ..."}],
                 seed={"repairs": t.repairs, "cap": cap}))
-        if capacity.enabled and model.is_ready(state, t):
-            usable = [m for m in capacity.role_models(t.role) if capacity.model_usable(m)]
-            if usable and all(not policy.authorize_spend(capacity.model_cost(m))[0]
-                              for m in usable):
-                out.append(_condition(
-                    "authority", f"ticket {t.id}", "high",
-                    f"role {t.role!r} has only metered/unknown models and no "
-                    f"standing spend authority",
-                    tickets=[t.id],
-                    evidence={"role": t.role, "models": usable,
-                              "costs": {m: capacity.model_cost(m) for m in usable}},
-                    actions=[{"label": "grant spend authority or assign a free model",
-                              "command": "codic policy"}],
-                    seed={"role": t.role, "models": sorted(usable)}))
+    # Fleet-registered detectors (codic_fleet.spend.authority_blocker and
+    # any other execution-policy blocker). Core carries no monetary or
+    # provider-quota vocabulary; the registry is empty in a Core-only
+    # deployment.
+    for extra in EXTRA:
+        out.extend(extra(state, capacity=capacity, policy=policy))
 
     for name in sorted(state.resource_ledger):
         e = state.resource_ledger[name]

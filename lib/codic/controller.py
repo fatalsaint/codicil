@@ -30,7 +30,6 @@ from . import resources as res_mod
 from . import attloop
 from . import evidence as evstore
 from . import objectives as obj_mod
-from .capacity import usage_from
 from .events import make
 from .fs import now_utc, single_writer
 from .journal import Journal
@@ -84,6 +83,16 @@ class Controller:
         # Core-only controller leaves it None and claims with the caller's
         # model and resources and no capacity admission (declared mode).
         self.exec_admission = None
+        # Slot admission for non-claim workers (reviewer/approver profile
+        # eligibility, concurrency, provider attribution) is Fleet policy.
+        self.slot_admission = None
+        # Stage policy for verdict/approve (execution-profile eligibility and
+        # model-family independence) is Fleet policy; Core keeps only the
+        # identity self-certification refusals (an authority rule).
+        self.stage_policy = None
+        # The model->family map is Fleet policy (capacity.toml [models]).
+        # Without a resolver Core records only the family a caller states.
+        self.family_of = None
 
     # -- read-only ---------------------------------------------------------
     def state(self) -> model.State:
@@ -860,25 +869,19 @@ class Controller:
                                 "no new worker reservations")
             if session in state.reservations:
                 raise Rejection(f"session {session!r} already holds a slot")
-            # The ticket's execution profile also bounds non-claim workers
-            # (reviewers/approvers): a launch on an ineligible model is
-            # refused before any spend happens.
             t = state.tickets.get(str(ticket))
-            if t is not None:
-                self._check_profile_stage(t, role, model,
-                                          eligibility.stage_for_role(role) or role)
             res = list(resources or [])
-            provider = None
             if res:
                 res = self.capacity.resource_closure(res)
                 ok, why = res_mod.admit(self.capacity, state.resource_ledger, res)
                 if not ok:
                     raise Rejection(f"resource: {why}")
-            if self.capacity.enabled:
-                ok, why = self.capacity.admit(role, model, res, usage_from(state))
-                if not ok:
-                    raise Rejection(f"capacity: {why}")
-                provider = self.capacity.provider_of(model) if model else None
+            # Execution-profile eligibility, slot concurrency and provider
+            # attribution are Fleet policy (slot_admission). A Core-only
+            # controller reserves the slot with no capacity admission.
+            provider = None
+            if self.slot_admission is not None:
+                provider = self.slot_admission(state, t, role, model, res)
             payload = {"session": session, "role": role, "kind": kind,
                        "ticket": str(ticket), "model": model, "provider": provider,
                        "resources": res,
@@ -1196,20 +1199,14 @@ class Controller:
         return self._transact(op_id, "resource.drain", None, actor, build)
 
     # -- verification / integration ---------------------------------------
-    def _check_independence(self, role, actor_model, actor_family, actor_identity,
-                            t: model.Ticket) -> None:
-        """Mechanical independence policy, in precedence order:
-
-        1. Self-review / self-approval is ALWAYS refused, regardless of config:
-           an agent may never review or approve its own implementation, and an
-           approver may never approve its own review. Identity is the agent
-           name, distinct from the model and the session.
-        2. An explicit maintainer pairing decides next. A prohibited pairing is
-           refused; a permitted pairing authorizes the review WITHOUT requiring
-           inferred model ancestry (no family check).
-        3. Otherwise, if strict model-family separation is configured, the
-           actor's family must differ from each party it must be independent
-           of; this fails closed when the actor's family is unknown.
+    def _check_self_certification(self, role, actor_identity,
+                                  t: model.Ticket) -> None:
+        """Core's authority floor: self-review / self-approval is ALWAYS
+        refused, regardless of configuration. An agent may never review or
+        approve its own implementation, and an approver may never approve its
+        own review. Identity is the agent name, distinct from the model and
+        the session. Model-family and pairing independence is execution
+        policy and runs in Fleet (codic_fleet.exec_admission.stage_policy).
         """
         if actor_identity:
             if t.impl_worker and actor_identity == t.impl_worker:
@@ -1226,71 +1223,14 @@ class Controller:
                 raise Rejection(f"{role} independence violated: the integration "
                                 f"resolver cannot {role} its own resolution "
                                 f"(agent {actor_identity!r})")
-        if not self.capacity.enabled:
-            return
-        if str(t.contract.get("kind", "")) == "validation":
-            # A window has no implementer model to separate from; identity
-            # independence above still applies.
-            return
-        indep = self.capacity.independent_of(role)
-        if not indep:
-            return
-        targets = []
-        if "implementer" in indep:
-            targets.append(("implementer", t.impl_model, t.impl_family))
-            # #243 (maintainer ruling): a SUBSTANTIVE integration delta makes
-            # the DELTA author a party too. Pairing against only the original
-            # implementer let the resolver's own family bless the resolver's
-            # own delta (fleet T17: d5fca7 reviewed and approved by the same
-            # model that authored the resolution).
-            integ = t.integration or {}
-            # #243: the delta author is a party for ANY recorded delta -
-            # mechanical too. Mechanical carry keeps the prior verdict (no
-            # re-review), but the ruling's incident was an APPROVAL from the
-            # delta author's family: self-blessing is refused either way.
-            if (self.policy.pairing_covers_deltas and integ.get("resolved")
-                    and integ.get("delta_family")):
-                targets.append(("delta author",
-                                integ.get("delta_model"),
-                                integ.get("delta_family")))
-        if "reviewer" in indep and t.review:
-            targets.append(("reviewer", t.review.get("model"), t.review.get("family")))
-        for tname, t_model, t_family in targets:
-            decision = self.capacity.pairing(actor_model, t_model)
-            if decision == "prohibited":
-                raise Rejection(f"{role} independence violated: pairing against "
-                                f"{tname} model {t_model!r} is prohibited")
-            if decision == "permitted":
-                continue   # explicit authorization: no ancestry inference required
-            if self.capacity.strict_family_separation:
-                if not actor_family:
-                    raise Rejection(f"cannot verify {role} independence: "
-                                    f"actor model family unknown")
-                if t_family and actor_family == t_family:
-                    raise Rejection(f"{role} independence violated: strict family "
-                                    f"separation, {actor_family!r} matches {tname}")
-
     def _resolve_family(self, model_id, family) -> str:
+        """The family a verdict/delta records: what the caller stated, else
+        what Fleet's family map resolves (self.family_of), else nothing."""
         if family:
             return family
-        if self.capacity.enabled and model_id:
-            return self.capacity.family(model_id)
+        if self.family_of is not None and model_id:
+            return str(self.family_of(model_id) or "")
         return ""
-
-    def _check_profile_stage(self, t, role: str, model_id, action: str) -> None:
-        """Mechanical execution-profile enforcement for a lifecycle stage.
-        An unspecified model (legacy or low-level manual path) is left to the
-        stage's own eligibility rules; a model outside the ticket's profile
-        is refused — never substituted."""
-        if not model_id:
-            return
-        restricted = eligibility.profile_models(self.capacity, t, role)
-        if restricted is not None and model_id not in restricted:
-            raise Rejection(
-                f"model {model_id!r} is not eligible to {action} {t.id} under "
-                f"execution profile "
-                f"{model.effective_profile(t, self.capacity.profile_default)!r} "
-                f"(eligible: {restricted or 'none'})")
 
     def verdict(self, op_id, tid, *, reviewer, decision, findings, review_of, actor,
                 model_id=None, family=None) -> Outcome:
@@ -1306,8 +1246,9 @@ class Controller:
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract to bind")
             fam = self._resolve_family(model_id, family)
-            self._check_profile_stage(t, "reviewer", model_id, "review")
-            self._check_independence("reviewer", model_id, fam, reviewer, t)
+            self._check_self_certification("reviewer", reviewer, t)
+            if self.stage_policy is not None:
+                fam = self.stage_policy("reviewer", model_id, fam, t, "review") or fam
             payload = {"reviewer": reviewer, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
                        "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
@@ -1370,8 +1311,9 @@ class Controller:
             if t.review.get("contract") != t.pinned_contract:
                 raise Rejection("contract changed since review; verdict invalidated")
             fam = self._resolve_family(model_id, family)
-            self._check_profile_stage(t, "approver", model_id, "approve")
-            self._check_independence("approver", model_id, fam, approver, t)
+            self._check_self_certification("approver", approver, t)
+            if self.stage_policy is not None:
+                fam = self.stage_policy("approver", model_id, fam, t, "approve") or fam
             payload = {"approver": approver, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
                        "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
@@ -1581,12 +1523,7 @@ class Controller:
                                 "object id")
             digest = evstore.store(self.f.evidence_dir,
                                    str(evidence or "integration resolution"))
-            delta_fam = ""
-            if model and self.capacity.enabled:
-                try:
-                    delta_fam = str(self.capacity.family(str(model)) or "")
-                except Exception:  # noqa: BLE001 - unknown model: no family
-                    delta_fam = ""
+            delta_fam = self._resolve_family(str(model), "") if model else ""
             payload = {"integrator": str(integrator), "commit": sha,
                        "evidence": digest, "model": str(model or ""),
                        "delta_family": delta_fam,
@@ -2102,15 +2039,6 @@ class Controller:
         if t.leased_to != worker:
             raise Rejection(f"ticket {tid} is leased to {t.leased_to!r}, not {worker!r}")
         return t
-
-    def _metered_claims(self, state: model.State) -> int:
-        """Conservatively reserved metered spend: active claims on metered
-        models. Derived from the journal, so a restart recomputes it exactly."""
-        if not self.capacity.enabled:
-            return 0
-        return sum(1 for t in state.tickets.values()
-                   if t.status == "implementing" and t.model
-                   and self.capacity.is_metered(t.model))
 
     def _check_plan_acyclic(self, state: model.State, new_deps: dict) -> None:
         """DFS over existing tickets plus the proposed tickets' deps; refuse a

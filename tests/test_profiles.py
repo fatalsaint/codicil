@@ -25,6 +25,7 @@ from codic.controller import Controller, Rejection  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic_fleet import install as fleet_install  # noqa: E402
+from codic_fleet import fleet_capacity as fc  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "w1"}
@@ -275,7 +276,7 @@ def t_profile_never_bypasses_independence(tmp):
     restricted = cap.profile_eligible("standard", "review",
                                       cap.role_models("reviewer"))
     assert restricted == ["revm"]
-    got = cap.select_model("reviewer", Usage(), differ_families={"rf"},
+    got = fc.select_model(cap, "reviewer", Usage(), differ_families={"rf"},
                            restrict=restricted)
     assert got is None, got
 

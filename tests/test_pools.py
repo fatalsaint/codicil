@@ -24,6 +24,7 @@ from codic.capacity import Capacity, usage_from  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic_fleet import install as fleet_install  # noqa: E402
+from codic_fleet import fleet_capacity as fc  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -308,10 +309,10 @@ def t_independence_selection(tmp):
     cap = Capacity.load(f.capacity_path)
     u = usage_from(State())
     # implementer used family "fast"; reviewer must pick a different family
-    m = cap.select_model("reviewer", u, differ_families={"fast"})
+    m = fc.select_model(cap, "reviewer", u, differ_families={"fast"})
     assert m == "m-strong", m
     # with no family constraint, reviewer prefers its first eligible model
-    assert cap.select_model("reviewer", u) == "m-strong"
+    assert fc.select_model(cap, "reviewer", u) == "m-strong"
 
 
 def _future(secs):

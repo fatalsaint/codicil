@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from pathlib import Path
+from . import fleet_capacity as fc
 
 
 def db_path() -> Path:
@@ -23,7 +24,7 @@ def db_path() -> Path:
 def cost_reportable(cap, model: str) -> bool:
     """Whether the launcher kind for this model can report actual cost."""
     try:
-        kind = cap.agent_kind(model)
+        kind = fc.agent_kind(cap, model)
     except Exception:  # noqa: BLE001 - capacity surface varies in tests
         return False
     return kind == "opencode" and db_path().exists()

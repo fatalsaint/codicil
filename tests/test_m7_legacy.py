@@ -26,6 +26,7 @@ from codic_fleet import legacy  # noqa: E402
 from codic.capacity import Capacity  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
+from codic_fleet import fleet_capacity as fc  # noqa: E402
 
 FAILURES: list[str] = []
 
@@ -158,7 +159,7 @@ def t_find_and_plan(tmp):
     cap_path = tmp / "cap.toml"
     cap_path.write_text(data["capacity"])
     cap = Capacity.load(cap_path)
-    assert cap.real_agent_ready(), "migrated capacity must be runnable"
+    assert fc.real_agent_ready(cap), "migrated capacity must be runnable"
     assert set(cap.roles) == {"implementer", "reviewer", "approver", "planner"}
     assert cap.models["impl"]["agent_model"] == "opencode-go/deepseek-v4.1-flash"
     assert cap.models["rev"]["agent_model"] == "opencode-go/deepseek-v4-pro"
@@ -260,7 +261,7 @@ def t_apply_then_idempotent(tmp):
 
     f = Codic(target)
     cap = Capacity.load(f.capacity_path)
-    assert cap.real_agent_ready()
+    assert fc.real_agent_ready(cap)
     assert len(laws.load(f.laws_dir)) == 2
     state = Controller(f).state()
     assert set(state.tickets) == {"1", "2"}

@@ -10,6 +10,7 @@ A Core-only controller (no hook) claims with the caller-supplied model and
 resources and performs no capacity admission — the declared-mode behavior.
 """
 from __future__ import annotations
+from . import fleet_capacity as fc
 
 
 def admission(c):
@@ -54,7 +55,7 @@ def admission(c):
             restricted = eligibility.profile_models(cap, t, t.role)
             prof_name = cmodel.effective_profile(t, cap.profile_default)
             if sel_model is None:
-                sel_model = cap.select_model(t.role, usage,
+                sel_model = fc.select_model(cap, t.role, usage,
                                              ledger=state.resource_ledger,
                                              restrict=restricted)
                 if sel_model is None:
@@ -74,8 +75,8 @@ def admission(c):
                     f"under execution profile {prof_name!r} (eligible: "
                     f"{restricted or 'none'}); refusing rather than silently "
                     f"switching capability class")
-            provider = cap.provider_of(sel_model)
-            for r in cap.model_resources(sel_model):
+            provider = fc.provider_of(cap, sel_model)
+            for r in fc.model_resources(cap, sel_model):
                 if r not in res:
                     res.append(r)
         if res:
@@ -87,10 +88,15 @@ def admission(c):
                 raise _Rejection(f"resource: {why}")
         if cap.enabled and (not is_window or is_acceptance):
             # #173: concurrency is charged by the stage being executed.
-            ok, why = cap.admit(capacity_mod.stage_charge(t.role),
-                                sel_model, res, usage)
+            # Generic slot counting is Core's; per-model and per-provider
+            # limits are provider quota semantics checked here in Fleet.
+            ok, why = cap.admit(capacity_mod.stage_charge(t.role), usage)
             if not ok:
                 raise _Rejection(f"capacity: {why}")
+            if sel_model:
+                ok, why = fc.model_capacity(cap, sel_model, usage)
+                if not ok:
+                    raise _Rejection(f"capacity: {why}")
         drains: list[str] = []
         if is_window:
             for r in res:
@@ -101,7 +107,7 @@ def admission(c):
                 for d in cap.resource_drains(r):
                     if d not in drains and d not in res:
                         drains.append(d)
-        family = cap.family(sel_model) if (cap.enabled and sel_model) else ""
+        family = fc.family(cap, sel_model) if (cap.enabled and sel_model) else ""
         charge_role = (capacity_mod.stage_charge(t.role)
                        if cap.enabled else t.role)
         resource_restore = {r: cap.resource_needs_restore(r) for r in res}
@@ -112,5 +118,137 @@ def admission(c):
     return hook
 
 
+def slot_admission(c):
+    """Return a bound slot-admission hook for worker_start.
+
+    hook(state, ticket, role, model_id, resources) -> provider | None.
+    Execution-profile eligibility for the stage, generic slot concurrency,
+    per-model/per-provider limits and provider attribution are Fleet
+    policy; Core keeps only the durable reservation and resource ledger."""
+    from codic import eligibility, model as cmodel
+    from codic.capacity import usage_from
+    from codic.controller import Rejection as _Rejection
+
+    def hook(state, t, role, model_id, res):
+        # The ticket's execution profile bounds non-claim workers too
+        # (reviewers/approvers): a launch on an ineligible model is refused
+        # before any spend happens.
+        if t is not None and model_id:
+            restricted = eligibility.profile_models(
+                c.capacity, t, role)
+            if restricted is not None and model_id not in restricted:
+                raise _Rejection(
+                    f"model {model_id!r} is not eligible to "
+                    f"{eligibility.stage_for_role(role) or role} {t.id} under "
+                    f"execution profile "
+                    f"{cmodel.effective_profile(t, c.capacity.profile_default)!r} "
+                    f"(eligible: {restricted or 'none'})")
+        cap = c.capacity
+        if not cap.enabled:
+            return None
+        usage = usage_from(state)
+        ok, why = cap.admit(role, usage)
+        if not ok:
+            raise _Rejection(f"capacity: {why}")
+        if model_id:
+            ok, why = fc.model_capacity(cap, model_id, usage)
+            if not ok:
+                raise _Rejection(f"capacity: {why}")
+            return fc.provider_of(cap, model_id)
+        return None
+    return hook
+
+
+def stage_policy(c):
+    """Return a bound stage-policy hook for verdict/approve.
+
+    hook(role, model_id, family, ticket, action) -> resolved family.
+    Execution-profile eligibility and model-family independence are Fleet
+    policy. Identity self-certification (no self-review/self-approval) is an
+    authority rule and stays in Core. Kernel family/pairing independence is
+    the v2-compat profile: in declared mode independence is a declared
+    precondition evaluated against recorded facts, not a kernel rule."""
+    from codic import eligibility, model as cmodel
+    from codic.controller import Rejection as _Rejection
+
+    def hook(role, model_id, fam, t, action):
+        if model_id:
+            restricted = eligibility.profile_models(c.capacity, t, role)
+            if restricted is not None and model_id not in restricted:
+                raise _Rejection(
+                    f"model {model_id!r} is not eligible to {action} {t.id} "
+                    f"under execution profile "
+                    f"{cmodel.effective_profile(t, c.capacity.profile_default)!r} "
+                    f"(eligible: {restricted or 'none'})")
+        cap = c.capacity
+        if not cap.enabled or c.policy.precond_mode == "declared":
+            return fam
+        if str(t.contract.get("kind", "")) == "validation":
+            # A window has no implementer model to separate from; identity
+            # independence in Core still applies.
+            return fam
+        indep = cap.independent_of(role)
+        if not indep:
+            return fam
+        targets = []
+        if "implementer" in indep:
+            targets.append(("implementer", t.impl_model, t.impl_family))
+            # #243 (maintainer ruling): a SUBSTANTIVE integration delta makes
+            # the DELTA author a party too. Pairing against only the original
+            # implementer let the resolver's own family bless the resolver's
+            # own delta (fleet T17: d5fca7 reviewed and approved by the same
+            # model that authored the resolution).
+            integ = t.integration or {}
+            # #243: the delta author is a party for ANY recorded delta -
+            # mechanical too. Mechanical carry keeps the prior verdict (no
+            # re-review), but the ruling's incident was an APPROVAL from the
+            # delta author's family: self-blessing is refused either way.
+            if (c.policy.pairing_covers_deltas and integ.get("resolved")
+                    and integ.get("delta_family")):
+                targets.append(("delta author",
+                                integ.get("delta_model"),
+                                integ.get("delta_family")))
+        if "reviewer" in indep and t.review:
+            targets.append(("reviewer", t.review.get("model"),
+                            t.review.get("family")))
+        for tname, t_model, t_family in targets:
+            decision = fc.pairing(cap, model_id, t_model)
+            if decision == "prohibited":
+                raise _Rejection(f"{role} independence violated: pairing "
+                                 f"against {tname} model {t_model!r} is "
+                                 f"prohibited")
+            if decision == "permitted":
+                continue   # explicit authorization: no ancestry inference
+            if cap.strict_family_separation:
+                if not fam:
+                    raise _Rejection(f"cannot verify {role} independence: "
+                                     f"actor model family unknown")
+                if t_family and fam == t_family:
+                    raise _Rejection(f"{role} independence violated: strict "
+                                     f"family separation, {fam!r} matches "
+                                     f"{tname}")
+        return fam
+    return hook
+
+
+def family_of(c):
+    """Return a bound model->family resolver (the family map is Fleet policy;
+    Core records only what a caller states or this map resolves)."""
+    def hook(model_id):
+        if not c.capacity.enabled or not model_id:
+            return ""
+        return fc.family(c.capacity, model_id)
+    return hook
+
+
 def install(c):
     c.exec_admission = admission(c)
+    c.slot_admission = slot_admission(c)
+    c.stage_policy = stage_policy(c)
+    c.family_of = family_of(c)
+    # The monetary "authority" blocker (role has only metered models and no
+    # spend authority) is Fleet semantics registered on Core's blocker view.
+    from codic import blockers as _blockers
+    from .spend import authority_blocker
+    if authority_blocker not in _blockers.EXTRA:
+        _blockers.EXTRA.append(authority_blocker)

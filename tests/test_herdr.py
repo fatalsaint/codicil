@@ -184,24 +184,22 @@ def t_native_agent_args(tmp):
     from codic_fleet.agent_worker import native_agent_args
 
     class OmpCap:
-        def agent_kind(self, m):
-            return "omp"
-        def coding_agent(self, k):
-            return {"cli_model": True, "model_flag": "--model",
-                    "extra_args": ["--auto-approve"]}
-        def agent_model(self, m):
-            return "opencode-go/deepseek-v4.1-flash"
+        # data-shaped fake: fleet_capacity reads parsed config, not methods
+        models = {"impl": {"agent_model": "opencode-go/deepseek-v4.1-flash",
+                           "agent": "omp"}}
+        coding_agents = {"omp": {"cli_model": True, "model_flag": "--model",
+                                 "extra_args": ["--auto-approve"]}}
+        coding_agent_default = ""
 
     assert native_agent_args(OmpCap(), "impl") == [
         "--model", "opencode-go/deepseek-v4.1-flash", "--auto-approve"]
 
     class OpencodeCap:
-        def agent_kind(self, m):
-            return "opencode"
-        def coding_agent(self, k):
-            return {"model_flag": "--model", "extra_args": ["--auto"]}
-        def agent_model(self, m):
-            return "opencode-go/deepseek-v4.1-flash#low"
+        models = {"impl": {"agent_model": "opencode-go/deepseek-v4.1-flash#low",
+                           "agent": "opencode"}}
+        coding_agents = {"opencode": {"model_flag": "--model",
+                                      "extra_args": ["--auto"]}}
+        coding_agent_default = ""
 
     # #169: extra_args belong to the launcher, not the model flag - the
     # opencode TUI lost its --auto when args were gated on cli_model.
@@ -218,15 +216,15 @@ def t_write_agent_model_config(tmp):
     from codic_fleet.runner import Runner
 
     class Cap:
-        def agent_model(self, m):
-            return {"sol": "openai/gpt-6.1-sol#high",
-                    "luna": "openai/gpt-5.2-luna#max",
-                    "plain": "anthropic/claude-x",
-                    "none": None}[m]
-        def agent_kind(self, m):
-            return "opencode"
-        def coding_agent(self, k):
-            return {"default_agent": "ship"}
+        models = {"sol": {"agent_model": "openai/gpt-6.1-sol#high",
+                          "agent": "opencode"},
+                  "luna": {"agent_model": "openai/gpt-5.2-luna#max",
+                           "agent": "opencode"},
+                  "plain": {"agent_model": "anthropic/claude-x",
+                            "agent": "opencode"},
+                  "none": {"agent_model": None, "agent": "opencode"}}
+        coding_agents = {"opencode": {"default_agent": "ship"}}
+        coding_agent_default = ""
 
     class C:
         capacity = Cap()

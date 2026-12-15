@@ -26,6 +26,7 @@ from codic.controller import Controller  # noqa: E402
 from codic.events import Event  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic_fleet.runner import Runner  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -121,7 +122,7 @@ def setup(tmp: Path, *, reviewer_models='["b1"]',
     f.capacity_path.write_text(CAP.format(
         reviewer_models=reviewer_models, reviewer_indep=reviewer_indep,
         approver_indep=approver_indep))
-    return f, Controller(f)
+    return f, fleet_install(Controller(f))
 
 
 def to_approval_ready(c):
@@ -143,7 +144,7 @@ def runner(f, tmp):
     p.write_text(json.dumps({"worker": {"*": "submit"},
                              "review": {"*": "accept"},
                              "approver": {"*": "accept"}}))
-    return Runner(Controller(f), MockBackend(f.sessions_dir),
+    return Runner(fleet_install(Controller(f)), MockBackend(f.sessions_dir),
                   control=str(p), cwd=str(f.root.parent), bin_path=BIN)
 
 
