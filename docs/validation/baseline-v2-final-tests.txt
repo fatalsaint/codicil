@@ -1,0 +1,138 @@
+=== tests/test_approver_independent_of_231.py
+exit=0 ALL PASSED
+=== tests/test_architect.py
+exit=0 ALL PASSED
+=== tests/test_argv_e2big_229.py
+exit=0 ALL PASSED
+=== tests/test_attempt_loop.py
+exit=0 ALL PASSED
+=== tests/test_blocked_notes_221.py
+exit=0 ALL PASSED
+=== tests/test_budget_caps.py
+exit=0 ALL PASSED
+=== tests/test_cache_gc_211.py
+exit=0 ALL PASSED
+=== tests/test_capacity_sweep_173.py
+exit=0 ALL PASSED
+=== tests/test_claim_arbitration_259.py
+exit=0 all passed
+=== tests/test_contract_scope_175.py
+exit=0 ALL PASSED
+=== tests/test_corrective_159.py
+exit=0 ALL PASSED
+=== tests/test_corrective_guidance_249.py
+exit=0 all passed
+=== tests/test_correctness_repairs.py
+exit=0 ALL PASSED
+=== tests/test_dead_holder_177.py
+exit=0 ALL PASSED
+=== tests/test_device_lane_210.py
+exit=0 ALL PASSED
+=== tests/test_escalation_reason_223.py
+exit=0 ALL PASSED
+=== tests/test_evidence_only_242.py
+exit=0 ALL PASSED
+=== tests/test_evidence_plumbing_256.py
+exit=0 all passed
+=== tests/test_evidence_rebased_252.py
+exit=0 all passed
+=== tests/test_fence_window_225.py
+exit=0 ALL PASSED
+=== tests/test_gate_contract_qualification_240.py
+exit=0 ALL PASSED
+=== tests/test_herdr.py
+exit=0 ALL PASSED
+=== tests/test_idle_collection_208.py
+exit=0 ALL PASSED
+=== tests/test_integration_recovery.py
+exit=0 ALL PASSED
+=== tests/test_invalidation_loops_247_244.py
+exit=0 ALL PASSED
+=== tests/test_journal_163.py
+exit=0 ALL PASSED
+=== tests/test_lease_161.py
+exit=0 ALL PASSED
+=== tests/test_legacy_marker_escape_255.py
+exit=0 all passed
+=== tests/test_lifecycle.py
+exit=0 ALL PASSED
+=== tests/test_m0.py
+exit=0 ALL PASSED
+=== tests/test_m10_merge.py
+exit=0 ALL PASSED
+=== tests/test_m1.py
+exit=0 ALL PASSED (13)
+=== tests/test_m2.py
+exit=0 ALL PASSED (15)
+=== tests/test_m3a.py
+exit=0 ALL PASSED
+=== tests/test_m3b.py
+exit=0 ALL PASSED
+=== tests/test_m3c_windows.py
+exit=0 ALL PASSED
+=== tests/test_m4.py
+exit=0 ALL PASSED
+=== tests/test_m5.py
+exit=0 ALL PASSED
+=== tests/test_m6.py
+exit=0 ALL PASSED
+=== tests/test_m7_legacy.py
+exit=0 ALL PASSED
+=== tests/test_m8_acceptance.py
+exit=0 ALL PASSED
+=== tests/test_m9_decisions.py
+exit=0 ALL PASSED
+=== tests/test_op_replay_198.py
+exit=0 ALL PASSED
+=== tests/test_pause_dispatch_217.py
+exit=0 ALL PASSED
+=== tests/test_pools.py
+exit=0 ALL PASSED (15)
+=== tests/test_preclaim_186.py
+exit=0 ALL PASSED
+=== tests/test_priority.py
+exit=0 ALL PASSED
+=== tests/test_producer_clear_232.py
+exit=0 ALL PASSED
+=== tests/test_profiles.py
+exit=0 ALL PASSED
+=== tests/test_qual_escape_181.py
+exit=0 ALL PASSED
+=== tests/test_qualification_179.py
+exit=0 ALL PASSED
+=== tests/test_qualify_opid_219.py
+exit=0 ALL PASSED
+=== tests/test_recover_launch_203.py
+exit=0 ALL PASSED
+=== tests/test_recovery_clean_launch_235.py
+exit=0 ALL PASSED
+=== tests/test_resolution_pairing_243.py
+exit=0 ALL PASSED
+=== tests/test_resolution_slot_206.py
+exit=0 ALL PASSED
+=== tests/test_revalidation_landed_199.py
+exit=0 ALL PASSED
+=== tests/test_scope_orphan_192.py
+exit=0 ALL PASSED
+=== tests/test_scope_reservations.py
+exit=0 ALL PASSED
+=== tests/test_scope_slot_195.py
+exit=0 ALL PASSED
+=== tests/test_silent_holds_185.py
+exit=0 ALL PASSED
+=== tests/test_submit_integrity.py
+exit=0 ALL PASSED
+=== tests/test_supervisor_handoff_248.py
+exit=0 ALL PASSED
+=== tests/test_variant_probe.py
+exit=0 ALL PASSED
+=== tests/test_verdict_stall.py
+exit=0 ALL PASSED
+=== tests/test_window_backoff_178.py
+exit=0 ALL PASSED
+=== tests/test_window_judged_once.py
+exit=0 ALL PASSED
+=== tests/test_worker_orphan.py
+exit=0 ALL PASSED
+=== tests/test_zombie_lease_227.py
+exit=0 ALL PASSED
