@@ -382,10 +382,13 @@ def cmd_status(f: Codic, a) -> int:
     c = _controller(f)
     state = c.state()
     counts: dict[str, int] = {}
+    work_states: dict[str, int] = {}
     for t in state.tickets.values():
         key = "ready" if model.is_ready(state, t) else (
             "blocked" if model.is_blocked(state, t) else t.status)
         counts[key] = counts.get(key, 0) + 1
+        ws = model.work_state(state, t)
+        work_states[ws] = work_states.get(ws, 0) + 1
     memo = eligibility.effective_priorities(state)
     ordered = eligibility.priority_order(state, state.tickets.values(), memo)
     from .runner import read_launch_failures, read_orphans
@@ -419,7 +422,7 @@ def cmd_status(f: Codic, a) -> int:
     ]
     print(json.dumps({
         "admission": state.admission, "law_rev": state.law_rev,
-        "seq": state.seq, "counts": counts,
+        "seq": state.seq, "counts": counts, "work_states": work_states,
         "priorities": {"default": c.capacity.priority_default,
                        "classes": c.capacity.priority_classes,
                        "tickets": tickets},
@@ -1032,6 +1035,14 @@ def cmd_doctor(f: Codic, a) -> int:
         "revocations": [{"scope": r["scope"], "by": r["by"], "at": r["at"],
                          "reason": r["reason"]} for r in st.revocations],
     }
+    # Generic lifecycle view (V3 kernel states) beside the methodology view:
+    # an operator sees work state at a glance regardless of the project's
+    # declared methodology.
+    lc: dict[str, int] = {}
+    for t_ in st.tickets.values():
+        k = model.work_state(st, t_)
+        lc[k] = lc.get(k, 0) + 1
+    report["lifecycle"] = {"mode": c.policy.precond_mode, "states": lc}
     report["resources_quarantined"] = sorted(
         n for n, e in st.resource_ledger.items() if e.get("phase") == "quarantined")
     if c.capacity.qualification_enforced:

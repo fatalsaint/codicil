@@ -22,6 +22,14 @@ from .events import Event
 STAGES = ("proposed", "implementing", "review_ready", "approval_ready",
           "merge_ready", "merging", "integration_conflict", "done", "cancelled")
 
+# Generic work states (V3 kernel lifecycle): methodology-agnostic. The
+# stored STAGES are the v2-compat profile's METHODOLOGY view; the kernel
+# state of a ticket is one of these six. Nothing rewrites stored history:
+# work_state() maps any historical stage to the generic state, so old
+# journals map to the generic model by derivation and replay-equivalence
+# is untouched (the fold is unchanged; the state is a view).
+WORK_STATES = ("proposed", "active", "done", "held", "blocked", "cancelled")
+
 # Integration recovery attempts before the fleet stops re-dispatching
 # resolvers and raises a human decision. Implementation attempts and repair
 # allowances are NEVER charged for a recoverable integration conflict; this
@@ -251,6 +259,47 @@ def is_ready(state: State, t: Ticket) -> bool:
 
 def is_blocked(state: State, t: Ticket) -> bool:
     return t.status == "proposed" and not t.held and not deps_done(state, t)
+
+
+def work_state(state: State, t: Ticket) -> str:
+    """The generic lifecycle state of a ticket, derived from stored facts.
+    Every V2 methodology stage between claim and integration is `active`:
+    review/approval/merge are methodology, not kernel states."""
+    if t.status == "cancelled":
+        return "cancelled"
+    if t.status == "done":
+        return "done"
+    if t.held:
+        return "held"
+    if t.status == "proposed":
+        return "blocked" if is_blocked(state, t) else "proposed"
+    return "active"
+
+
+def stage_view(state: State, t: Ticket, mode: str) -> dict:
+    """Derived stage view for display and continuity. A v2-compat project
+    sees its methodology stage (the stored stage IS the V2 view). A
+    declared project sees the generic state plus a stage derived from
+    recorded facts bound to the CURRENT revision: what the facts say has
+    actually been done for this work, never a stored assumption."""
+    ws = work_state(state, t)
+    if mode != "declared":
+        return {"state": ws, "stage": t.status}
+    stage = ws
+    if ws == "active":
+        stage = "implementing" if not t.commit else "submitted"
+        for f in state.facts.values():
+            if f.get("type") != "verdict" or f.get("decision") != "accept":
+                continue
+            b = f.get("bound") or {}
+            if b.get("commit") != (t.commit or "") or \
+                    b.get("contract_digest") != t.contract_digest:
+                continue          # stale-bound facts never move the view
+            if f.get("kind") == "review":
+                stage = "reviewed"
+            elif f.get("kind") == "approval":
+                stage = "approved"
+    return {"state": ws, "stage": stage}
 
 
 def effective_scope(t: Ticket) -> list[str]:
