@@ -123,6 +123,28 @@ Superseded by RC2. Original evidence retained:
 - Built with setuptools 84.2.1 / wheel 0.48.0, Python 3.14.10. Both console
   scripts (`codic`, `codic-fleet`) install and run from the wheel.
 
+### 5.3 Post-RC2 field work (rides the next cut)
+
+Two commits postdate `v3.0.0rc2` and carry no tag:
+
+- `bb802b5` - field-activation hardening for #263 (server-side session abort
+  hook + `codic-fleet abort`), #264 (review-context diff elision), #265
+  (early project-acceptance warning), #266 (automatic quarantine
+  re-verification). 17 new tests.
+- `4c9ee59` - execution-scoped resource windows (#267/#268, ADR 0002):
+  lease-authenticated `codic window open|close|status`, submit gate while a
+  window is open, reconciler force-close sweep, per-resource opt-in
+  (`window_scoped`). 12 new tests. Deterministic suite 96/96.
+
+Real-agent operational demonstration of the window capability (disposable
+project, CPU-only, dedicated Herdr workspace, local model server): three
+real opencode agents claimed concurrently against one exclusive
+window-scoped lane; two device-flagged agents serialized on the lane
+through `window open/close` (one acquiring and releasing twice, hooks
+journalled per cycle); all three completed the full native pipeline
+(review, approval, integration) to `done`. Evidence retained under
+`/home/fatal/v3-validation/win-demo/` (`EVIDENCE.txt`).
+
 ## 6. Real-agent Herdr validation
 
 The Herdr path is proven to spawn real worker panes and dispatch real
