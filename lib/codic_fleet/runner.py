@@ -3219,6 +3219,24 @@ sys.exit(0 if ok else 1)
             time.sleep(0.01)
         return self._merge_job_result(result)
 
+    def _stale_merge_result(self, session: str, data: dict) -> bool:
+        """#261: a durable child result is stale when it records an
+        operational failure and no supervisor is still running. The runner
+        may have died after the child wrote it; the operator repairs the
+        cause (dirty worktree, transient infra) and the blocker text
+        promises "the next tick retries" - it must be true. Conflicts and
+        gate failures are verdicts about the commit, not the environment,
+        and are never discarded; they move the ticket out of merging.
+        Repeated operational failures stay bounded and visible through
+        the infra-streak blocker (#142)."""
+        if data.get("ok") or data.get("head_changed"):
+            return False
+        reason = str(data.get("reason") or "")
+        if reason.startswith(("merge conflict", "integration conflict",
+                              "integration gate failed")):
+            return False
+        return not self.sup.live(session)
+
     def _run_merge_job(self, t, c8: str) -> dict | None:
         """Return a completed integration result, or None if still running."""
         session = f"merge-{t.id}-{c8}"
@@ -3233,10 +3251,22 @@ sys.exit(0 if ok else 1)
                     result.unlink(missing_ok=True)
                     self.sup.clear(session)
                     continue
+                if self._stale_merge_result(session, data):
+                    # #261: discard the dead supervisor's operational
+                    # failure and re-run integration now; a fresh failure
+                    # from this run is returned and counted normally.
+                    result.unlink(missing_ok=True)
+                    self.sup.clear(session)
+                    continue
                 return data
             if self.sup.live(session):
                 return None
             if self.sup.result(session) is not None and not result.exists():
+                # #261: clear the dead supervisor's record before
+                # reporting, so the next tick re-launches instead of
+                # re-reading this artifact forever; the failure is still
+                # returned so the infra streak keeps counting.
+                self.sup.clear(session)
                 return {"ok": False, "merge_commit": None,
                         "reason": "integration supervisor exited without a result",
                         "base": "", "head_changed": False,
