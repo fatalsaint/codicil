@@ -69,9 +69,9 @@ remain part of the authorized cutover, not this rehearsal.
 
 - Version `3.0.0rc1` (tag `rc-3.0.0rc1`).
 - `codicil-3.0.0rc1-py3-none-any.whl` sha256
-  `54b925440a5be7f07dd440805f99503212e37057716f734ab1495cc7590914cd`
+  `fdbbdfbf0b50f51c2f143c4c9704bd4c77cd53e4901d9de7a5b6a402e94a5fea`
 - `codicil-3.0.0rc1.tar.gz` sha256
-  `71d573d8fa0816469bbb24249ba69c26629cd595cc78e6732f1fd116a3e2696a`
+  `1929ba0e1c6d0542ca3667e3cf5107fa127ab34be4a17f5a5ace5d3fd20cb3e1`
 - Built with setuptools 84.2.1 / wheel 0.48.0, Python 3.14.10. Both console
   scripts (`codic`, `codic-fleet`) install and run from the wheel.
 
