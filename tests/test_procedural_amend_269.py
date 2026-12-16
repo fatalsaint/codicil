@@ -16,6 +16,7 @@ Run: python3 tests/test_procedural_amend_269.py
 """
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -214,6 +215,27 @@ def t_procedural_on_proposed(tmp):
     assert planning.qualification_block(t) == ""
 
 
+def t_journal_key_omitted_when_false(tmp):
+    # Journal compatibility (#242 precedent): the journal validator refuses
+    # unknown payload fields, so an always-written `procedural: false` would
+    # make EVERY amend written by this version unreadable by older readers.
+    # The key appears only on genuine procedural amendments.
+    f, c = rig(tmp)
+    qualified(c)
+    amend(c, "T1", False, question="substantive change")
+    amend(c, "T1", True, question="substantive change (clarified)")
+    amends = []
+    for p in sorted(f.events_dir.glob("*.json")):
+        for line in p.read_text().splitlines():
+            ev = json.loads(line)
+            if ev["type"] == "ticket.amend":
+                amends.append(ev["payload"])
+    assert len(amends) == 2, f"expected 2 amend events, got {len(amends)}"
+    assert "procedural" not in amends[0], \
+        "substantive amends must not write the key"
+    assert amends[1].get("procedural") is True
+
+
 def t_cli_procedural(tmp):
     f, c = rig(tmp)
     qualified(c)
@@ -237,6 +259,7 @@ if __name__ == "__main__":
                t_procedural_rebinds_override,
                t_verdict_survives_procedural,
                t_procedural_on_proposed,
+               t_journal_key_omitted_when_false,
                t_cli_procedural]:
         check(fn.__name__, fn)
     if FAILURES:

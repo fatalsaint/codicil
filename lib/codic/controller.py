@@ -1839,8 +1839,12 @@ class Controller:
                        "deps": dep_ids,
                        "priority": priority_value,
                        "priority_class": priority_class,
-                       "profile": profile_name,
-                       "procedural": bool(procedural)}
+                       "profile": profile_name}
+            # journal-compatibility (#242 precedent): an optional payload key
+            # is written only when set, so journals from before the feature
+            # - and journals that never use it - replay on older readers.
+            if procedural:
+                payload["procedural"] = True
             return payload, {"ticket": str(tid), "contract_rev": t.contract_rev + 1,
                              "contract_digest": digest,
                              "procedural": bool(procedural),
