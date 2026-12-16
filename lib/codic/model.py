@@ -474,7 +474,7 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
     # (identity stays question/acceptance/files/role), so an amendment
     # that only declares a device re-hashed to the same digest and
     # invalidated nothing: the ticket kept its lane-less lease and the
-    # operator's `--resource gpu0` was a silent no-op. A change in the
+    # operator's `--resource <lane>` was a silent no-op. A change in the
     # execution requirements fences and requeues exactly like a content
     # change - the next claim reserves the lane.
     old_res = sorted(str(r) for r in (t.contract.get("resources") or []))

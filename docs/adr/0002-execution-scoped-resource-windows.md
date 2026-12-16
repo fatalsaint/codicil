@@ -85,5 +85,7 @@ runner pass and reconciler sweeps.
   new subsystem the requirement does not need.
 - The claim-time model is untouched for every project that does not set
   `window_scoped`; both models may coexist across resources in one fleet.
-- Ninox adopts `window_scoped = true` for gpu0 only after the validation
-  demonstration passes; deployment is coordinated separately.
+- Adoption is per project and per resource: a fleet enables
+  `window_scoped = true` on its exclusive lane only after its own validation
+  demonstration passes; deployment is coordinated separately. The platform
+  carries no project or device-type assumptions.

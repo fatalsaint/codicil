@@ -344,6 +344,25 @@ def t_assignment_scoped_compat(tmp):
         assert "refused" in str(ex)
 
 
+def t_prompt_guidance(tmp):
+    f, c, r, log = rig(tmp)
+    ep = claim(c, "T1")
+    t = c.state().tickets["T1"]
+    g = r._window_guidance(t, "w-T1", ep)
+    assert "window open" in g and "window close" in g and "gpu0" in g, \
+        "window-scoped device tickets must carry the lane protocol"
+    assert f"--worker w-T1 --epoch {ep}" in g
+    c.add_ticket("add-T8", "T8", title="no device", role="implementer",
+                 question="Q?", acceptance="true", files=["T8.py"], deps=[],
+                 actor=MAINT)
+    assert r._window_guidance(c.state().tickets["T8"], "w-T8", 1) == "", \
+        "tickets without the device obligation get no window block"
+    f2, c2, r2, _ = rig(tmp, window_scoped=False)
+    ep2 = claim(c2, "T9")
+    assert r2._window_guidance(c2.state().tickets["T9"], "w-T9", ep2) == "", \
+        "claim-time lanes must not mention windows"
+
+
 def t_cli_verbs(tmp):
     f, c, r, log = rig(tmp)
     ep = claim(c, "T1")

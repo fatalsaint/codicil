@@ -1574,6 +1574,39 @@ sys.exit(0 if ok else 1)
             pass
         return ""
 
+    def _window_guidance(self, t, worker: str, epoch: int) -> str:
+        """#267/#268: when the fleet's device lane is execution-scoped, a
+        device-obligated agent must be told the platform verbs that own the
+        lane. Without this the agent runs its device workload unmanaged: the
+        ledger never sees it, the restore hooks never run for it, and another
+        holder can be admitted onto the same device concurrently. Generic by
+        construction: it names only the configured lane, the platform CLI,
+        and the ticket's own lease identity - no project or device-type
+        assumptions. Projects may add methodology on top; this is the
+        safety floor that makes `window_scoped = true` safe to enable."""
+        cap = self.c.capacity
+        dev = cap.device_resource
+        if not dev or not cap.resource_window_scoped(dev):
+            return ""
+        if not t.contract.get("requires_device"):
+            return ""
+        pre = f"{sys.executable} {self.bin} --codic {self.c.f.root} window"
+        return (
+            "\n\n## DEVICE WINDOW (execution-scoped lane)\n"
+            f"The device lane `{dev}` is NOT reserved with your claim. You "
+            "must acquire it for each device workload and release it when "
+            "that workload finishes.\n"
+            f"1. Acquire (blocks until the lane is ready): `{pre} open "
+            f"{t.id} --resource {dev} --worker {worker} --epoch {epoch} "
+            f"--wait {cap.resource_window_wait_timeout(dev)}`\n"
+            "2. Run the device workload only after step 1 exits 0.\n"
+            f"3. Release: `{pre} close {t.id} --resource {dev} --worker "
+            f"{worker} --epoch {epoch}`\n"
+            f"Inspect what you hold with `{pre} status {t.id}`. Never run "
+            "device work without an open window, and close the window "
+            "before submitting: submission is refused while a window is "
+            "open.")
+
     def _identity_block(self, t, session: str, worker: str, epoch: int) -> str:
         """Launch-issued actor identity token (policy-authority.md). The
         agent acts through this signed token instead of self-asserted
@@ -1650,6 +1683,7 @@ sys.exit(0 if ok else 1)
                             f"--epoch {epoch} --cmd \"<exact command>\" "
                             f"(run from this checkout)"))
             self.agents.prompt(session, base_prompt
+                + self._window_guidance(t, worker, epoch)
                 + self._context_section(t, base_prompt)
                 + self._role_skill_text("implementer")
                 + self._identity_block(t, session, worker, epoch))
@@ -2492,7 +2526,7 @@ sys.exit(0 if ok else 1)
     def _terminate_session(self, name: str) -> None:
         """#263: stop a session everywhere it can exist. Pane close is the
         first attempt, never the last: a server-hosted agent survives it and
-        keeps working with no lease behind it (observed: 70 minutes of GPU
+        keeps working with no lease behind it (observed: 70 minutes of device
         windows after revocation). The project's [harness] abort_command is
         the mechanism that reaches the server-side session."""
         if self.agents is not None:

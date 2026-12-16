@@ -94,9 +94,9 @@ device work.
 
 ```toml
 [harness]
-device_resource = "gpu0"
+device_resource = "dev0"
 
-[resources.gpu0]
+[resources.dev0]
 exclusive = true
 window_scoped = true
 recovery_deadline_secs = 300
@@ -107,11 +107,11 @@ authenticates every call. A superseded attempt can neither acquire the lane nor
 release the current holder's window.
 
 ```bash
-codic window open T42 --resource gpu0 --worker "$CODIC_WORKER" \
+codic window open T42 --resource dev0 --worker "$CODIC_WORKER" \
       --epoch "$CODIC_EPOCH" --wait 3600     # blocks until the lane is ready
 codic window status T42                      # what this ticket holds and since when
 # ... run the device workload ...
-codic window close T42 --resource gpu0 --worker "$CODIC_WORKER" --epoch "$CODIC_EPOCH"
+codic window close T42 --resource dev0 --worker "$CODIC_WORKER" --epoch "$CODIC_EPOCH"
 ```
 
 `open` waits (bounded by `--wait`, default 3600s, or `window_wait_timeout_secs`)
@@ -123,6 +123,12 @@ assignment needs.
 Submission is refused while a window is open: the workload is still running, so
 its evidence is incomplete and releasing the assignment would race the restore
 hooks. Close the window first.
+
+When the lane is window-scoped, the runner injects this acquire/hold/release
+protocol into every device-obligated native implementer prompt automatically
+(naming the configured lane and the ticket's own lease identity). Projects may
+add methodology on top in their own agent instructions, but the safety floor
+needs no project text to be present.
 
 Restoration follows the ordinary release path: a resource with `restore` or
 `health` hooks drains and frees only after verified restoration, so the next
@@ -163,7 +169,7 @@ For an admission decision, query the ledger separately. Exit `2` means Codicil
 could not answer. Keep the device fenced rather than assuming it is safe:
 
 ```
-codic query admission gpu0 --admit    # 0 admit, 1 deny (drained/fenced), 2 unknown
+codic query admission dev0 --admit    # 0 admit, 1 deny (drained/fenced), 2 unknown
 ```
 
 Restore and health checks must still run without a handoff. The

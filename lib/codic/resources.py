@@ -1,10 +1,10 @@
 """codic.resources — generic external-resource lifecycle (SPEC 8).
 
 Resource mechanics live here, in Codicil, not in per-run agent scripts. A
-resource is anything a worker needs that is not a worker slot: a GPU, a local
-inference service, a device, a license. Nothing here knows what a GPU or a
-particular provider is; those are just entries in capacity.toml used as test
-fixtures.
+resource is anything a worker needs that is not a worker slot: an accelerator,
+a local inference service, a device, a license. Nothing here knows what any
+particular resource or provider is; those are just entries in capacity.toml
+used as test fixtures.
 
 The ledger is durable journal state (derived on replay), so a crash cannot
 lose a reservation or double-book a resource. Each resource tracks:

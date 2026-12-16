@@ -7,9 +7,10 @@ bounded supervisor process that writes an atomic JSON result the reconciler
 reads. The controller never blocks on a hook and never trusts a hook that did
 not report success.
 
-Nothing here knows what a GPU or a particular service is: a hook is just a
-shell command from capacity.toml. Representative fixtures (a GPU lock, a local
-inference service, a device reset) are ordinary commands in tests.
+Nothing here knows what a particular resource or service is: a hook is just a
+shell command from capacity.toml. Representative fixtures (an accelerator
+lock, a local inference service, a device reset) are ordinary commands in
+tests.
 
 The supervisor is bounded twice over: each hook has a per-command timeout, and
 the reconciler enforces an independent recovery deadline per phase — a hook

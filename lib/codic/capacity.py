@@ -155,7 +155,7 @@ class Capacity:
         # Parity by default (#156): with no explicit list the pre-submit
         # check runs the SAME gates as integration, so a gate can never be
         # first executed after review and approval were spent. A project
-        # with slow integration gates (test suites, GPU builds) names its
+        # with slow integration gates (test suites, long builds) names its
         # fast deterministic subset here to keep finalize cheap.
         sgate = integ.get("submission_gates", gates)
         if isinstance(sgate, str):
@@ -391,7 +391,7 @@ class Capacity:
     def independent_of(self, role: str) -> list[str]:
         return list(self.roles.get(role, {}).get("independent_of", []))
 
-    # -- resource policy (generic; no GPU/provider specifics hardcoded) ----
+    # -- resource policy (generic; no device or provider specifics) --------
     def resource_capacity(self, name: str) -> int:
         rc = self.resources.get(name, {})
         if rc.get("exclusive"):
@@ -411,7 +411,7 @@ class Capacity:
     def device_resource(self) -> str:
         """#210: the fleet's device lane - the resource a contract with
         `requires_device` must hold for its whole attempt. Declared once
-        in capacity.toml ([harness] device_resource = "gpu0") so the
+        in capacity.toml ([harness] device_resource = "<lane>") so the
         contract names the obligation, not the machine."""
         return str(self.harness.get("device_resource") or "")
 

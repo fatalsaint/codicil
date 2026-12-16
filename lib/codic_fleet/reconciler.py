@@ -45,7 +45,7 @@ from .backend import run_abort_hook
 def _terminate(c, backend, name: str) -> None:
     """#263: closing a pane is not stopping a session. A server-hosted agent
     (opencode serve --service and friends) keeps its session running after
-    the pane disappears - observed burning GPU windows for 70 minutes past
+    the pane disappears - observed burning device windows for 70 minutes past
     lease revocation. Terminate the pane AND run the project's server-side
     abort hook so a fenced worker cannot keep mutating shared state."""
     backend.terminate(name)
@@ -549,8 +549,9 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
     #     behind the deferred pre-exec launch must abort that window. The
     #     launch pass refuses a pane behind a fence, and nothing else ever
     #     releases the holder: the ledger sat `ready` with the device-side
-    #     window marker raised (fail-closed) until ops ran gpu-restore by
-    #     hand. Release the holder with the ticket's own restore verdict so
+    #     window marker raised (fail-closed) until ops ran the project's
+    #     restore hook by hand. Release the holder with the ticket's own
+    #     restore verdict so
     #     the drain runs the restore/health hooks - the path that completes
     #     restoration AND lowers the marker - and frees only on a verified
     #     result. Only a window whose workload never started is aborted
