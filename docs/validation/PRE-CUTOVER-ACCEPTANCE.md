@@ -78,6 +78,11 @@ at the tagged tree; artifact checksums, generic operational validation
 evidence, upgrade/compatibility/rollback procedures:
 `RELEASE-v3.0.0rc3.md`.
 
+Post-RC3 work on the branch (rides the next cut, does not move the tag):
+`8b0f916` - window-protocol guidance injected into device-obligated
+implementer prompts, plus the resource-agnostic wording scrub; `3625fc0` -
+procedural amendments (#269). Suite 97/97 at `3625fc0`.
+
 ### 5.1 RC2 (historical)
 
 - Version `3.0.0rc2`, release identity: tag `v3.0.0rc2` (annotated), source
