@@ -138,7 +138,8 @@ def cmd_ticket_amend(f: Codic, a) -> int:
                 getattr(a, "workload_timeout", None),
                 getattr(a, "amend_file", ""), getattr(a, "priority", None),
                 getattr(a, "profile", None))) or \
-                getattr(a, "replace_files", False) is True:
+                getattr(a, "replace_files", False) is True or \
+                getattr(a, "procedural", False) is True:
             print("ticket amend: --clear-producer cannot be combined with "
                   "contract edits; run them as separate ops", file=sys.stderr)
             return 2
@@ -166,7 +167,8 @@ def cmd_ticket_amend(f: Codic, a) -> int:
                                 requires_device=getattr(a, "requires_device",
                                                         None),
                                 evidence_only=getattr(a, "evidence_only",
-                                                      None)))
+                                                      None),
+                                procedural=getattr(a, "procedural", False)))
 
 
 def cmd_ticket_profile(f: Codic, a) -> int:
@@ -1139,6 +1141,12 @@ def build_parser():
                      help="priority class name or integer")
     tam.add_argument("--profile", default=None,
                      help="execution profile name")
+    tam.add_argument("--procedural", action="store_true",
+                     help="declare the amendment a procedural clarification "
+                          "(evidence pointers, timing discipline): keeps the "
+                          "active lease and the qualification. Refused if it "
+                          "changes acceptance, scope, role, kind, gate "
+                          "definition, resources, or deps (#269)")
     tam.add_argument("--clear-producer", dest="clear_producer",
                      action="store_true",
                      help="drop a stale producer commit + rejected_commit "

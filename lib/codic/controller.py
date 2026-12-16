@@ -1716,7 +1716,7 @@ class Controller:
                      resources=None, kind=None, workload=None,
                      workload_timeout=None, profile=None,
                      replace_files=False, requires_device=None,
-                     evidence_only=None) -> Outcome:
+                     evidence_only=None, procedural=False) -> Outcome:
         """Amend a ticket contract. A maintainer may always amend; any other
         actor needs standing in-scope amendment authority (policy.toml), else
         the amendment is refused as an out-of-authority decision. The new
@@ -1811,18 +1811,44 @@ class Controller:
                 self._check_plan_acyclic(state, {str(tid): dep_ids + [
                     str(b) for b in (t.qualification or {}).get("blockers") or []]})
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
+            # #269: a procedural amendment carries the same authority rules as
+            # any other, but it is a promise that the SUBSTANCE is unchanged:
+            # acceptance, scope, role, kind, gate definition, resource
+            # requirements, and dependencies must be byte-identical. The
+            # reducer honours the promise by keeping the active lease and
+            # re-binding the digest-keyed qualification, so a clarification
+            # (evidence pointers, timing discipline) no longer burns a
+            # re-scope cycle or fences an in-flight worker. Anything that
+            # moves the substance must take the invalidation path.
+            if procedural:
+                old_core = contracts.core_digest(t.contract)
+                new_core = contracts.core_digest(contract)
+                if old_core != new_core:
+                    raise Rejection(
+                        f"procedural amendment refused for {tid}: it changes "
+                        "acceptance, scope, role, kind, gate definition, or "
+                        "resource requirements; amend without --procedural "
+                        "to invalidate and re-scope")
+                if deps is not None and [str(d) for d in deps] != \
+                        [str(d) for d in t.deps]:
+                    raise Rejection(
+                        f"procedural amendment refused for {tid}: dependencies "
+                        "are substantive; amend without --procedural")
             payload = {"contract": contract, "contract_digest": digest,
                        "contract_rev": t.contract_rev + 1, "by": actor.get("id", ""),
                        "deps": dep_ids,
                        "priority": priority_value,
                        "priority_class": priority_class,
-                       "profile": profile_name}
+                       "profile": profile_name,
+                       "procedural": bool(procedural)}
             return payload, {"ticket": str(tid), "contract_rev": t.contract_rev + 1,
                              "contract_digest": digest,
+                             "procedural": bool(procedural),
                              "priority": t.priority if priority_value is None else priority_value,
                              "priority_class": t.priority_class if priority_class is None else priority_class,
                              "profile": t.profile if profile_name is None else profile_name,
-                             "verdict_invalidated": bool(t.review) or t.status != "proposed"}
+                             "verdict_invalidated": (not procedural)
+                             and (bool(t.review) or t.status != "proposed")}
         return self._transact(op_id, "ticket.amend", str(tid), actor, build)
 
     def set_priority(self, op_id, tid, *, priority, actor) -> Outcome:

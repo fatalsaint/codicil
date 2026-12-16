@@ -49,6 +49,18 @@ idempotent).
 
 Stop a foreground `codic run` with Ctrl-C. For a background runner, use `codic runner stop` and check `codic runner status`. Start a fresh foreground run with `codic run --backend herdr`. The runner reads the journal to recover state; don't start a second runner against the same project.
 
+## Amend a ticket: substantive vs procedural
+
+A normal (`substantive`) amendment rewrites the contract, invalidates verdicts and the architectural qualification bound to the old contract digest, and fences any in-flight worker so the next attempt runs under the new contract. That is the correct cost when the substance changed.
+
+A procedural amendment is a clarification that changes no obligation - pointing the assignment at already-captured evidence, adding a submission-discipline clause, fixing wording:
+
+```
+codic ticket amend T42 --procedural --question "clarified: use the run log already attached as evidence"
+```
+
+It updates the contract text and revision while keeping the active lease, the qualification (or maintainer override), and any recorded verdict: the digest-keyed qualification re-binds to the new digest instead of dying, so a clarification costs no architect re-scope and never orphans a running worker. The mechanism is refused outright - and tells you to amend without the flag - if the change touches the substantive core: acceptance criteria, file scope, role, ticket kind, gate definition, resource requirements, or dependencies. Evidence integrity is untouched: verdicts are bound to commits, and a procedural amendment neither clears nor re-binds them.
+
 ## Work with managed devices
 
 Use `codic resources` to inspect the resource ledger. A drain suspends new reservations without preempting existing holders. A quarantined device needs verified recovery before you let new work use it. The [deployment guide](../deploy/README.md) covers hook verification, read-only queries, and what to do when admission state is unknown.

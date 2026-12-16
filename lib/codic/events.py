@@ -95,7 +95,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.amend":     {"contract": True, "contract_digest": True,
                          "contract_rev": True, "by": False, "deps": False,
                          "priority": False, "priority_class": False,
-                         "profile": False},
+                         "profile": False, "procedural": False},
     "ticket.priority":  {"priority": True, "priority_class": False},
     "ticket.profile":   {"profile": True, "by": False},
     "ticket.hold":      {"reason": True},

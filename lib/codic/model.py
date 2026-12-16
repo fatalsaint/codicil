@@ -462,12 +462,19 @@ def _release(state: "State", t: "Ticket", *, restored: bool = False) -> None:
 
 def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
            deps, priority, priority_class, by: str, at: str,
-           profile=None) -> None:
+           profile=None, procedural=False) -> None:
     """Apply a contract amendment. Only a contract or dependency change
     invalidates bound verdicts and fences active work; a priority-only change
     is prospective and non-preemptive. A profile change is prospective too:
     it replaces the declared profile for future stages and clears any
-    escalation override, never fencing active work by itself."""
+    escalation override, never fencing active work by itself.
+
+    #269: a procedural amendment is one the controller verified leaves the
+    SUBSTANTIVE core (acceptance, scope, role, kind, gate definition,
+    resource requirements, deps) byte-identical - a clarification of
+    guidance only. It updates the contract text and revision without
+    invalidating verdicts, without fencing the active lease, and with the
+    digest-keyed qualification re-bound to the new digest."""
     old_digest = t.contract_digest
     old_deps = list(t.deps)
     # #210: resources and the device obligation are NOT in the digest
@@ -480,8 +487,8 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
     old_res = sorted(str(r) for r in (t.contract.get("resources") or []))
     old_dev = bool(t.contract.get("requires_device"))
     old_eo = bool(t.contract.get("evidence_only"))
-    invalidate = digest != old_digest or (
-        deps is not None and list(deps) != old_deps)
+    invalidate = (digest != old_digest
+                  or (deps is not None and list(deps) != old_deps)) and not procedural
     t.contract = contract
     t.contract_digest = digest
     t.contract_rev = int(rev)
@@ -495,7 +502,18 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
         t.profile = str(profile)
         t.profile_active = ""
     t.contract_history.append({"rev": int(rev), "digest": digest, "at": at, "by": by})
-    req_exec = (
+    if procedural and digest != old_digest:
+        # #269: the qualification (and any maintainer override or recorded
+        # bypass) was written against the old digest but judges the same
+        # substance, so it re-binds instead of dying. Evidence integrity is
+        # untouched: verdicts bound to COMMITS (reviews, rejected-commit
+        # pointers) are verdict state, not qualification state, and a
+        # procedural amend never clears or re-binds them.
+        for attr in ("qualification", "qual_override", "qual_bypass"):
+            rec = getattr(t, attr, None)
+            if isinstance(rec, dict) and rec.get("digest") == old_digest:
+                rec["digest"] = digest
+    req_exec = not procedural and (
         sorted(str(r) for r in (contract.get("resources") or [])) != old_res
         or bool(contract.get("requires_device")) != old_dev
         # #242: the verification-only obligation is an execution requirement
@@ -917,7 +935,8 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         _amend(state, t, p["contract"], p["contract_digest"], int(p["contract_rev"]),
                p.get("deps"), p.get("priority"), p.get("priority_class"),
-               p.get("by", ""), at, p.get("profile"))
+               p.get("by", ""), at, p.get("profile"),
+               procedural=bool(p.get("procedural")))
     elif ev.type == "ticket.priority":
         t = state.tickets[str(ev.ticket)]
         t.priority = int(p["priority"])
