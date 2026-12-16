@@ -629,23 +629,70 @@ def _planner_model(cap: Capacity) -> str:
     raise SystemExit("agent_worker: no model has an agent_model for the planner")
 
 
-def extract_json(text: str) -> dict:
-    block = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text or "", re.S)
-    raw = block.group(1) if block else None
-    if raw is None and text:
-        i = text.find("{")
-        if i >= 0:
-            try:
-                obj, _ = json.JSONDecoder().raw_decode(text[i:])
-                return obj if isinstance(obj, dict) else {}
-            except ValueError:
-                return {}
-    if raw is None:
-        return {}
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"            # CSI sequences
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"   # OSC sequences
+    r"|\x1b[@-Z\\-_]"                        # two-char escapes
+    r"|[\x00-\x08\x0b\x0c\x0e-\x1f]")       # stray C0 controls
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove TUI transport artifacts (#262): escape sequences, stray C0
+    controls, and carriage-return redraws. `opencode run` renders spinners
+    and redraws into stdout, so the text the agent meant and the bytes
+    captured are not the same text."""
+    text = _ANSI_RE.sub("", text or "")
+    return text.replace("\r\n", "\n").replace("\r", "")
+
+
+def _json_object(candidate: str) -> dict | None:
+    """Parse one candidate region into a dict: whole-region loads first,
+    then raw_decode from the first '{' (tolerates trailing junk the agent
+    left inside the fence)."""
+    candidate = candidate.strip()
+    if not candidate:
+        return None
     try:
-        return json.loads(raw)
+        obj = json.loads(candidate)
+        return obj if isinstance(obj, dict) else None
     except ValueError:
+        pass
+    i = candidate.find("{")
+    if i >= 0:
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(candidate[i:])
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            pass
+    return None
+
+
+def extract_json(text: str) -> dict:
+    """Parse the agent's JSON object out of captured stdout.
+
+    #262: stdout carries TUI transport artifacts and prompt echoes, so
+    extraction cannot trust the first fence pair or a single parse attempt.
+    Candidates are tried in order of trust: every fenced region (a broken
+    region must not abort the scan or skip the fallback), then raw_decode
+    from every '{' position (covers an unterminated final fence). Returns
+    {} only when nothing parses to a dict."""
+    text = _strip_ansi(text)
+    if not text:
         return {}
+    for m in re.finditer(r"```[^\n`]*\n?(.*?)```", text, re.S):
+        obj = _json_object(m.group(1))
+        if obj is not None:
+            return obj
+    i = text.find("{")
+    while i >= 0:
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(text[i:])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+        i = text.find("{", i + 1)
+    return {}
 
 
 def _tracked_changes(repo: Path) -> set[str]:
@@ -662,6 +709,15 @@ def plan_from_spec(spec_paths: list[Path], cwd: Path, context: str = "") -> dict
     proposal JSON. Tracked files it dirties (in a run that started clean) are
     reverted before returning."""
     before = _tracked_changes(cwd)
+
+    def _revert_dirt() -> None:
+        for p in sorted(_tracked_changes(cwd) - before):
+            subprocess.run(["git", "-C", str(cwd), "reset", "-q", "--", p],
+                           capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(cwd), "checkout", "--", p],
+                           capture_output=True, text=True)
+            print(f"planner: reverted unauthorized edit of {p}", file=sys.stderr)
+
     cap = _cap()
     model = _planner_model(cap)
     spec = "\n\n".join(Path(p).read_text() for p in spec_paths if Path(p).exists())
@@ -673,15 +729,28 @@ def plan_from_spec(spec_paths: list[Path], cwd: Path, context: str = "") -> dict
         _build_planner_prompt(spec, roles, context, cap.priority_classes,
                               cap.priority_default, cap.profiles,
                               cap.profile_default), cwd)
-    for p in sorted(_tracked_changes(cwd) - before):
-        subprocess.run(["git", "-C", str(cwd), "reset", "-q", "--", p],
-                       capture_output=True, text=True)
-        subprocess.run(["git", "-C", str(cwd), "checkout", "--", p],
-                       capture_output=True, text=True)
-        print(f"planner: reverted unauthorized edit of {p}", file=sys.stderr)
+    _revert_dirt()
     if rc != 0:
         raise SystemExit(f"planner agent failed (rc={rc}): {(err or out).strip()[-800:]}")
     data = extract_json(out)
+    if not data and out.strip():
+        # #262: one nudge retry before abandoning the pass. The agent
+        # answered but nothing parsed (transport artifacts survived every
+        # candidate, or prose replaced the block); a fresh session gets
+        # the previous reply and the output contract and must re-emit
+        # only the JSON. An empty first response has nothing to re-emit,
+        # so it abandons immediately instead of burning a second session.
+        nudge = (
+            "Your previous response did not contain a parseable JSON "
+            "object. Reply with ONLY a fenced ```json block of the form "
+            '{"objectives": [...], "add": [...], "amend": []} carrying '
+            "the same proposals, and nothing else: no prose, no analysis, "
+            "no commands.\n\nYour previous response:\n"
+            + _strip_ansi(out)[-60000:])
+        rc2, out2, err2 = _run_agent(cap, model, nudge, cwd)
+        _revert_dirt()
+        if rc2 == 0:
+            data = extract_json(out2)
     if not data:
         raise SystemExit(f"planner agent returned no JSON proposals: {out.strip()[-800:]}")
     return data
