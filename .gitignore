@@ -5,3 +5,7 @@ __pycache__/
 *.pyc
 *.egg-info/
 __pycache__/
+
+# build output and release artifacts (reproducible from source + tag)
+build/
+dist/
