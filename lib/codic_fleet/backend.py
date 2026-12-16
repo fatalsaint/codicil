@@ -302,6 +302,34 @@ class HerdrBackend(Backend):
                 pass
 
 
+def run_abort_hook(capacity, session: str, root) -> str:
+    """#263: project-supplied server-side abort ([harness] abort_command).
+
+    Pane close stops the pane process only. A server-hosted agent (for
+    example `opencode serve --service`) keeps its session running headless
+    after the pane is gone: it can keep burning model spend and mutating
+    shared device state with no lease behind it. The hook receives the
+    session name in CODIC_ABORT_SESSION and the project root in CODIC_ROOT
+    and is the mechanism that actually stops such a session. Best-effort by
+    design: an abort is opportunistic; failures are reported, never raised.
+    Returns '' on success or no-hook, else a one-line note."""
+    cmd = str(dict(getattr(capacity, "harness", {}) or {}).get(
+        "abort_command", "") or "")
+    if not cmd:
+        return ""
+    env = {**os.environ, "CODIC_ABORT_SESSION": str(session),
+           "CODIC_ROOT": str(root)}
+    try:
+        cp = subprocess.run(cmd, shell=True, env=env, capture_output=True,
+                            text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"abort hook error for {session}: {e}"
+    if cp.returncode != 0:
+        return (f"abort hook rc={cp.returncode} for {session}: "
+                f"{(cp.stderr or cp.stdout).strip()[:200]}")
+    return ""
+
+
 def get_backend(name: str, f) -> Backend:
     if name == "mock":
         return MockBackend(f.sessions_dir)

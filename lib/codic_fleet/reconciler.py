@@ -39,6 +39,17 @@ from datetime import timedelta
 from codic.controller import Controller, Rejection, _fmt, _parse
 from codic.fs import atomic_write, now_utc
 from .intents import Intents
+from .backend import run_abort_hook
+
+
+def _terminate(c, backend, name: str) -> None:
+    """#263: closing a pane is not stopping a session. A server-hosted agent
+    (opencode serve --service and friends) keeps its session running after
+    the pane disappears - observed burning GPU windows for 70 minutes past
+    lease revocation. Terminate the pane AND run the project's server-side
+    abort hook so a fenced worker cannot keep mutating shared state."""
+    backend.terminate(name)
+    run_abort_hook(c.capacity, name, c.f.root)
 
 ACTOR = {"role": "controller", "id": "reconcile"}
 
@@ -334,7 +345,7 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
         kind = (intent or {}).get("kind")
         t = state.get(tid) if tid else None
         if intent is None:
-            backend.terminate(name)
+            _terminate(c, backend, name)
             if tid:
                 _quarantine(c, tid, name, f"orphan session {name} with no recorded intent")
             report["orphan_quarantined"].append(name)
@@ -343,7 +354,7 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             if t is not None and t.status == expected:
                 report["busy"].append(name)
             else:
-                backend.terminate(name)
+                _terminate(c, backend, name)
                 report["stale_terminated"].append(name)
         elif (kind == "scope" and t is not None and not t.held
               and not t.quarantined
@@ -371,7 +382,7 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             # ticket is contested ownership. A worker merely winding down
             # after its own submit/fail (ticket no longer implementing) is
             # benign: terminate, do not quarantine.
-            backend.terminate(name)
+            _terminate(c, backend, name)
             # #225: `contested` means a SECOND lease-holder is live. A scope
             # session never leases its ticket (#189), so a qualification pane
             # lingering past its own submit and the claim it fed is a benign

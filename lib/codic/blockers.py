@@ -69,9 +69,29 @@ def _planner_pending(state, report) -> tuple[bool, str]:
     return (sig != state.plan_sig), sig
 
 
+def project_acceptance_gap(objectives_declared) -> bool:
+    """#265: milestones are declared but no project objective declares
+    independent acceptance. This is statically knowable at configuration
+    load; waiting until the first ticket completes to surface it (the
+    project_acceptance_missing decision) is six hours too late."""
+    return (any(o.kind == "milestone" for o in objectives_declared)
+            and not any(o.kind == "project" and o.acceptance
+                        for o in objectives_declared))
+
+
 def operational(state, *, capacity, policy, laws_list, objectives_declared) -> list[dict]:
     out: list[dict] = []
     report = objectives.report(state, objectives_declared)
+    if project_acceptance_gap(objectives_declared):
+        out.append(_condition(
+            "objectives_without_project_acceptance", "project", "warning",
+            "milestone objectives are declared but no project objective "
+            "declares independent acceptance against the SPEC; the first "
+            "completed ticket opens the blocking project_acceptance_missing "
+            "decision - declare the project objective now",
+            actions=[{"label": "declare a project objective with SPEC acceptance",
+                      "command": "edit objectives.toml"}],
+            seed="no-project-acceptance"))
     pending, sig = _planner_pending(state, report)
     if pending:
         out.append(_condition(

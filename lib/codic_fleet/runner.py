@@ -37,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 
 from codic import blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, planning
 from . import attloop, cache_gc, handoff as handoff_mod, worktree
+from . import backend as backend_mod
 from .backend import BackendError
 from codic.capacity import usage_from
 from . import fleet_capacity as fc
@@ -96,6 +97,13 @@ def _submission_landed(t, kind: str) -> bool:
 
 IMPL = {"role": "implementer", "id": "runner"}
 REV = {"role": "reviewer", "id": "runner"}
+
+# #266: automatic quarantine re-verification backoff, in seconds. A release
+# hook that failed on transient contention used to keep a healthy device
+# fenced until an operator ran the resume command. The runner re-runs the
+# verified restoration on this schedule; after the budget is spent the
+# human decision (open since quarantine) remains the only path.
+_QUAR_VERIFY_BACKOFF = [60, 120, 300, 600, 1800]
 APP = {"role": "approver", "id": "runner"}
 MERGE = {"role": "controller", "id": "runner"}
 RES = {"role": "supervisor", "id": "runner"}
@@ -1519,6 +1527,39 @@ sys.exit(0 if ok else 1)
             lines.append(bundle["remainder_hint"])
         return "\n".join(lines)
 
+    def _diff_fitted_prompt(self, t, build, diff: str) -> str:
+        """#264: assemble a diff-bearing launch prompt plus its context
+        section. The diff and the mandatory knowledge bundle share one
+        ticket allowance: a large submission starves the bundle and every
+        review/approve launch dies on ContextIncomplete until the stage
+        guard caps. When the full diff starves mandatory context, rebuild
+        with a stat-only projection - the agent's worktree has the full
+        commit checked out, so the diff is one command away. If even the
+        elided launch cannot fit, raise with the diff size named: the
+        blocker then states the cause instead of making the operator guess."""
+        from codic import context as ctx_mod
+        base = build(diff)
+        try:
+            return base + self._context_section(t, base)
+        except ContextIncomplete:
+            if not diff:
+                raise   # nothing to elide: the hold gate's remedy applies
+        est = ctx_mod.est_tokens(diff)
+        stat = subprocess.run(
+            ["git", "-C", str(self.c.f.repo), "show", "--stat", t.commit],
+            capture_output=True, text=True).stdout
+        elided = (stat + "\nFull diff elided: ~" + str(est) + " tokens of "
+                  "diff would starve the mandatory context budget. The full "
+                  "commit is checked out in this worktree; read it with "
+                  "`git show HEAD`.\n")
+        base = build(elided)
+        try:
+            return base + self._context_section(t, base)
+        except ContextIncomplete as exc:
+            raise ContextIncomplete(
+                f"{exc}; diff ~{est} tokens does not fit even elided - "
+                "raise [context] ticket or shrink the submission") from None
+
     def _role_skill_text(self, role: str) -> str:
         """Policy-pack role discipline (policies/skills/<role>.md in the
         project repo, ADR 0001 §2). Fleet-selected: a project ships a file
@@ -1712,14 +1753,16 @@ sys.exit(0 if ok else 1)
                 prompt_fn = (agent_worker.resolution_review_prompt
                              if (t.integration or {}).get("resolved")
                              else agent_worker.review_prompt)
-                base_prompt = prompt_fn(
-                    t.id, t.projection(), t.commit, diff, self._laws_text(),
-                    evidence=self._evidence_text(t),
-                    submit_cmd=self._submission_command(
-                        "review", t, name=agent, epoch=t.lease_epoch,
-                        env={"model": model}))
-                self.agents.prompt(agent, base_prompt
-                    + self._context_section(t, base_prompt)
+                sub_cmd = self._submission_command(
+                    "review", t, name=agent, epoch=t.lease_epoch,
+                    env={"model": model})
+                ev, laws_txt = self._evidence_text(t), self._laws_text()
+
+                def build(d: str, _fn=prompt_fn) -> str:
+                    return _fn(t.id, t.projection(), t.commit, d, laws_txt,
+                               evidence=ev, submit_cmd=sub_cmd)
+                self.agents.prompt(agent,
+                    self._diff_fitted_prompt(t, build, diff)
                     + self._role_skill_text("reviewer"))
                 if fc.coding_agent(cap, fc.agent_kind(cap, model)).get("submit_enter"):
                     self.agents.press_enter(agent)
@@ -1826,14 +1869,17 @@ sys.exit(0 if ok else 1)
                                   args=agent_worker.native_agent_args(cap, model),
                                   label=_tab_label(t, "approve",
                                                    note=f"@{t.commit[:8]}"))
-                base_prompt = agent_worker.approve_prompt(
-                    t.id, t.projection(), t.commit, diff, self._laws_text(),
-                    evidence=self._evidence_text(t),
-                    submit_cmd=self._submission_command(
-                        "approve", t, name=agent, epoch=t.lease_epoch,
-                        env={"model": model}))
-                self.agents.prompt(agent, base_prompt
-                    + self._context_section(t, base_prompt)
+                sub_cmd = self._submission_command(
+                    "approve", t, name=agent, epoch=t.lease_epoch,
+                    env={"model": model})
+                ev, laws_txt = self._evidence_text(t), self._laws_text()
+
+                def build(d: str) -> str:
+                    return agent_worker.approve_prompt(
+                        t.id, t.projection(), t.commit, d, laws_txt,
+                        evidence=ev, submit_cmd=sub_cmd)
+                self.agents.prompt(agent,
+                    self._diff_fitted_prompt(t, build, diff)
                     + self._role_skill_text("approver"))
                 if fc.coding_agent(cap, fc.agent_kind(cap, model)).get("submit_enter"):
                     self.agents.press_enter(agent)
@@ -2443,11 +2489,32 @@ sys.exit(0 if ok else 1)
         guards[key] = min(int(guards.get(key, 0)) + 1, self.GUARD_CAP)
         fs.atomic_write(self._guards_path(), json.dumps(guards, sort_keys=True))
 
+    def _terminate_session(self, name: str) -> None:
+        """#263: stop a session everywhere it can exist. Pane close is the
+        first attempt, never the last: a server-hosted agent survives it and
+        keeps working with no lease behind it (observed: 70 minutes of GPU
+        windows after revocation). The project's [harness] abort_command is
+        the mechanism that reaches the server-side session."""
+        if self.agents is not None:
+            try:
+                self.agents.stop(name)
+            except Exception:  # noqa: BLE001 - best-effort
+                pass
+        else:
+            try:
+                self.backend.terminate(name)
+            except Exception:  # noqa: BLE001
+                pass
+        note = backend_mod.run_abort_hook(self.c.capacity, name, self.c.f.root)
+        if note:
+            print(f"runner: {note}", file=sys.stderr)
+
     def _retire_agent(self, name: str, intent: dict) -> None:
         try:
             self.agents.stop(name)
         except Exception:  # noqa: BLE001
             pass
+        backend_mod.run_abort_hook(self.c.capacity, name, self.c.f.root)
         clone = str(intent.get("cwd") or "")
         if ("/.codic/state/reviews/" in clone
                 or "/.codic/state/recoveries/" in clone):
@@ -2802,6 +2869,9 @@ sys.exit(0 if ok else 1)
                         self.backend.terminate(n)
                     except Exception:  # noqa: BLE001
                         pass
+                    # #263: the pane is not the session; reach the server too
+                    backend_mod.run_abort_hook(self.c.capacity, n,
+                                               self.c.f.root)
                     op = str(it.get("op_id") or "")
                     if op:
                         try:
@@ -3059,6 +3129,57 @@ sys.exit(0 if ok else 1)
                     acts.append(f"restore:{name}")
                 except Rejection:
                     pass
+
+        # 4. #266: re-verify quarantined resources. Quarantine was a one-way
+        #    door: a release hook that failed on transient contention (a
+        #    fenced worker still holding the device) kept a demonstrably
+        #    healthy device fenced until an operator ran the resume command,
+        #    even after the cause cleared. The runner re-runs the same
+        #    verified restoration the manual resume performs, on a bounded
+        #    backoff; the reconciler frees the resource on a clean result
+        #    and re-quarantines on failure. Exhausted attempts leave the
+        #    human decision, which has been open the whole time.
+        notes = self._lc_read("quarverify")
+        dirty = False
+        for name, e in list(state.resource_ledger.items()):
+            if e["phase"] != "quarantined":
+                # a recovered resource's schedule is history; a verifying
+                # one (draining via resource.verify) keeps its count so the
+                # backoff survives a failed round
+                if e["phase"] == "free" and notes.pop(name, None) is not None:
+                    dirty = True
+                continue
+            hooks = (cap.resource_hooks(name).get("restore") or []) + \
+                    (cap.resource_hooks(name).get("health") or [])
+            if not hooks:
+                continue    # nothing to verify with: manual repair only
+            sup = f"sup-{name}-verify"
+            if e.get("sup") and self.sup.live(str(e["sup"])):
+                continue    # a verification is already running
+            rec = notes.get(name) or {"count": 0, "next_at": ""}
+            now_iso = _fmt(_parse(now_utc()))
+            if rec.get("next_at") and str(rec["next_at"]) > now_iso:
+                continue    # backoff not elapsed
+            count = int(rec.get("count") or 0)
+            if count >= len(_QUAR_VERIFY_BACKOFF):
+                continue    # automatic budget spent; the decision stays open
+            deadline = _plus(cap.resource_recovery_deadline(name))
+            try:
+                c.resource_verify(f"rqverify-{name}-{count}-{now_iso}", name,
+                                  session=sup, deadline=deadline, actor=RES)
+                self.sup.launch(sup, hooks,
+                                timeout=cap.resource_recovery_deadline(name))
+            except Rejection:
+                continue
+            count += 1
+            wait = _QUAR_VERIFY_BACKOFF[
+                min(count - 1, len(_QUAR_VERIFY_BACKOFF) - 1)]
+            notes[name] = {"count": count, "next_at": _plus(wait),
+                           "last_at": now_iso}
+            dirty = True
+            acts.append(f"quar-verify:{name}")
+        if dirty:
+            self._lc_write("quarverify", notes)
         return acts
 
     # -- dispatch: launch independent reviewers ---------------------------
@@ -4098,6 +4219,9 @@ sys.exit(0 if ok else 1)
                             self.agents.stop(t.session)
                         except Exception:  # noqa: BLE001
                             pass
+                        # #263: a capped attempt must stop at the server too
+                        backend_mod.run_abort_hook(self.c.capacity,
+                                                   t.session, self.c.f.root)
                     try:
                         self.c.attempt_fail(
                             f"af-cap-{t.id}-{t.lease_epoch}", t.id,

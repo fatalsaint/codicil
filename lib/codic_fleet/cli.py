@@ -122,6 +122,10 @@ def register(sub, mut):
     rc = sub.add_parser("resource"); rc.add_argument("action", choices=["drain", "resume"])
     rc.add_argument("name"); mut(rc); rc.set_defaults(fn=cmd_resource)
 
+    ab = sub.add_parser("abort")
+    ab.add_argument("session")
+    ab.set_defaults(fn=cmd_abort)
+
     bl = sub.add_parser("blockers"); bl.set_defaults(fn=cmd_blockers)
 
     pl = sub.add_parser("plan")
@@ -678,6 +682,30 @@ def cmd_resource(f: Codic, a) -> int:
         return _emit(c.resource_resume(_op(a), a.name, actor=MAINT))
     return 2
 
+def cmd_abort(f: Codic, a) -> int:
+    """#263: repair command for orphaned sessions. Closes the pane when one
+    is recorded, then runs [harness] abort_command (the server-side session
+    abort). Use when a worker outlived its lease and the pane is already
+    gone: pane-targeted stop commands cannot reach a headless server session."""
+    c = _controller(f)
+    from . import backend as backend_mod
+    out: dict = {"session": a.session}
+    backend_name = str(c.capacity.harness.get("backend", ""))
+    if backend_name in ("herdr", "mock"):
+        try:
+            backend_mod.get_backend(backend_name, f).terminate(a.session)
+            out["pane"] = "closed"
+        except Exception as e:  # noqa: BLE001 - best-effort
+            out["pane"] = f"not closed: {e}"
+    else:
+        out["pane"] = "no pane backend"
+    hook_cmd = str(c.capacity.harness.get("abort_command", "") or "")
+    note = backend_mod.run_abort_hook(c.capacity, a.session, f.root)
+    out["hook"] = note or ("ran" if hook_cmd else "not configured")
+    print(json.dumps(out, sort_keys=True))
+    return 1 if note else 0
+
+
 def cmd_blockers(f: Codic, a) -> int:
     from codic import blockers, objectives as obj_mod
     from .runner import (read_launch_failures, read_merge_infra,
@@ -845,6 +873,12 @@ def cmd_boot(f: Codic, a) -> int:
         except obj_mod.ObjectiveError as e:
             print(f"boot: invalid planned objectives: {e}", file=sys.stderr)
             return 2
+    from codic import blockers as blockers_mod
+    if blockers_mod.project_acceptance_gap(obj_mod.load(f.objectives_path)):
+        print("boot: warning: milestones declared with no project objective "
+              "declaring acceptance; the first completed ticket will open the "
+              "blocking project_acceptance_missing decision - declare one in "
+              "objectives.toml", file=sys.stderr)
     try:
         out = c.propose(_op(a), adds=adds, amends=amends, actor=MAINT)
         print(json.dumps({"booted": out.result}, sort_keys=True))
