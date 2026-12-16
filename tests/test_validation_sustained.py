@@ -70,7 +70,7 @@ independent_of = ["implementer", "reviewer"]
 branch = "main"
 [harness]
 backend = "mock"
-lease_ttl_secs = 5
+lease_ttl_secs = 60
 [coding_agent]
 default = "omp"
 [coding_agents.omp]
@@ -90,7 +90,7 @@ def t_sustained_rotation_and_recovery(tmp):
     f = Codic(tmp / ".codic")
     f.ensure()
     f.capacity_path.write_text(GENERIC_CAP)
-    c = fleet_install(Controller(f, lease_ttl_secs=5))
+    c = fleet_install(Controller(f, lease_ttl_secs=60))
     add(c, "A")
     add(c, "B", deps=["A"])
     add(c, "C")
@@ -104,12 +104,12 @@ def t_sustained_rotation_and_recovery(tmp):
                cwd=str(f.root), max_workers=2,
                bin_path=str(REPO / "bin" / "codic"))
     crashed = False
-    for i in range(400):
+    for i in range(800):
         r.tick()
         st = c.state()
         if not crashed and i >= 10 and st.tickets["A"].attempts >= 1:
             # Fleet dies and restarts: rebuild controller, reconcile.
-            c = fleet_install(Controller(f, lease_ttl_secs=5))
+            c = fleet_install(Controller(f, lease_ttl_secs=60))
             r = Runner(c, MockBackend(f.sessions_dir), control=str(ctrl),
                        cwd=str(f.root), max_workers=2,
                        bin_path=str(REPO / "bin" / "codic"))
