@@ -7,8 +7,9 @@ authorized here.** This is the review boundary described in
 maintainer can authorize live migration is done and green. Live cutover still
 requires the maintainer's separate decision (§1 item 5).
 
-Baseline: `v2-final` (tag). Branch: `phase5-policy-lifecycle`. 25 commits since
-baseline. Test suite: 89/89 green.
+Baseline: `v2-final` (tag). Branch: `phase5-policy-lifecycle`. Current release
+candidate: `3.0.0rc2` (tag `v3.0.0rc2`, source `1c6b704`); RC1 (`rc-3.0.0rc1`)
+is retained as history in §5.2. Test suite: 89/89 green.
 
 ## 1. Architectural end state
 
@@ -65,9 +66,56 @@ PASS, pre-production rollback PASS, post-production rollback PASS. Timings and
 checksums in `MIGRATION-RECORD.md`. The live-state-copy rehearsal and re-timing
 remain part of the authorized cutover, not this rehearsal.
 
-## 5. Release candidate
+## 5. Release candidates
 
-- Version `3.0.0rc1` (tag `rc-3.0.0rc1`).
+### 5.1 RC2 (current)
+
+- Version `3.0.0rc2`, release identity: tag `v3.0.0rc2` (annotated), source
+  revision `1c6b70451cd499a1d6301f1a155c8617da56b646` on
+  `phase5-policy-lifecycle`.
+- Carries two independently reviewed defect corrections on top of RC1:
+  - `0f93ec4` — `agent_worker/_skill`: the base role discipline now comes
+    from the shipped generic pack (`policies/skills/`), not the V2 archive,
+    so the platform no longer imposes V2 methodology (file fences,
+    smallest-change mandates) on every role launch.
+  - `76be4d0` — `objectives/gate_candidate`: a milestone objective with no
+    linked tickets is never gated, so empty milestones no longer burn the
+    gate retry budget or exclusive device windows.
+- Artifacts (built from the tagged tree; `dist/` is gitignored, so these
+  checksums are the authoritative record):
+  - `codicil-3.0.0rc2-py3-none-any.whl` sha256
+    `3f9e679f646dfebb2b768dd0ddce2e14a33126fd72c5a772226830e3c09066d0`
+  - `codicil-3.0.0rc2.tar.gz` sha256
+    `8f5e4f9e4518ef6c9f5dee293f9e0c348c827b0631f16041e14285e549f84fea`
+- Reproducible build:
+  ```sh
+  git clone https://gitea.linuxniche.com/FatalSaint/codicil.git
+  cd codicil && git checkout v3.0.0rc2
+  python3 -m venv .venv && . .venv/bin/activate
+  pip install build
+  python -m build --wheel --sdist
+  sha256sum dist/*
+  ```
+  Toolchain of the recorded build: Python 3.14.10, `build` 1.6.1 (isolated
+  build environment), setuptools 84.2.1 (per the wheel's `WHEEL` Generator
+  metadata). The archive is not bit-reproducible (build timestamps are
+  embedded), so a fresh build from the same source can differ in these
+  digests; they identify the recorded build, not the source tree.
+- Regression evidence at `1c6b704`: full suite 89/89 green (2026-12-15),
+  including the tests added by both fixes (`tests/test_fleet_context.py`,
+  `tests/test_m8_acceptance.py`). The packaged wheel was unpacked and
+  verified to contain both fixes and correct `3.0.0rc2` version metadata.
+- Both console scripts (`codic`, `codic-fleet`) install and run from the
+  wheel.
+- Note: the module-docstring correction in `lib/codic/__init__.py` (this
+  commit) postdates the tag and rides the next cut; it does not change the
+  RC2 artifacts above.
+
+### 5.2 RC1 (historical)
+
+Superseded by RC2. Original evidence retained:
+
+- Version `3.0.0rc1` (tag `rc-3.0.0rc1`, source `c6e056c`).
 - `codicil-3.0.0rc1-py3-none-any.whl` sha256
   `fdbbdfbf0b50f51c2f143c4c9704bd4c77cd53e4901d9de7a5b6a402e94a5fea`
 - `codicil-3.0.0rc1.tar.gz` sha256
@@ -85,7 +133,32 @@ project remains a manual step to run in a clean window (no GPU contention with
 the inference services); it does not gate this review per the standing
 directive that a blocked heavy validation does not block the assignment.
 
-## 7. What remains before live cutover
+**Real-agent operational qualification is outstanding.** No end-to-end run with
+real LLM agents has been completed on this branch. The comprehensive real-agent
+Codicil demonstration is assigned to the Ninox integration agent and is the
+remaining production-readiness requirement. Until that demonstration passes,
+RC2 carries deterministic and mock-backed evidence only.
+
+## 7. Maintenance finding: role-skill fallback can silently restore V2 methodology
+
+`agent_worker._skill()` (commit `0f93ec4`) resolves role discipline text by
+trying `policies/skills/<role>.md` first, then falling back to
+`codicil-v2/skills/<role>.md`. The V2 archive text prescribes V2 methodology
+(file fences, smallest-change mandates) that V3 policy forbids the platform
+from imposing. Today every launched role is covered by the generic pack, so
+the fallback is inert. But if a generic pack file is ever deleted, renamed, or
+a new role is added without a pack entry, the fallback silently reintroduces
+V2 methodology into that role's launch prompt, with no signal in the journal
+or `codic doctor`. `tests/test_fleet_context.py::t_base_role_skill_is_generic_pack`
+guards the current five roles only; it cannot see a future role that exists
+only in the archive.
+
+Recommended follow-up (not scheduled, no live exposure today): drop the V2
+fallback entirely (return empty text when the generic pack lacks the role), or
+make the fallback loud, for example a doctor warning when a launch resolves to
+the archive.
+
+## 8. What remains before live cutover
 
 1. Maintainer review and approval of this report and `NINOX-EFFECTIVENESS.md`.
 2. Re-run the cutover rehearsal on the live-state copy and record the measured
