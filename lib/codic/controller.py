@@ -2339,16 +2339,30 @@ class Controller:
                            "findings": str(findings or ""),
                            "evidence": str(evidence or "")}, actor)
 
-    def integration_record(self, op_id, tid, *, target, commit, actor) -> Outcome:
+    def integration_record(self, op_id, tid, *, target, commit,
+                           target_commit="", actor) -> Outcome:
         self._require(actor, "integration.record")
 
         def build(state: model.State):
             t = self._need(state, tid)
             return ({"target": str(target), "commit": str(commit),
+                     "target_commit": str(target_commit or ""),
                      "by": str(actor.get("id", "")),
                      "bound": self._bound(t)},
                     {"ticket": str(tid), "target": str(target)})
         return self._transact(op_id, "integration.fact", str(tid), actor, build)
+
+    def target_record(self, op_id, tid, *, name, commit, actor) -> Outcome:
+        """Record the current integration-target commit (revision-binding
+        design §3): Core never touches git, so target freshness is a
+        recorded fact the evaluator can demand. The newest target fact for
+        a branch names what is current; integration facts bound to anything
+        else are stale-bound and stop counting."""
+        self._require(actor, "integration.record")
+        return self._fact(op_id, tid, "target.fact",
+                          {"name": str(name), "commit": str(commit),
+                           "by": str(actor.get("id", ""))},
+                          actor, lease_check=False)
 
     def scope_check_record(self, op_id, tid, *, ok, paths=None, actor) -> Outcome:
         self._require(actor, "scope_check.record")

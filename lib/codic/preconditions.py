@@ -160,6 +160,14 @@ def _bound_ok(state, t, fact, bound) -> bool:
     return False
 
 
+def _stale_note(stale: int) -> str:
+    """Audit per revision-binding.md §5: a refusal names how many matching
+    facts it refused as stale-bound, so 'why was this refused' is
+    answerable from the journal alone."""
+    return (f" ({stale} matching fact(s) refused as stale-bound)"
+            if stale else "")
+
+
 def _impl_identity(t) -> str:
     return str(t.impl_worker or t.leased_to or "")
 
@@ -170,30 +178,37 @@ def _eval(state, t, rule) -> tuple[bool, str]:
         kind = rule.get("kind")
         dec = rule.get("decision")
         bound = rule.get("bound", "any")
+        stale = 0
         for f in _facts(state, "verdict"):
             if kind and f.get("kind") != kind:
                 continue
             if dec and f.get("decision") != dec:
                 continue
-            if not _bound_ok(state, t, f, bound):
+            if rule.get("independent") and \
+                    f.get("by", "") == _impl_identity(t):
                 continue
-            if rule.get("independent"):
-                if f.get("by", "") == _impl_identity(t):
-                    continue
+            if not _bound_ok(state, t, f, bound):
+                stale += 1
+                continue
             return True, ""
         return False, (f"no verdict fact kind={kind} decision={dec} "
                        f"bound={bound}"
-                       + (" independent" if rule.get("independent") else ""))
+                       + (" independent" if rule.get("independent") else "")
+                       + _stale_note(stale))
     if p == "attestation_recorded":
+        stale = 0
         for f in _facts(state, "attestation"):
             if rule.get("attestation_kind") and \
                     f.get("attestation_kind") != rule["attestation_kind"]:
                 continue
             if rule.get("subject") and f.get("subject") != rule["subject"]:
                 continue
-            if _bound_ok(state, t, f, rule.get("bound", "any")):
-                return True, ""
-        return False, f"no attestation {rule.get('attestation_kind')}"
+            if not _bound_ok(state, t, f, rule.get("bound", "any")):
+                stale += 1
+                continue
+            return True, ""
+        return False, (f"no attestation {rule.get('attestation_kind')}"
+                       + _stale_note(stale))
     if p == "qualification_recorded":
         outcomes = rule.get("outcomes")
         q = t.qualification or {}
@@ -206,26 +221,52 @@ def _eval(state, t, rule) -> tuple[bool, str]:
         return False, f"no qualification fact with outcomes {outcomes}"
     if p == "integration_recorded":
         target = rule.get("target")
+        # Current target commit, if Fleet recorded one: the newest target
+        # fact for the named branch (facts fold in journal order). Core
+        # never touches git; target freshness is a recorded fact.
+        cur = None
+        if target:
+            for f in _facts(state, "target"):
+                if f.get("name") == target:
+                    cur = f.get("commit")
+        stale = 0
         for f in _facts(state, "integration"):
-            if not target or f.get("target") == target:
-                if f.get("commit") == (t.commit or f.get("commit")):
-                    return True, ""
+            if target and f.get("target") != target:
+                continue
+            if cur is not None and f.get("target_commit") != cur:
+                stale += 1     # bound to a superseded target commit
+                continue
+            if f.get("commit") == (t.commit or f.get("commit")):
+                return True, ""
         # a V2-style completed integration also satisfies the declaration
         if t.status == "done" and t.merge_commit:
             return True, ""
-        return False, f"no integration fact target={target}"
+        note = f"no integration fact target={target}"
+        if cur is not None:
+            note += f" bound to current target {str(cur)[:12]}"
+        if stale:
+            note += (f" ({stale} integration fact(s) refused: bound to a "
+                     f"stale target)")
+        return False, note
     if p == "check_passed":
+        stale = 0
         for f in _facts(state, "check"):
-            if f.get("name") == rule.get("name") and f.get("result") == "pass" \
-                    and _bound_ok(state, t, f, rule.get("bound", "any")):
+            if f.get("name") == rule.get("name") and f.get("result") == "pass":
+                if not _bound_ok(state, t, f, rule.get("bound", "any")):
+                    stale += 1
+                    continue
                 return True, ""
-        return False, f"no passed check {rule.get('name')}"
+        return False, (f"no passed check {rule.get('name')}"
+                       + _stale_note(stale))
     if p == "scope_check_passed":
+        stale = 0
         for f in _facts(state, "scope_check"):
-            if f.get("result") == "pass" and \
-                    _bound_ok(state, t, f, rule.get("bound", "any")):
+            if f.get("result") == "pass":
+                if not _bound_ok(state, t, f, rule.get("bound", "any")):
+                    stale += 1
+                    continue
                 return True, ""
-        return False, "no passed scope check"
+        return False, "no passed scope check" + _stale_note(stale)
     if p == "evidence_bound":
         if t.evidence and (not rule.get("digest") or
                            rule["digest"] in str(t.evidence)):

@@ -575,7 +575,12 @@ def cmd_fact(f: Codic, a) -> int:
                                       evidence=a.evidence or "", actor=act))
     if a.action == "integration":
         return _emit(c.integration_record(_op(a), a.id, target=a.target,
-                                          commit=a.commit, actor=act))
+                                          commit=a.commit,
+                                          target_commit=a.target_commit,
+                                          actor=act))
+    if a.action == "target":
+        return _emit(c.target_record(_op(a), a.id, name=a.name,
+                                     commit=a.commit, actor=act))
     if a.action == "scope-check":
         return _emit(c.scope_check_record(_op(a), a.id, ok=not a.fail,
                                           paths=a.path, actor=act))
@@ -1322,8 +1327,16 @@ def build_parser():
     fv.set_defaults(fn=cmd_fact)
     fi = faa.add_parser("integration"); mut(fi); fi.add_argument("id")
     fi.add_argument("--target", required=True); fi.add_argument("--commit", required=True)
+    fi.add_argument("--target-commit", default="",
+                    help="integration-target commit the check was bound to")
     fi.add_argument("--by", default="cli"); fi.add_argument("--role", default="integrator")
     fi.set_defaults(fn=cmd_fact)
+    ftg = faa.add_parser("target"); mut(ftg); ftg.add_argument("id")
+    ftg.add_argument("--name", required=True, help="integration target branch")
+    ftg.add_argument("--commit", required=True,
+                     help="the target's current commit (recorded by Fleet)")
+    ftg.add_argument("--by", default="cli"); ftg.add_argument("--role", default="integrator")
+    ftg.set_defaults(fn=cmd_fact)
     fs = faa.add_parser("scope-check"); mut(fs); fs.add_argument("id")
     fs.add_argument("--fail", action="store_true"); fs.add_argument("--path", action="append")
     fs.add_argument("--by", default="cli"); fs.add_argument("--role", default="supervisor")

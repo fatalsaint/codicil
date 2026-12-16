@@ -168,6 +168,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "verdict.fact":       {"kind": True, "decision": True, "by": True,
                            "bound": True, "findings": False, "evidence": False},
     "integration.fact":   {"target": True, "commit": True, "by": True,
+                           "bound": False, "target_commit": False},
+    "target.fact":        {"name": True, "commit": True, "by": True,
                            "bound": False},
     "scope_check.fact":   {"result": True, "by": True, "bound": False,
                            "paths": False},

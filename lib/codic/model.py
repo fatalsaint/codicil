@@ -1273,9 +1273,10 @@ def apply(state: State, ev: Event) -> State:
         t.status = "done"
         t.updated_at, t.updated_seq = at, ev.seq
     elif ev.type in ("verdict.fact", "integration.fact", "scope_check.fact",
-                     "attestation.fact", "check.fact", "override.record"):
+                     "attestation.fact", "check.fact", "target.fact",
+                     "override.record"):
         short = {"verdict.fact": "verdict", "integration.fact": "integration",
-                 "scope_check.fact": "scope_check",
+                 "scope_check.fact": "scope_check", "target.fact": "target",
                  "attestation.fact": "attestation", "check.fact": "check",
                  "override.record": "override"}[ev.type]
         fid = f"{short}-{ev.seq:010d}"
