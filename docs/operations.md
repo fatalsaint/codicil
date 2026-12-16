@@ -53,4 +53,6 @@ Stop a foreground `codic run` with Ctrl-C. For a background runner, use `codic r
 
 Use `codic resources` to inspect the resource ledger. A drain suspends new reservations without preempting existing holders. A quarantined device needs verified recovery before you let new work use it. The [deployment guide](../deploy/README.md) covers hook verification, read-only queries, and what to do when admission state is unknown.
 
+`codic window status` lists execution-scoped windows: which ticket holds a resource, with which worker session and lease epoch, and since when. A window whose ticket stopped implementing, whose lease was superseded or quarantined, or whose hold passed `window_max_hold_secs` is force-closed by reconciliation and drained through the restore hooks, so a crashed agent never leaks the lane. To release a window yourself, use the ticket's current lease identity: `codic window close <ticket> --resource <name> --worker <worker> --epoch <epoch>`. A submission refused with "open resource window" means the agent still holds a device window; close it before submitting.
+
 For transition details, policy rules, and recovery cases, see the [operator reference](../codicil-v2/OPERATIONS.md), [configuration reference](configuration.md), and [technical specification](../codicil-v2/SPEC.md).

@@ -388,6 +388,17 @@ class Controller:
     def submit(self, op_id, tid, *, worker, lease_epoch, commit, evidence, actor) -> Outcome:
         def build(state: model.State):
             t = self._fence(state, tid, worker, lease_epoch)
+            # #267: an open execution-scoped window means the ticket's own
+            # workload is still running. Submitting past it would release the
+            # assignment under a live workload (release-hook race) and send a
+            # reviewer to judge evidence that is still being written.
+            open_wins = res_mod.ticket_open_window(state.resource_ledger, tid)
+            if open_wins:
+                raise Rejection(
+                    f"{tid} has an open resource window on "
+                    f"{', '.join(open_wins)}: finish the workload and close "
+                    "it (`codic window close <ticket> --resource ...`) "
+                    "before submitting")
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract")
             # A rejected revision cannot be re-reviewed: the verdict op id is
@@ -1152,6 +1163,85 @@ class Controller:
             return ({"resource": resource, "session": session, "deadline": deadline},
                     {"resource": resource, "phase": "draining", "session": session})
         return self._transact(op_id, "resource.verify", resource, actor, build)
+
+    # -- execution-scoped resource windows (#267/#268) --------------------
+
+    def window_open(self, op_id, tid, *, resource, worker, lease_epoch,
+                    actor) -> Outcome:
+        """Acquire a resource for one bounded workload inside an active
+        assignment (#267/#268). The lease fence authenticates the caller:
+        only the worker holding the ticket's CURRENT lease generation can
+        open a window for it, so a stale or fenced attempt cannot acquire.
+        Admission is the ordinary ledger check - drained, fenced, or full
+        resources refuse with the holder named; no maintainer step is
+        involved. The reservation is the same durable holder machinery the
+        claim-time model uses, so hooks, capacity, and reconciliation all
+        apply unchanged."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if not t.session:
+                raise Rejection(f"ticket {tid} has no worker session")
+            res_mod.entry(state.resource_ledger, resource)
+            if any(w.get("ticket") == str(tid)
+                   for w in res_mod.entry(state.resource_ledger,
+                                         resource)["windows"].values()):
+                raise Rejection(f"ticket {tid} already holds a window on "
+                                f"{resource}; close it before opening another")
+            closure = self.capacity.resource_closure([resource])
+            ok, why = res_mod.admit(self.capacity, state.resource_ledger,
+                                    closure)
+            if not ok:
+                raise Rejection(f"window on {resource} refused: {why}")
+            return ({"ticket": str(tid), "resource": resource,
+                     "session": t.session, "lease_epoch": int(lease_epoch),
+                     "closure": closure},
+                    {"ticket": str(tid), "resource": resource,
+                     "closure": closure})
+        return self._transact(op_id, "window.open", str(tid), actor, build)
+
+    def window_close(self, op_id, tid, *, resource, actor,
+                     lease_epoch=None, worker=None) -> Outcome:
+        """Release a window held by this ticket. With `lease_epoch` the call
+        is an agent call: only the live lease generation may close its own
+        window, so a fenced attempt cannot act on the lane. Without it the
+        call is reconciliation: the reconciler force-closes windows whose
+        owning session is gone or whose lease was superseded. Restoration
+        follows the ordinary release path: a resource that needs restoration
+        enters draining and frees only after verified restore + health."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            mine = [(s, w) for s, w in e["windows"].items()
+                    if w.get("ticket") == str(tid)]
+            if not mine:
+                raise Rejection(f"ticket {tid} has no open window on "
+                                f"{resource}")
+            if lease_epoch is not None:
+                t = self._need(state, tid)
+                if (t.status != "implementing"
+                        or t.lease_epoch != int(lease_epoch)):
+                    raise Rejection(
+                        f"stale lease: presented epoch {lease_epoch}, current "
+                        f"is {t.lease_epoch}; a superseded attempt cannot "
+                        "close a window")
+                if worker is not None and t.leased_to != worker:
+                    raise Rejection(
+                        f"ticket {tid} is leased to {t.leased_to!r}, not "
+                        f"{worker!r}; only the lease holder may close its "
+                        "window")
+                mine = [(s, w) for s, w in mine
+                        if w["epoch"] == int(lease_epoch)]
+                if not mine:
+                    raise Rejection(
+                        f"ticket {tid} has no window on {resource} for lease "
+                        f"epoch {lease_epoch}")
+            session, w = mine[0]
+            restore = self.capacity.resource_needs_restore(resource)
+            return ({"ticket": str(tid), "resource": resource,
+                     "session": session, "restore": bool(restore),
+                     "closure": list(w.get("closure", [resource]))},
+                    {"ticket": str(tid), "resource": resource,
+                     "restoring": bool(restore)})
+        return self._transact(op_id, "window.close", str(tid), actor, build)
 
     def resource_resume(self, op_id, resource, *, actor) -> Outcome:
         """Lift an admission suspension. A quarantined resource cannot be

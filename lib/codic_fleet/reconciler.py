@@ -579,6 +579,45 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             except Rejection:
                 pass
 
+    # 3b. force-close execution-scoped windows whose owning attempt is gone
+    #     (#267/#268). A window is durable journal state: it survives a runner
+    #     restart, and an agent that dies mid-window must not leak the lane.
+    #     A window is closed when its ticket is no longer implementing, when
+    #     the lease was superseded (epoch moved, re-dispatched under a new
+    #     session) or quarantined, or when the hold exceeded the configured
+    #     ceiling (a wedge guard, not an engineering budget). Close follows the
+    #     ordinary release path: restore-requiring resources drain and free
+    #     only after verified restoration, so a straggler workload cannot
+    #     hand a dirty device to the next holder.
+    st = c.state()
+    for name, e in list(st.resource_ledger.items()):
+        for sess, w in list((e.get("windows") or {}).items()):
+            tid = str(w.get("ticket") or "")
+            t = st.get(tid)
+            why = ""
+            if t is None or t.status != "implementing":
+                why = "ticket no longer implementing"
+            elif t.quarantined:
+                why = "attempt quarantined"
+            elif t.lease_epoch != int(w.get("epoch", -1)) or t.session != sess:
+                why = "lease superseded"
+            else:
+                ceiling = c.capacity.resource_window_max_hold(name)
+                opened = _parse(str(w.get("at") or "")) if w.get("at") else None
+                if ceiling and opened and \
+                        (now_dt - opened).total_seconds() > ceiling:
+                    why = f"hold exceeded {ceiling}s ceiling"
+            if not why:
+                continue
+            try:
+                out = c.window_close(f"win-force-{name}-{sess}-{now}", tid,
+                                     resource=name, actor=ACTOR)
+                if not out.deduped:
+                    report.setdefault("windows_force_closed", []).append(
+                        f"{name}:{sess}:{why}")
+            except Rejection:
+                pass
+
     # 4. reconcile resource hook phases against the supervisor's actual result
     #    and the independent recovery deadline. A hook that reported success
     #    advances the phase; a failure or an expired deadline quarantines the

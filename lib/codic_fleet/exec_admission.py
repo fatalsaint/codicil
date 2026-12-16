@@ -42,9 +42,13 @@ def admission(c):
         if bool(t.contract.get("requires_device")):
             # #210: the contract-level device obligation resolves to the
             # fleet's configured lane, so the exclusive resource serializes
-            # the attempt and the hooks wrap it.
+            # the attempt and the hooks wrap it. #268: a lane configured
+            # `window_scoped = true` is NOT claimed with the assignment -
+            # the worker acquires it per workload via `codic-fleet window
+            # open/close`, so local engineering proceeds while another
+            # ticket holds the device.
             dev = cap.device_resource
-            if dev and dev not in res:
+            if dev and dev not in res and not cap.resource_window_scoped(dev):
                 res.append(dev)
         sel_model = model_id
         usage = usage_from(state) if cap.enabled else None

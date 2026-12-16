@@ -482,9 +482,100 @@ def cmd_resources(f: Codic, a) -> int:
             "sup": e.get("sup"),
             "deadline": e.get("deadline", ""),
             "reason": e.get("reason", ""),
+            "windows": e.get("windows", {}),
         }
     print(json.dumps(out, sort_keys=True))
     return 0
+
+
+# -- execution-scoped resource windows (#267/#268) --------------------------
+
+
+def cmd_window(f: Codic, a) -> int:
+    """Execution-scoped acquisition: an agent takes a resource for one
+    bounded workload instead of for the whole assignment. The lease fence
+    authenticates every call; waiting for a busy resource is a bounded
+    blocking poll, never a busy loop."""
+    import time as _time
+    c = _controller(f)
+    if a.action == "status":
+        state = c.state()
+        wins = []
+        for name, e in sorted(state.resource_ledger.items()):
+            for sess, w in (e.get("windows") or {}).items():
+                if a.ticket and w.get("ticket") != a.ticket:
+                    continue
+                wins.append({"resource": name, "ticket": w.get("ticket"),
+                             "session": sess, "epoch": w.get("epoch"),
+                             "opened_at": w.get("at", "")})
+        print(json.dumps({"windows": wins}, sort_keys=True))
+        return 0
+    if a.action == "open":
+        op = _op(a)
+        deadline = _time.monotonic() + max(0, a.wait)
+        while True:
+            try:
+                out = c.window_open(op, a.ticket, resource=a.resource,
+                                    worker=a.worker, lease_epoch=a.epoch,
+                                    actor={"role": a.role, "id": a.worker})
+                print(json.dumps({"ok": True, "op": "committed",
+                                  "seq": out.seq, **out.result},
+                                 sort_keys=True), flush=True)
+                break
+            except Rejection as e:
+                msg = str(e)
+                if "already holds a window" in msg:
+                    # an agent re-running open after a crash resumes the
+                    # wait on its existing window instead of failing
+                    break
+                if "refused:" in msg and _time.monotonic() < deadline:
+                    _time.sleep(a.interval)     # busy: bounded poll, not a spin
+                    continue
+                print(json.dumps({"ok": False, "reason": msg},
+                                 sort_keys=True))
+                return 1
+        # the reservation is durable; the runner now brings the lane up
+        # (pre-exec hooks). Wait for ready so the workload starts on a
+        # prepared device, not alongside a still-running hook.
+        if a.wait == 0:
+            e = c.state().resource_ledger.get(a.resource, {})
+            print(json.dumps({"ok": True, "resource": a.resource,
+                              "phase": e.get("phase", "")}, sort_keys=True))
+            return 0
+        while True:
+            e = c.state().resource_ledger.get(a.resource, {})
+            phase = e.get("phase", "")
+            if phase == "ready":
+                print(json.dumps({"ok": True, "resource": a.resource,
+                                  "phase": "ready"}, sort_keys=True))
+                return 0
+            if phase in ("quarantined", "draining"):
+                print(json.dumps({"ok": False, "resource": a.resource,
+                                  "phase": phase,
+                                  "reason": e.get("reason", "")},
+                                 sort_keys=True))
+                return 1
+            if _time.monotonic() >= deadline:
+                print(json.dumps({
+                    "ok": False, "resource": a.resource, "phase": phase,
+                    "reason": f"window reserved but lane not ready within "
+                              f"{a.wait}s; keep waiting with 'codic window "
+                              f"status', or release with 'codic window "
+                              f"close {a.ticket} --resource {a.resource} "
+                              f"--worker {a.worker} --epoch {a.epoch}'"},
+                    sort_keys=True))
+                return 1
+            _time.sleep(a.interval)
+    if a.action == "close":
+        try:
+            out = c.window_close(_op(a), a.ticket, resource=a.resource,
+                                 lease_epoch=a.epoch, worker=a.worker,
+                                 actor={"role": a.role, "id": a.worker})
+        except Rejection as e:
+            print(json.dumps({"ok": False, "reason": str(e)}, sort_keys=True))
+            return 1
+        return _emit(out)
+    return 2
 
 
 # -- #248: authenticated handoff + authoritative read-only queries ---------
@@ -1130,6 +1221,29 @@ def build_parser():
     sb.add_argument("--role", default="implementer")
     sb.set_defaults(fn=cmd_submit)
 
+
+    wn = sub.add_parser("window")
+    wa = wn.add_subparsers(dest="action", required=True)
+    wo = wa.add_parser("open"); mut(wo)
+    wo.add_argument("ticket"); wo.add_argument("--resource", required=True)
+    wo.add_argument("--worker", required=True)
+    wo.add_argument("--epoch", type=int, required=True)
+    wo.add_argument("--role", default="implementer")
+    wo.add_argument("--wait", type=int, default=3600,
+                    help="seconds to wait for the lane to become ready; "
+                         "0 returns as soon as the reservation is made")
+    wo.add_argument("--interval", type=float, default=2.0,
+                    help="poll interval while waiting")
+    wo.set_defaults(fn=cmd_window)
+    wc = wa.add_parser("close"); mut(wc)
+    wc.add_argument("ticket"); wc.add_argument("--resource", required=True)
+    wc.add_argument("--worker", required=True)
+    wc.add_argument("--epoch", type=int, required=True)
+    wc.add_argument("--role", default="implementer")
+    wc.set_defaults(fn=cmd_window)
+    ws = wa.add_parser("status"); mut(ws)
+    ws.add_argument("ticket", nargs="?", default="")
+    ws.set_defaults(fn=cmd_window)
 
     af = sub.add_parser("attempt-fail"); mut(af)
     af.add_argument("id"); af.add_argument("--worker", required=True)

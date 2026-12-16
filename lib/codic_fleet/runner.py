@@ -3005,9 +3005,9 @@ sys.exit(0 if ok else 1)
                     # the deadline window: two holders acquiring the same
                     # resource in the same minute deduped against each
                     # other and the second never acquired.
-                    c.resource_acquire(f"racq-{name}-{window}-{deadline}",
-                                       name, session=window, deadline=deadline,
-                                       actor=RES)
+                    c.resource_acquire(
+                        f"racq-{name}-{window}-{deadline}-{int(e.get('gen', 0))}",
+                        name, session=window, deadline=deadline, actor=RES)
                     # #248: the window's hooks AND workload run with a
                     # signed handoff for the owning ticket - epoch and
                     # quarantine re-read NOW, after the acquire, so no
@@ -3038,8 +3038,12 @@ sys.exit(0 if ok else 1)
             try:
                 # #210: holder-scoped op id (see window branch above);
                 # the deadline keeps a retry after resource_busy fresh.
-                c.resource_acquire(f"racq-{name}-{sess}-{deadline}", name,
-                                   session=sup, deadline=deadline, actor=RES)
+                # gen-scoped: execution-scoped windows re-acquire the same
+                # resource repeatedly, and a same-minute retry must not
+                # dedup against the previous round's acquire.
+                c.resource_acquire(
+                    f"racq-{name}-{sess}-{deadline}-{int(e.get('gen', 0))}",
+                    name, session=sup, deadline=deadline, actor=RES)
                 # #248: pre-exec hooks run with a signed handoff naming the
                 # holder ticket, its current lease epoch, and the live
                 # quarantine/drain state - re-read AFTER the acquire, so

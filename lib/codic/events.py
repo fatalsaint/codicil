@@ -127,6 +127,12 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "resource.drain":     {"resource": True, "by": False, "auto": False,
                            "reason": False},
     "resource.resume":    {"resource": True},
+    # execution-scoped windows (#267/#268): a bounded workload hold bound to
+    # one lease generation; closure follows the ordinary release path.
+    "window.open":        {"ticket": True, "resource": True, "session": True,
+                           "lease_epoch": True, "closure": True},
+    "window.close":       {"ticket": True, "resource": True, "session": True,
+                           "restore": False, "closure": False},
     "law.apply":        {"law_rev": True, "digest": True, "laws": False},
     "fleet.control":    {"admission": True},
     "plan.apply":       {"adds": True, "amends": True},

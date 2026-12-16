@@ -74,6 +74,65 @@ journal-backed; validation windows drain, execute, restore and verify.
 | `hooks.restore` | list of commands | `[]` | Run after the workload (also on failure, timeout, cancel). |
 | `hooks.health` | list of commands | `[]` | Verified after restore; unverifiable restoration quarantines the resource. |
 | `recovery_deadline_secs` | int | `300` | Deadline for restoration before fencing. |
+| `window_scoped` | bool | `false` | A `requires_device` claim does not reserve this resource for the whole assignment; the worker acquires it per workload with `codic window`. See [Execution-scoped resource windows](#execution-scoped-resource-windows). |
+| `window_wait_timeout_secs` | int | `3600` | Default bound a `codic window open` waits for the lane to become ready. |
+| `window_max_hold_secs` | int | `0` | Ceiling on one window hold; `0` means unlimited. A hold past the ceiling is force-closed and drained by reconciliation. This is a wedge guard, not an engineering budget. |
+
+##### Execution-scoped resource windows
+
+Two acquisition models coexist. Assignment-scoped (the default, `window_scoped = false`)
+reserves the resource with the claim and holds it until the ticket leaves
+`implementing`: correct for a worker that needs the device for its whole
+assignment, and it serializes every device-flagged ticket when the resource is
+exclusive.
+
+Execution-scoped acquisition (`window_scoped = true`) is for concurrent
+engineering on a scarce exclusive device: agents claim and do investigation,
+implementation and CPU-side testing without the device, then take it for one
+bounded workload at a time. Only the lane's exclusivity serializes the actual
+device work.
+
+```toml
+[harness]
+device_resource = "gpu0"
+
+[resources.gpu0]
+exclusive = true
+window_scoped = true
+recovery_deadline_secs = 300
+```
+
+The worker acquires and releases with its own lease identity, so the fence
+authenticates every call. A superseded attempt can neither acquire the lane nor
+release the current holder's window.
+
+```bash
+codic window open T42 --resource gpu0 --worker "$CODIC_WORKER" \
+      --epoch "$CODIC_EPOCH" --wait 3600     # blocks until the lane is ready
+codic window status T42                      # what this ticket holds and since when
+# ... run the device workload ...
+codic window close T42 --resource gpu0 --worker "$CODIC_WORKER" --epoch "$CODIC_EPOCH"
+```
+
+`open` waits (bounded by `--wait`, default 3600s, or `window_wait_timeout_secs`)
+for another holder to release and for the pre-exec hooks to finish, then returns
+with the lane `ready`. `--wait 0` reserves and returns immediately. A ticket may
+hold at most one window per resource and may open and close it as often as its
+assignment needs.
+
+Submission is refused while a window is open: the workload is still running, so
+its evidence is incomplete and releasing the assignment would race the restore
+hooks. Close the window first.
+
+Restoration follows the ordinary release path: a resource with `restore` or
+`health` hooks drains and frees only after verified restoration, so the next
+holder never gets a dirty device. Failed restoration quarantines the resource
+and the runner re-verifies it on a bounded backoff.
+
+Reconciliation owns the durable cleanup, so a window never leaks the lane. It
+force-closes a window whose ticket stopped implementing, whose lease was
+superseded or quarantined, or whose hold passed `window_max_hold_secs`. A runner
+restart does not disturb a live window: the reservation is journal state.
 
 ##### Hook inputs and the authenticated handoff
 

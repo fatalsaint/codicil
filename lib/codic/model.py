@@ -1157,6 +1157,34 @@ def apply(state: State, ev: Event) -> State:
         e["deadline"] = p["deadline"]
         e["reason"] = ""
         e["verify"] = True
+    elif ev.type == "window.open":
+        # #267/#268: execution-scoped acquisition. The reservation reuses the
+        # ordinary holder machinery (capacity, fencing, hooks all apply); the
+        # windows map additionally binds the hold to one lease generation so
+        # a stale attempt can be identified and fenced.
+        for name in p["closure"]:
+            resources.entry(state.resource_ledger, name)
+        resources.reserve(state.resource_ledger, p["closure"],
+                          p["session"], p["ticket"])
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["windows"][p["session"]] = {"ticket": str(p["ticket"]),
+                                      "epoch": int(p["lease_epoch"]),
+                                      "at": at, "closure": list(p["closure"])}
+    elif ev.type == "window.close":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e.get("windows", {}).pop(p["session"], None)
+        for name in p.get("closure", [p["resource"]]):
+            en = resources.entry(state.resource_ledger, name)
+            en["holders"].pop(p["session"], None)
+            if not en["holders"] and en["phase"] != resources.QUARANTINED:
+                if p.get("restore"):
+                    en["phase"] = resources.DRAINING
+                    en["sup"] = None
+                    en["deadline"] = ""
+                else:
+                    en["phase"] = resources.FREE
+                    en["sup"] = None
+                    en["deadline"] = ""
     elif ev.type == "resource.drain":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["drained"] = True

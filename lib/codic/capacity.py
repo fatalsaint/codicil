@@ -453,6 +453,25 @@ class Capacity:
     def resource_recovery_deadline(self, name: str) -> int:
         return int(self.resources.get(name, {}).get("recovery_deadline_secs", 300))
 
+    def resource_window_scoped(self, name: str) -> bool:
+        """#268: when true, a requires-device claim does NOT reserve this
+        resource for the whole assignment; the worker acquires it per
+        workload with `codic-fleet window open/close`. Default false keeps
+        the #210 claim-time semantics for existing projects."""
+        return bool(self.resources.get(name, {}).get("window_scoped", False))
+
+    def resource_window_wait_timeout(self, name: str) -> int:
+        """Default bound for a blocking `window open` wait, in seconds."""
+        return int(self.resources.get(name, {}).get(
+            "window_wait_timeout_secs", 3600))
+
+    def resource_window_max_hold(self, name: str) -> int:
+        """Optional ceiling on a single window hold, in seconds; 0 (default)
+        means unlimited. A hold past the ceiling is force-closed and drained
+        by reconciliation - a wedge guard, not an engineering budget."""
+        return int(self.resources.get(name, {}).get(
+            "window_max_hold_secs", 0))
+
     def resource_closure(self, names: list[str]) -> list[str]:
         """Transitive dependency closure of the requested resources, deps
         first, deduped. Reserving a resource reserves what it depends on."""

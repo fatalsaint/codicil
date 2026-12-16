@@ -39,9 +39,29 @@ def entry(ledger: dict, name: str) -> dict:
         e = {"phase": FREE, "holders": {}, "drained": False,
              "sup": None, "deadline": "", "reason": "",
              "drain_by": "", "drain_auto": False, "drain_reason": "",
-             "verify": False}
+             "verify": False, "windows": {}}
         ledger[name] = e
+    # execution-scoped windows (#267/#268): {session: {ticket, epoch, at}}
+    # records the live attempts holding this resource for a bounded workload
+    # instead of a whole assignment. Old journals replay without the key.
+    e.setdefault("windows", {})
     return e
+
+
+def open_windows(ledger: dict) -> list[tuple[str, str, dict]]:
+    """Every live execution-scoped window as (resource, session, record)."""
+    out = []
+    for name, e in ledger.items():
+        for session, w in (e or {}).get("windows", {}).items():
+            out.append((name, session, w))
+    return out
+
+
+def ticket_open_window(ledger: dict, ticket) -> list[str]:
+    """Resources this ticket currently holds through an open window."""
+    return sorted({name for name, e in ledger.items()
+                   for w in (e or {}).get("windows", {}).values()
+                   if w.get("ticket") == str(ticket)})
 
 
 def in_use(ledger: dict, name: str) -> int:
