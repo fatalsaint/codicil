@@ -1,0 +1,88 @@
+# Ninox policy pack — capacity + Fleet-side gates.
+#
+# The Fleet half of the reproduction: model families, review pairings,
+# independence, qualification, monetary guardrails, device windows, and
+# protected scope. Core never reads the family/pairing semantics; the Fleet
+# stage_policy hook enforces them at verdict-record time (exec_admission).
+# Family names are generic (impl / review) — no Ninox vocabulary.
+
+[pool]
+global = 8
+
+[providers.impl]
+available = true
+quota = "available"
+
+[providers.review]
+available = true
+quota = "available"
+
+# implementation family
+[models.impl_a]
+family = "impl"
+provider = "impl"
+cost = "free"
+agent_model = "impl_a"
+agent = "omp"
+
+# review family: strictly separate from the implementation family, so a
+# reviewer/approver can never share a family with the code it blesses
+[models.rev_a]
+family = "review"
+provider = "review"
+cost = "free"
+agent_model = "rev_a"
+agent = "omp"
+
+[models.rev_b]
+family = "review"
+provider = "review"
+cost = "free"
+agent_model = "rev_b"
+agent = "omp"
+
+[roles.implementer]
+models = ["impl_a"]
+
+[roles.reviewer]
+models = ["rev_a", "rev_b"]
+independent_of = ["implementer"]
+
+[roles.approver]
+models = ["rev_a", "rev_b"]
+independent_of = ["implementer"]
+
+# the architect qualifies contracts (claim gate) and scopes tickets
+[roles.architect]
+models = ["rev_a"]
+
+[policy]
+strict_family_separation = true
+
+[integration]
+branch = "main"
+
+[qualification]
+required = true
+
+# monetary guardrail: metered spend is refused by default in the pack (the
+# reproduction is spend-neutral); a real deployment opens caps as in the live
+# policy.toml [budget].
+[budget]
+metered = "deny"
+
+[scope]
+protected = ["policy.toml", "capacity.toml", "objectives.toml", "SPEC.md",
+             ".codic/**"]
+
+[harness]
+backend = "mock"
+lease_ttl_secs = 3600
+
+[coding_agent]
+default = "omp"
+
+[coding_agents.omp]
+launch = "omp"
+model_flag = "--model"
+herdr_kind = "omp"

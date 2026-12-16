@@ -1,0 +1,61 @@
+# Ninox policy pack — today's hardcoded pipeline expressed as declarations.
+#
+# This is the migration-validation 6.9 target: every engineering gate the V2
+# kernel enforces in code is reproduced here as a data declaration, so a V3
+# project gets identical observable accept/refuse behavior with no Ninox
+# vocabulary in Core. Load into a project's .codic/policy.toml.
+#
+# Model-family independence (impl family may not review/approve its own work)
+# is NOT declared here: Core is model-agnostic (ADR 0001 A.1). It is a Fleet
+# behavior configured in capacity.toml ([roles.*].independent_of +
+# [policy].strict_family_separation) and enforced by the Fleet stage_policy
+# hook at verdict-record time. Actor-identity independence (separation of
+# duty: the reviewer/approver is not the implementer) IS declared below via
+# independent = true.
+
+[preconditions]
+mode = "declared"
+
+# --- claim gate -----------------------------------------------------------
+# Only a contract that has been qualified (or declared self-sufficient by the
+# architect) may move into implementation. Bound to the CURRENT contract
+# digest: an amendment re-opens the gate.
+[[preconditions.rule]]
+transition = "claim"
+predicate = "qualification_recorded"
+outcomes = ["qualified", "self_sufficient"]
+bound = "current_contract"
+
+# --- done gate (implementation class) -------------------------------------
+# An independent reviewer accepted the CURRENT revision+evidence. Bound to
+# the current evidence pair: this is today's #252 evidence-rebased
+# resubmission behavior — fresh evidence on the same commit invalidates the
+# prior review and demands a re-review.
+[[preconditions.rule]]
+transition = "done"
+predicate = "verdict_recorded"
+kind = "review"
+decision = "accept"
+bound = "current_evidence_pair"
+independent = true
+
+# An independent approver accepted the current revision.
+[[preconditions.rule]]
+transition = "done"
+predicate = "verdict_recorded"
+kind = "approval"
+decision = "accept"
+bound = "current_revision"
+independent = true
+
+# The changed-path scope check passed on the current revision.
+[[preconditions.rule]]
+transition = "done"
+predicate = "scope_check_passed"
+bound = "current_revision"
+
+# The work is integrated to main.
+[[preconditions.rule]]
+transition = "done"
+predicate = "integration_recorded"
+target = "main"
