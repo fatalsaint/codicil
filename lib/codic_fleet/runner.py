@@ -321,6 +321,13 @@ class Runner:
         self.cwd = cwd or str(c.f.root)
         self.max_workers = max_workers   # fallback global when no capacity file
         self.bin = bin_path or str(Path(__file__).resolve().parents[2] / "bin" / "codic")
+        # The runner's OWN invocations of Fleet verbs (worker, evidence) go
+        # through the Fleet surface, not the composed operator binary, so the
+        # surface split is real and not nominal. CODIC_BIN for agents stays
+        # the composed `codic` (agents call Core and Fleet verbs in one
+        # binary); codic-fleet is used only where it exists.
+        _fb = Path(self.bin).with_name("codic-fleet")
+        self.fleet_bin = str(_fb) if _fb.exists() else self.bin
         self.merge = merge_backend or MockMergeBackend(c.f.sessions_dir / "refs")
         self.sup = supervisor or Supervisor(c.f.state / "supervisors")
         # #179: (rev, head) -> changed paths; a pair of shas is immutable,
@@ -777,7 +784,7 @@ sys.exit(0 if ok else 1)
                 "CODIC_GATE_FOR": env.get("gate_for", ""),
                 "CODIC_SPEC": spec_path, "CODIC_COMMIT": env.get("commit", "")},
             model=model)
-        cmd = [sys.executable, self.bin, "worker"]
+        cmd = [sys.executable, self.fleet_bin, "worker"]
         self.intents.record(f"launch-{t.id}-{attempt}", kind="acceptance",
                             ticket=t.id, session=agent, cmd=cmd,
                             cwd=str(env.get("clone") or ""), env=env2,
@@ -1217,7 +1224,7 @@ sys.exit(0 if ok else 1)
             env = self._env(t.id, ticket_extra={"CODIC_EPOCH": str(out.result["lease_epoch"]),
                                                 "CODIC_WORKER": f"w-{slug}"},
                             model=out.result.get("model"))
-            cmd = [sys.executable, self.bin, "worker"]
+            cmd = [sys.executable, self.fleet_bin, "worker"]
             self.intents.record(f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
                                 session=session, cmd=cmd, cwd=self.cwd, env=env,
                                 lease_epoch=out.result["lease_epoch"])

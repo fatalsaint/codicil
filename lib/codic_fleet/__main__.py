@@ -1,14 +1,13 @@
-"""python -m codic_fleet - Fleet-side entry point.
+"""python -m codic_fleet - the Fleet (execution plane) entry point.
 
-Temporary seam: until Phase 5 splits the operator surface, this composes the
-same CLI as `codic` (Core parser + Fleet verbs via the shim). Removal phase:
-Phase 5, when `codic-fleet` carries only execution verbs.
-"""
+Builds the standalone `codic-fleet` surface: its own parser carrying only
+execution verbs. It composes nothing from the Core parser
+(docs/design/core-fleet-interface.md)."""
 from __future__ import annotations
 
 import sys
 
-from codicil_cli import main
+from .cli import main
 
 
 if __name__ == "__main__":

@@ -159,6 +159,45 @@ def register(sub, mut):
     dc.add_argument("--lease-ttl", type=int, default=3600); dc.set_defaults(fn=cmd_doctor)
 
 
+def build_parser():
+    """Standalone `codic-fleet` parser: the execution plane's own surface.
+
+    It builds its OWN argparse root and registers only Fleet verbs; it
+    composes nothing from the Core parser (core-fleet-interface.md: the
+    `codic-fleet` console script carries only execution verbs). Core
+    helpers it reuses (_codic, _emit, _op) are plain functions, not the
+    Core parser, so the one-directional dependency holds: Fleet imports
+    Core, never the reverse."""
+    import argparse
+    p = argparse.ArgumentParser(
+        prog="codic-fleet", description="Codicil execution plane (Fleet)")
+    p.add_argument("--codic", default=".codic", help="path to the .codic root")
+    p.add_argument("--version", action="version", version=__version__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def mut(sp):
+        sp.add_argument("--op-id", dest="op_id", default="",
+                        help="stable intent id; reuse to retry, omit for a "
+                             "new execution")
+        sp.add_argument("--token", default="",
+                        help="launch-issued actor identity token")
+
+    register(sub, mut)
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    f = _codic(args)
+    try:
+        return args.fn(f, args)
+    except Rejection as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 1
+    except JournalError as e:
+        print(f"journal error: {e}", file=sys.stderr)
+        return 1
+
 
 
 def cmd_evidence(f: Codic, a) -> int:
