@@ -1,6 +1,6 @@
 # Design: context reconstruction and budget specification (Phase 1)
 
-Status: design deliverable for architectural review. No implementation.
+Status: design deliverable, implemented on `phase5-policy-lifecycle` (validation green; see `docs/validation/PRE-CUTOVER-ACCEPTANCE.md`).
 Depends on: `knowledge-model.md`, `policy-authority.md`.
 
 ## 1. Purpose

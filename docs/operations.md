@@ -2,6 +2,13 @@
 
 Run these commands from the managed Git repository. If your state lives elsewhere, put `--codic /path/to/state-root` before the subcommand. Use `codic --help` for the full command list and `codic <command> --help` for arguments.
 
+Codicil ships two command surfaces. `codic` carries the Core durable-record
+verbs (claim, submit, verdict, fact, knowledge, ...) and, for operators and
+agents, also composes the Fleet verbs so one binary does everything.
+`codic-fleet` carries only the Fleet execution verbs (run, worker, launch,
+status, doctor, reconcile, ...). Day-to-day you use `codic`; the runner drives
+itself through `codic-fleet`.
+
 ## See what's happening
 
 | Command | What it tells you |
@@ -20,6 +27,23 @@ Run these commands from the managed Git repository. If your state lives elsewher
 Start with `codic blockers` and `codic ticket show <id>`. A missing submission means the agent didn't complete the submission protocol; it's different from a reviewer rejecting the implementation. If review or integration fails, read the recorded evidence before requeueing the ticket. An integration conflict can leave the implementation approved while Codicil asks for a focused resolution.
 
 Use the CLI to change state rather than editing the board. The board and ticket views are rebuilt from `.codic/state/events/`. Keep the journal, including `.highwater`, with your backups. Don't delete individual events or run Git cleanup inside `.codic/state/`. If `codic doctor` reports a journal gap, stop and recover from a complete backup before dispatching more work.
+
+## Recording facts and clearing repair state
+
+In declared mode the gates read recorded facts. Use `codic fact verdict`,
+`codic fact integration`, `codic fact scope-check`, `codic fact attestation`,
+and `codic fact check` to record them, and `codic ticket qualify` for the
+claim gate. A fact is bound to the revision, contract, or evidence pair in
+force when it was recorded; if the ticket moves, the old fact stops counting
+and you record a fresh one. To keep integration facts honest about a moving
+target branch, record the target's current commit with
+`codic fact target <id> --name main --commit <sha>`; integration facts bound to
+a superseded target are then refused.
+
+Repeated failures build a repair chain. When you have fixed the underlying
+cause and want a fresh attempt budget, clear it with
+`codic attempts clear <id>` (a durable op; pass `--op-id` to make it
+idempotent).
 
 ## Stop and restart
 

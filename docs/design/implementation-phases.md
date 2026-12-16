@@ -1,8 +1,11 @@
 # Design: phased implementation proposal with behavioral acceptance criteria
 
 Status: design deliverable, renumbered per ADR 0001 Amendment A.6. Phase 3 is
-the first implementation phase. Implementation of Phase 3 is authorized;
-later phases are not.
+the first implementation phase. Phases 3-8 are implemented on
+`phase5-policy-lifecycle` (validation green; see
+`docs/validation/PRE-CUTOVER-ACCEPTANCE.md`); the phase scopes below remain the
+authoritative record of what each phase covers. Live-state migration is not
+authorized.
 Depends on: ADR 0001 and all documents under `docs/design/`.
 Acceptance criteria are behavioral. No line counts or test counts are criteria.
 

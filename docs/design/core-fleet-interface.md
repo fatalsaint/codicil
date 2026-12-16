@@ -1,6 +1,6 @@
 # Design: Core/Fleet public interface and dependency contract (Phase 2)
 
-Status: design deliverable for architectural review. No implementation.
+Status: design deliverable, implemented on `phase5-policy-lifecycle` (validation green; see `docs/validation/PRE-CUTOVER-ACCEPTANCE.md`).
 Depends on: ADR 0001 (invariants I1, I2, I10). Companions: `policy-authority.md`,
 `knowledge-model.md`.
 

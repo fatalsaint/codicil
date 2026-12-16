@@ -245,6 +245,82 @@ instance; actual cost is recorded from the harness, never from agent output.
 | `on_exhaustion` | `stop` \| `quarantine` \| `refuse` | `stop` | End the agent and fence the attempt; additionally hold the ticket for a maintainer; or only refuse the next admission. |
 | `allow_unknown` | bool | `false` | Admit when no cost reader exists for the agent kind. Unreadable cost otherwise fails closed. |
 
+## Preconditions and policy packs
+
+`codic init` writes `[preconditions] mode = "declared"`. In declared mode a
+ticket's gates are whatever `[[preconditions.rule]]` entries you declare. With
+no rules a ticket moves `proposed -> active -> done` with no qualification,
+review, approval, integration, or scope requirement. That is the generic
+default; it is not a missing configuration.
+
+To reproduce the V2 pipeline (qualification on claim, independent review and
+approval, a passed scope check, and integration to the target branch) either
+set `mode = "v2-compat"` (the compatibility profile, not the default) or copy
+a policy pack: `packs/ninox/policy.toml` and `packs/ninox/capacity.toml`
+declare exactly those gates as rules. A pack is data, not code; nothing in the
+kernel changes.
+
+Each rule names a `transition` and a `predicate` plus typed args. Rules on the
+same transition are a conjunction (all must hold); there is no `or`/`not`.
+Unknown predicates or args are rejected at policy load, not at evaluation.
+
+`transition` is one of: `claim`, `submit`, `review`, `approve`, `done`.
+
+`bound` selects how tightly a recorded fact must match the ticket's current
+state to count:
+
+| `bound` | A fact counts only when it matches |
+|---|---|
+| `current_revision` | the ticket's current commit |
+| `current_contract` | the current contract digest (an amendment re-opens the gate) |
+| `current_evidence_pair` | the current commit and evidence digest pair (fresh evidence re-reviews) |
+| `any` | the fact exists at all (rare; for facts like "a decision was made") |
+
+The predicate allowlist:
+
+| Predicate | Args | Demands |
+|---|---|---|
+| `verdict_recorded` | `kind`, `decision`, `bound`, `independent?` | a verdict fact of `kind`/`decision`, bound per `bound`; `independent = true` requires the recorder's identity to differ from the implementer's (separation of duty) |
+| `attestation_recorded` | `attestation_kind`, `subject`, `bound` | an authorized, correctly bound attestation fact; this is how externally verified properties (for example model-family independence, produced by Fleet) enter Core |
+| `qualification_recorded` | `outcomes` (list), `bound` | a qualification fact with one of `outcomes` |
+| `integration_recorded` | `target` | an integration fact for `target`; facts bound to a superseded target commit are refused |
+| `check_passed` | `name`, `bound` | a recorded check named `name` = pass |
+| `scope_check_passed` | `bound` | a passed changed-path scope check |
+| `evidence_bound` | `digest` | evidence containing `digest` |
+| `no_open_question` | `blocking_only?` | no open knowledge question |
+| `checkpoint_present` | `within_attempt?` | a checkpoint exists |
+
+Example: require an independent review and an approval before a ticket can
+complete, both bound to the current revision:
+
+```toml
+[preconditions]
+mode = "declared"
+
+[[preconditions.rule]]
+transition = "done"
+predicate = "verdict_recorded"
+kind = "review"
+decision = "accept"
+bound = "current_revision"
+independent = true
+
+[[preconditions.rule]]
+transition = "done"
+predicate = "verdict_recorded"
+kind = "approval"
+decision = "accept"
+bound = "current_revision"
+independent = true
+```
+
+Facts are recorded with `codic fact verdict`, `codic fact integration`,
+`codic fact scope-check`, `codic fact attestation`, `codic fact check`, and
+`codic ticket qualify`. A fact pins the binding tuple at record time;
+eligibility is computed at evaluation, so a stale-bound fact stays in the
+journal but stops counting, and a refusal names how many facts it refused as
+stale-bound. See [revision binding](design/revision-binding.md).
+
 ## `objectives.toml`
 
 ```toml
