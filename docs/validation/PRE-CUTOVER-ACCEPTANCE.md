@@ -68,7 +68,17 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC3 (current)
+### 5.0 RC4 (current)
+
+Version `3.0.0rc4`, tag `v3.0.0rc4` (annotated), source
+`9341a109b6bf232a4cd5d6f0e38f5fbdac51c638`. Carries on top of `v3.0.0rc3`:
+the window-protocol guidance injected into device-obligated implementer
+prompts plus the resource-agnostic wording scrub (`8b0f916`), procedural
+amendments (#269, `3625fc0`, `40c0e55`), and acceptance bookkeeping
+(`161de10`). Regression 97/97 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc4.md`.
+
+### 5.1 RC3 (historical)
 
 Version `3.0.0rc3`, tag `v3.0.0rc3` (annotated), source
 `cfe781a9de1bd55e2909e21c8389d993ab9464db`. Carries the four field-activation
@@ -78,12 +88,7 @@ at the tagged tree; artifact checksums, generic operational validation
 evidence, upgrade/compatibility/rollback procedures:
 `RELEASE-v3.0.0rc3.md`.
 
-Post-RC3 work on the branch (rides the next cut, does not move the tag):
-`8b0f916` - window-protocol guidance injected into device-obligated
-implementer prompts, plus the resource-agnostic wording scrub; `3625fc0` -
-procedural amendments (#269). Suite 97/97 at `3625fc0`.
-
-### 5.1 RC2 (historical)
+### 5.2 RC2 (historical)
 
 - Version `3.0.0rc2`, release identity: tag `v3.0.0rc2` (annotated), source
   revision `1c6b70451cd499a1d6301f1a155c8617da56b646` on
@@ -126,7 +131,7 @@ procedural amendments (#269). Suite 97/97 at `3625fc0`.
   commit) postdates the tag and rides the next cut; it does not change the
   RC2 artifacts above.
 
-### 5.2 RC1 (historical)
+### 5.3 RC1 (historical)
 
 Superseded by RC2. Original evidence retained:
 
@@ -138,7 +143,7 @@ Superseded by RC2. Original evidence retained:
 - Built with setuptools 84.2.1 / wheel 0.48.0, Python 3.14.10. Both console
   scripts (`codic`, `codic-fleet`) install and run from the wheel.
 
-### 5.3 Post-RC2 field work (released in RC3)
+### 5.4 Post-RC2 field work (released in RC3)
 
 Two commits postdated `v3.0.0rc2` and are now carried by `v3.0.0rc3`:
 
