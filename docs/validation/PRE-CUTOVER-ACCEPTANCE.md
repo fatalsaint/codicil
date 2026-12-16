@@ -68,7 +68,17 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.1 RC2 (current)
+### 5.0 RC3 (current)
+
+Version `3.0.0rc3`, tag `v3.0.0rc3` (annotated), source
+`cfe781a9de1bd55e2909e21c8389d993ab9464db`. Carries the four field-activation
+defect corrections (#263-#266, `bb802b5`) and the execution-scoped
+resource-window capability (#267/#268, ADR 0002, `4c9ee59`). Regression 96/96
+at the tagged tree; artifact checksums, generic operational validation
+evidence, upgrade/compatibility/rollback procedures:
+`RELEASE-v3.0.0rc3.md`.
+
+### 5.1 RC2 (historical)
 
 - Version `3.0.0rc2`, release identity: tag `v3.0.0rc2` (annotated), source
   revision `1c6b70451cd499a1d6301f1a155c8617da56b646` on
@@ -123,9 +133,9 @@ Superseded by RC2. Original evidence retained:
 - Built with setuptools 84.2.1 / wheel 0.48.0, Python 3.14.10. Both console
   scripts (`codic`, `codic-fleet`) install and run from the wheel.
 
-### 5.3 Post-RC2 field work (rides the next cut)
+### 5.3 Post-RC2 field work (released in RC3)
 
-Two commits postdate `v3.0.0rc2` and carry no tag:
+Two commits postdated `v3.0.0rc2` and are now carried by `v3.0.0rc3`:
 
 - `bb802b5` - field-activation hardening for #263 (server-side session abort
   hook + `codic-fleet abort`), #264 (review-context diff elision), #265
