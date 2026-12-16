@@ -249,6 +249,21 @@ def t_role_skill_pack_selection(tmp):
         assert "Derived from" in p.read_text(), f"{role} missing provenance"
 
 
+def t_base_role_skill_is_generic_pack(tmp):
+    # The launch base must be the generic pack, not the V2 archive: the V2
+    # role text prescribes file fences and a smallest-change mandate that
+    # V3 policy forbids the platform from imposing on every project.
+    from codic_fleet import agent_worker
+    for role in ("implementer", "architect", "reviewer", "approver",
+                 "integrator"):
+        txt = agent_worker._skill(role)
+        assert txt.strip(), f"base skill empty for {role}"
+        assert "Derived from" in txt, f"{role} base is not the generic pack"
+        low = txt.lower()
+        assert "smallest change" not in low, f"{role} base carries V2 text"
+        assert "write scope" not in low, f"{role} base carries V2 file fence"
+
+
 def t_full_prompt_budget_not_just_bundle(tmp):
     # mandatory context fits an empty prompt but NOT a large one: the budget
     # is validated against the whole assembled prompt, so the launch fails
@@ -291,6 +306,8 @@ def main():
         ("fact and policy history CLI surface", t_cli_fact_and_policy_history),
         ("doctor shows policy revision and revocations", t_doctor_shows_policy_state),
         ("role skill pack is project-selected and complete", t_role_skill_pack_selection),
+        ("base role skill is the generic pack, not the V2 archive",
+         t_base_role_skill_is_generic_pack),
         ("full prompt budget validated, not just the bundle", t_full_prompt_budget_not_just_bundle),
         ("every agent launch path carries context", t_all_agent_launch_paths_carry_context),
     ]

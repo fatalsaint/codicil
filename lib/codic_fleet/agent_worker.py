@@ -62,12 +62,21 @@ def _ticket(tid: str) -> dict:
 
 
 def _skill(name: str) -> str:
-    """Role skill text, reused from Codicil's role prompts when present."""
-    path = Path(__file__).resolve().parents[2] / "codicil-v2" / "skills" / f"{name}.md"
-    try:
-        return path.read_text()
-    except OSError:
-        return ""
+    """Base role discipline: the generic policy-pack skills shipped with the
+    release (policies/skills/, ADR 0001 §2). Project overrides ride
+    separately via the runner's _role_skill_text, so a launch reads:
+    generic pack, then project discipline, then context, then identity.
+    The V2 archive is a fallback only for a role the generic pack does not
+    cover: its text prescribes V2 methodology (file fences, smallest-change
+    mandates) that V3 policy forbids the platform from imposing."""
+    here = Path(__file__).resolve().parents[2]
+    for pack in ("policies", "codicil-v2"):
+        path = here / pack / "skills" / f"{name}.md"
+        try:
+            return path.read_text()
+        except OSError:
+            continue
+    return ""
 
 
 def _laws_text() -> str:
