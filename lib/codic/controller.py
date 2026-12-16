@@ -27,7 +27,6 @@ from . import capacity as capacity_mod
 from . import (budgets, contracts, eligibility, knowledge, laws, model, preconditions,
                planning, policy as policy_mod, projections)
 from . import resources as res_mod
-from . import attloop
 from . import evidence as evstore
 from . import objectives as obj_mod
 from .events import make
@@ -420,11 +419,7 @@ class Controller:
                        "contract_digest": t.pinned_contract}
             return payload, {"ticket": str(tid), "status": "review_ready",
                              "commit": commit, "evidence_digest": digest}
-        out = self._transact(op_id, "ticket.submit", str(tid), actor, build)
-        if not out.deduped:
-            # a productive attempt ends any #158 chain on this ticket
-            attloop.clear(self.f, str(tid))
-        return out
+        return self._transact(op_id, "ticket.submit", str(tid), actor, build)
 
     def ticket_scope(self, op_id, tid, *, by, guidance=None, contract=None,
                      actor) -> Outcome:
@@ -689,21 +684,20 @@ class Controller:
             if "escalation" in payload:
                 result["profile_escalated"] = payload["escalation"]
             return payload, result
-        out = self._transact(op_id, "attempt.fail", str(tid), actor, build)
-        if not out.deduped:
-            # #158/#169: chain every attempt failure per contract digest.
-            # The original bound counted only non-substantive failures, but
-            # the interactive no-work outcome ("agent produced no changes")
-            # is recorded substantive by finalize - a ticket whose launch
-            # path is broken then failed the same empty attempt forever:
-            # escalation caps after one hop and stops protecting anything.
-            # A productive submission clears the chain, so ordinary
-            # reject-repair cycles are unaffected.
-            t = self.state().get(str(tid))
-            if t is not None:
-                attloop.bump(self.f, str(tid), contracts.digest(t.contract),
-                             str(reason), now_utc())
-        return out
+        return self._transact(op_id, "attempt.fail", str(tid), actor, build)
+
+    def attempts_clear(self, op_id, tid, *, actor) -> Outcome:
+        """Maintainer re-arm (#158): restart the consecutive attempt-failure
+        chain so dispatch may retry the UNCHANGED contract. The chain is a
+        journal-derived fact, so the re-arm is one too: a durable
+        attempt.chain_clear event, visible to every later replay."""
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            return {}, {"ticket": str(tid), "cleared": True}
+        return self._transact(op_id, "attempt.chain_clear", str(tid), actor,
+                              build)
 
     # -- dynamic write-scope reservations (SPEC 6, issue #138) -------------
     def scope_request(self, op_id, tid, *, worker, lease_epoch, add=None,

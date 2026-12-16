@@ -103,6 +103,7 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     "ticket.cancel":    {"reason": True},
     "attempt.fail":     {"worker": True, "lease_epoch": True, "reason": True,
                          "substantive": False, "escalation": False},
+    "attempt.chain_clear": {},   # maintainer re-arm of the #158 failure chain
     "lease.expire":     {"lease_epoch": True},
     "ticket.heartbeat":  {"worker": True, "lease_epoch": True, "deadline": True},
     "ticket.lease_reclaim": {"worker": True, "lease_epoch": True,

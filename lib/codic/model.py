@@ -55,6 +55,12 @@ class Ticket:
     leased_to: str | None = None
     attempts: int = 0
     repairs: int = 0                       # unsuccessful repair cycles (law-bounded)
+    # #158 consecutive attempt-failure chain, DERIVED from the journal
+    # (attempt.fail / attempt.chain_clear folds), never a side file:
+    # {"count": n, "digest": contract_digest, "reason": str, "at": str}.
+    # The bound and the dispatch pause that consume it are Fleet policy
+    # (codic_fleet.attloop); Core only records and folds the facts.
+    fail_chain: dict = field(default_factory=dict)
     objective: str = ""                    # objective this ticket advances (optional)
     contract_rev: int = 1                  # bumped by a maintainer amendment
     contract_history: list = field(default_factory=list)  # {rev, digest, at, by}
@@ -562,6 +568,7 @@ def apply(state: State, ev: Event) -> State:
     elif ev.type == "ticket.submit":
         t = state.tickets[str(ev.ticket)]
         t.status = "review_ready"
+        t.fail_chain = {}   # a productive attempt ends any #158 chain
         t.commit = p["commit"]
         t.evidence = p["evidence"]
         t.impl_worker = p["worker"]
@@ -878,10 +885,24 @@ def apply(state: State, ev: Event) -> State:
         t.status = "cancelled"
         t.leased_to = None
         t.updated_at = at
+    elif ev.type == "attempt.chain_clear":
+        # maintainer re-arm: retry the unchanged contract (#158 "attempts
+        # clear"). The chain restarts at the next failure.
+        t = state.tickets[str(ev.ticket)]
+        t.fail_chain = {}
     elif ev.type == "attempt.fail":
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
         t.repairs += 1
+        # #158/#169: chain every attempt failure per contract digest,
+        # derived from the journal itself. A productive submission or a
+        # maintainer clear resets the chain; an amendment changes the digest
+        # and the next bump restarts at 1.
+        prev = t.fail_chain or {}
+        count = (int(prev.get("count") or 0) + 1
+                 if prev.get("digest") == t.contract_digest else 1)
+        t.fail_chain = {"count": count, "digest": t.contract_digest,
+                        "reason": str(p.get("reason", ""))[:400], "at": at}
         # #169: this counter also bounds attempts (max_attempts law), so
         # infrastructure losses must increment it. What must NOT follow is
         # the rework narrative in the implementer prompt: the prompt now

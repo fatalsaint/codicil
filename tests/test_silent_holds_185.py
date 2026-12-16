@@ -32,7 +32,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import attloop  # noqa: E402
+from codic_fleet import attloop  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic_fleet.runner import Runner  # noqa: E402
@@ -160,13 +160,15 @@ def to_approval(c, tid):
 def t_blocked_ignores_stale_digest(tmp):
     f = Codic(tmp / ".codic")
     f.ensure()
-    from codic.fs import now_utc
-    for _ in range(attloop.LOOP_LIMIT):
-        attloop.bump(f, "T", "dA", "refused", now_utc())
-    notes = attloop.read(f)
-    assert attloop.blocked(notes, "T", "dA"), "same digest must stay paused"
-    assert attloop.blocked(notes, "T") is not None, "digest-free call unchanged"
-    assert attloop.blocked(notes, "T", "dB") is None, \
+    from types import SimpleNamespace
+    note = {"count": attloop.LOOP_LIMIT, "digest": "dA",
+            "reason": "refused", "at": "now"}
+    same = SimpleNamespace(fail_chain=dict(note), contract_digest="dA")
+    assert attloop.blocked(same), "same digest must stay paused"
+    plain = SimpleNamespace(fail_chain=dict(note), contract_digest="")
+    assert attloop.blocked(plain) is not None, "digest-free call unchanged"
+    amended = SimpleNamespace(fail_chain=dict(note), contract_digest="dB")
+    assert attloop.blocked(amended) is None, \
         "a new contract digest must re-open attempts"
 
 
@@ -176,16 +178,21 @@ def t_amendment_reopens_dispatch(tmp):
                  acceptance="true", files=["a.py"], deps=[], actor=MAINT)
     from codic import contracts
     from codic.fs import now_utc
-    digest = contracts.digest(c.state().get("A").contract)
-    for _ in range(attloop.LOOP_LIMIT):
-        attloop.bump(c.f, "A", digest, "worker refused", now_utc())
+    for i in range(attloop.LOOP_LIMIT):
+        out = c.claim(f"cl-{i}", "A", worker=f"w-{i}", actor=IMPL)
+        c.attempt_fail(f"af-{i}", "A", worker=f"w-{i}",
+                       lease_epoch=out.result["lease_epoch"],
+                       reason="worker refused", actor=IMPL)
+    paused_attempts = c.state().get("A").attempts
     r.tick()
     t = c.state().get("A")
-    assert t.status == "proposed" and t.attempts == 0, "paused ticket must not claim"
+    assert t.status == "proposed" and t.attempts == paused_attempts, \
+        "paused ticket must not claim"
     c.amend_ticket("am-1", "A", question="Q amended?", actor=MAINT)
     r.tick()
     t = c.state().get("A")
-    assert t.attempts >= 1, "amendment (new digest) must re-open dispatch"
+    assert t.attempts > paused_attempts, \
+        "amendment (new digest) must re-open dispatch"
 
 
 # -- 185.2: approver starvation becomes a decision ------------------------------

@@ -19,7 +19,7 @@ import time
 import uuid
 from pathlib import Path
 
-from codic import (attloop, contracts, eligibility, laws, model, projections,
+from codic import (contracts, eligibility, laws, model, projections,
                    resources as res_mod)
 from codic.cli import (MAINT, SERVE_COMMANDS, _agent_env, _codic, _controller, _emit,
                        _exec_mode,
@@ -74,7 +74,7 @@ def register(sub, mut):
     ln.add_argument("id"); ln.set_defaults(fn=cmd_launch)
     atm = sub.add_parser("attempts")
     atm.add_argument("action", choices=["clear"])
-    atm.add_argument("id"); atm.set_defaults(fn=cmd_attempts)
+    atm.add_argument("id"); mut(atm); atm.set_defaults(fn=cmd_attempts)
 
     rc = sub.add_parser("reconcile")
     rc.add_argument("--backend", default="mock", choices=["mock", "herdr", "none"])
@@ -371,10 +371,11 @@ def cmd_attempts(f: Codic, a) -> int:
     use this when retrying the unchanged contract is now reasonable. Also
     re-arms architect scoping paused by repeated launch failures (#169)."""
     from .runner import clear_scope_retries
-    cleared = attloop.clear(f, a.id)
+    c = _controller(f)
+    out = c.attempts_clear(_op(a), a.id, actor=MAINT)
     scoped = clear_scope_retries(f, a.id)
-    print(json.dumps({"cleared": cleared or scoped, "ok": True, "ticket": a.id},
-                     sort_keys=True))
+    print(json.dumps({"cleared": (not out.deduped) or scoped, "ok": True,
+                      "ticket": a.id}, sort_keys=True))
     return 0
 
 def cmd_status(f: Codic, a) -> int:
@@ -390,7 +391,7 @@ def cmd_status(f: Codic, a) -> int:
     from .runner import read_launch_failures, read_orphans
     orph = read_orphans(f)
     lfail = read_launch_failures(f)
-    alnotes = attloop.read(f)
+    alnotes = {t.id: (t.fail_chain or {}) for t in state.tickets.values()}
     tickets = [
         {"id": t.id, "status": t.status,
          "orphaned": (t.status == "implementing"
@@ -647,7 +648,7 @@ def cmd_blockers(f: Codic, a) -> int:
                            worker_orphans=read_orphans(f),
                            launch_failures=read_launch_failures(f),
                            merge_infra=read_merge_infra(f),
-                           attempt_loop=attloop.read(f))
+)
     print(json.dumps(out, sort_keys=True))
     return 1 if out else 0
 
@@ -873,7 +874,7 @@ def _human_decisions(c: Controller) -> list[dict]:
         worker_orphans=read_orphans(c.f),
         launch_failures=read_launch_failures(c.f),
         merge_infra=read_merge_infra(c.f),
-        attempt_loop=attloop.read(c.f))
+)
 
 def cmd_decisions(f: Codic, a) -> int:
     """Journal new human decisions, resolve cleared ones, then list live ones."""

@@ -21,7 +21,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import attloop, blockers, contracts  # noqa: E402
+from codic import blockers, contracts  # noqa: E402
+from codic_fleet import attloop  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
@@ -84,9 +85,9 @@ def t_chain_counts_blocked(tmp):
     d = contracts.digest(c.state().get("A").contract)
     for i in range(3):
         fail(c, n=i)
-    note = attloop.read(f)["A"]
+    note = c.state().get("A").fail_chain
     assert note["count"] == 3 and note["digest"] == d, note
-    assert attloop.blocked(attloop.read(f), "A"), "must block at the bound"
+    assert attloop.blocked(c.state().get("A")), "must block at the bound"
     assert note["reason"].startswith("refused:")
 
 
@@ -94,7 +95,7 @@ def t_two_does_not_block(tmp):
     f, c, r = rig(tmp)
     fail(c, n=0)
     fail(c, n=1)
-    assert attloop.blocked(attloop.read(f), "A") is None
+    assert attloop.blocked(c.state().get("A")) is None
 
 
 def t_substantive_chains_too(tmp):
@@ -106,9 +107,9 @@ def t_substantive_chains_too(tmp):
     f, c, r = rig(tmp)
     for i in range(3):
         fail(c, n=i, substantive=True, reason="agent produced no changes")
-    note = attloop.read(f)["A"]
+    note = c.state().get("A").fail_chain
     assert note["count"] == 3, note
-    assert attloop.blocked(attloop.read(f), "A"), \
+    assert attloop.blocked(c.state().get("A")), \
         "empty-work failures must bound the loop as well"
 
 
@@ -118,7 +119,7 @@ def t_amend_resets_chain(tmp):
     fail(c, n=1)
     c.amend_ticket("am-A", "A", question="Q2?", actor=MAINT)
     fail(c, n=2)
-    note = attloop.read(f)["A"]
+    note = c.state().get("A").fail_chain
     assert note["count"] == 1, note       # new digest, chain restarts
     assert note["digest"] == contracts.digest(
         c.state().get("A").contract)
@@ -132,7 +133,7 @@ def t_submit_breaks_chain(tmp):
     c.submit("sb-1", "A", worker="w-ok",
              lease_epoch=out.result["lease_epoch"], commit="c1",
              evidence="done", actor=IMPL)
-    assert attloop.read(f) == {}, attloop.read(f)
+    assert c.state().get("A").fail_chain == {}, c.state().get("A").fail_chain
 
 
 def t_dedup_retry_not_counted(tmp):
@@ -143,7 +144,7 @@ def t_dedup_retry_not_counted(tmp):
                    reason="r", actor=IMPL)
     c.attempt_fail("af-1", "A", worker="w-1", lease_epoch=epoch,
                    reason="r", actor=IMPL)          # same op id: deduped
-    assert attloop.read(f)["A"]["count"] == 1
+    assert c.state().get("A").fail_chain["count"] == 1
 
 
 # -- operator surfaces ----------------------------------------------------------
@@ -153,8 +154,7 @@ def t_decision_names_the_reason(tmp):
     for i in range(3):
         fail(c, n=i)
     ds = blockers.compute(c.state(), capacity=c.capacity, policy=c.policy,
-                          laws_list=[], objectives_declared={},
-                          attempt_loop=attloop.read(f))
+                          laws_list=[], objectives_declared={})
     al = [d for d in ds if d["kind"] == "attempt_loop"]
     assert al and al[0]["tickets"] == ["A"], ds
     assert al[0]["severity"] == "high"
@@ -167,8 +167,7 @@ def t_decision_names_the_reason(tmp):
     fail(c2, n=0)
     ds2 = blockers.compute(c2.state(), capacity=c2.capacity,
                            policy=c2.policy, laws_list=[],
-                           objectives_declared={},
-                           attempt_loop=attloop.read(f2))
+                           objectives_declared={})
     assert not [d for d in ds2 if d["kind"] == "attempt_loop"]
 
 
@@ -183,10 +182,12 @@ def t_dispatch_pauses_then_clear_resumes(tmp):
     after = [e for e in Journal(f.events_dir).read()
              if e.type == "ticket.claim"]
     assert len(after) == before, "blocked ticket was claimed"
-    assert attloop.clear(f, "A")
+    out = c.attempts_clear("ac-1", "A", actor=MAINT)
+    assert not out.deduped
     launched = r._schedule()
     assert launched == ["A"], launched
-    assert not attloop.clear(f, "A")      # already gone
+    again = c.attempts_clear("ac-1", "A", actor=MAINT)   # same op: deduped
+    assert again.deduped
 
 
 if __name__ == "__main__":

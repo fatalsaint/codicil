@@ -23,7 +23,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import (__version__, attloop, contracts, eligibility, laws,
+from . import (__version__, contracts, eligibility, laws,
                model, projections, resources as res_mod)
 from .controller import Controller, Outcome, Rejection
 from .journal import Journal, JournalError

@@ -249,6 +249,8 @@ def install(c):
     # The monetary "authority" blocker (role has only metered models and no
     # spend authority) is Fleet semantics registered on Core's blocker view.
     from codic import blockers as _blockers
+    from .attloop import attempt_loop_blocker
     from .spend import authority_blocker
-    if authority_blocker not in _blockers.EXTRA:
-        _blockers.EXTRA.append(authority_blocker)
+    for det in (authority_blocker, attempt_loop_blocker):
+        if det not in _blockers.EXTRA:
+            _blockers.EXTRA.append(det)
