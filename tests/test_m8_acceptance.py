@@ -489,6 +489,30 @@ def t_successes_do_not_consume_gate_allowance(tmp):
     assert prog()["gate"]["attempts"] == 4  # history still shows every gate
 
 
+def t_empty_objective_is_not_gated(tmp):
+    # A milestone objective with acceptance but no linked tickets has
+    # delivered nothing: gating an empty scope spends the retry budget -
+    # and for device-gated projects, exclusive resources - on a question
+    # no work has earned. ready may be vacuously true; the gate candidate
+    # must still refuse. (Project objectives are unchanged: they may stand
+    # for the whole product or be represented by their deps.)
+    objsrc = """
+[[objective]]
+id = "m1"
+title = "Milestone one"
+kind = "milestone"
+acceptance = ["true"]
+role = "integrator"
+"""
+    f = project(tmp, objsrc)
+    c = Controller(f)
+    obj = next(o for o in obj_mod.load(f.objectives_path) if o.id == "m1")
+    p = prog(f, c, "m1")
+    assert p["total"] == 0 and p["ready"] is True, p
+    assert obj_mod.gate_candidate(c.state(), obj, p) is None, \
+        "an objective with no delivered work must not be gated"
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("done tickets are not milestone acceptance", t_done_tickets_are_not_acceptance),
@@ -501,6 +525,7 @@ if __name__ == "__main__":
         ("successes do not consume gate allowance", t_successes_do_not_consume_gate_allowance),
         ("acceptance timeout precedence contract>capacity>default (#144)", t_acceptance_timeout_precedence),
         ("objective bound reaches the gate contract (#144)", t_objective_bound_reaches_gate_and_evidence),
+        ("empty objective is never gated", t_empty_objective_is_not_gated),
     ]:
         check(name, fn)
     if FAILURES:

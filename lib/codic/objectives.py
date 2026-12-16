@@ -326,6 +326,15 @@ def gate_candidate(state, obj: Objective, prog: dict) -> dict | None:
     caller supplies a stable op id derived from the attempt number."""
     if not obj.acceptance or not prog["ready"]:
         return None
+    # A MILESTONE objective with nothing delivered yet is not an acceptance
+    # boundary: zero linked tickets means no implementation exists to
+    # assess, and gating spends the retry budget - and for device-gated
+    # projects, exclusive resources - on a question no work has earned.
+    # all_done is vacuously true for total == 0 so a project objective can
+    # be represented by its deps alone (or stand for the whole product);
+    # project gating is unchanged.
+    if obj.kind == "milestone" and not linked_tickets(state, obj):
+        return None
     # Numbering follows the total gate history so ids are never reused; the
     # retry bound (prog["attempts"], failures at this scope) is separate.
     attempt = int(prog.get("gate_count", prog["attempts"])) + 1
