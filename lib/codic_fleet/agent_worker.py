@@ -27,6 +27,18 @@ from . import worktree
 from . import fleet_capacity as fc
 
 
+def _prompt_policy():
+    """#275 audit: prompt guidance must state the fence the project's
+    policy actually enforces. Falls back to the default (enforcing) policy
+    when no root is set, which keeps the strict wording."""
+    from codic.paths import Codic
+    from codic.policy import Policy
+    root = os.environ.get("CODIC_ROOT", "")
+    if not root:
+        return Policy()
+    return Policy.load(Codic(Path(root)).policy_path)
+
+
 def scope_violations(root: Path, wt: Path, sha: str,
                      allowed: list[str], base: str = "") -> list[str]:
     """#272: submission must apply the SAME scope policy as integration
@@ -231,6 +243,15 @@ def _run_agent(cap: Capacity, model: str, prompt: str, cwd: Path) -> tuple[int, 
 
 def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
     files = ", ".join(t.get("files", [])) or "(none declared)"
+    # #275 audit: with [scope] enforce = false the declared list is
+    # coordination metadata (same reading as scope_violations and the
+    # controller's claim exemption); "modify ONLY these paths" would
+    # re-enforce the retired fence through guidance.
+    if _prompt_policy().scope_enforced:
+        fence = f"Write scope (modify ONLY these paths): {files}\n"
+    else:
+        fence = (f"Declared files (coordination metadata, not a write "
+                 f"fence; integration resolves real collisions): {files}\n")
     repairs = int(t.get("repairs", 0) or 0)
     rework = ""
     # The rework section asserts a reviewed implementation is checked out
@@ -268,7 +289,7 @@ def _build_impl_prompt(tid: str, t: dict, laws: str) -> str:
         f"Repository: {_repo()}\n"
         f"Question: {t.get('question', '')}\n"
         f"Acceptance: {t.get('acceptance', '')}\n"
-        f"Write scope (modify ONLY these paths): {files}\n"
+        f"{fence}"
         f"{rework}"
         "\nWhile working, record every gate, suite or check you run in "
         "`.codic-evidence.md` in the clone root: the exact command, each "
@@ -895,6 +916,13 @@ def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str,
     explore."""
     files = ", ".join(t.get("files", [])) or "(none declared)"
     deps = ", ".join(str(d) for d in (t.get("deps") or [])) or "(nothing)"
+    # #275 audit: state the real cost of an incomplete list under THIS
+    # project's policy; under enforce=false there are no write-scope
+    # failures, the list coordinates integration conflict resolution.
+    cost = ("Missing entries here cause write-scope failures later"
+            if _prompt_policy().scope_enforced else
+            "The list coordinates integration conflict resolution; keep it "
+            "complete and honest")
     where = (f"\nThe project checkout to explore is `{checkout}` (your "
              "working directory holds only your agent configuration; use "
              "the absolute path everywhere).\n" if checkout else "")
@@ -921,8 +949,7 @@ def architect_scope_prompt(tid: str, t: dict, laws: str, scope_cmd: str,
         "2. Existing mechanisms that can be reused instead of new code.\n"
         "3. Concrete technical implementation direction.\n"
         "4. The COMPLETE initial write scope: every file the implementation "
-        "will need to touch. Missing entries here cause write-scope failures "
-        "later; check what a similar past commit touched with "
+        f"will need to touch. {cost}; check what a similar past commit touched with "
         "`git show --name-only`.\n"
         "5. Write reservations that already conflict (run "
         "`codic scope show <other> --check <path>` style checks where useful; "
@@ -997,7 +1024,11 @@ def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
     tail += ("\n\nWhen you have finished, stop and leave the working tree as it "
              "is: the controller commits and submits this clone itself. Do not "
              "push, merge, or write outside this directory.")
-    if scope_cmd:
+    if scope_cmd and _prompt_policy().scope_enforced:
+        # #275 audit: the reservation dance exists because the declared
+        # list fences. With enforcement off there is nothing to reserve
+        # against; telling the agent to request reservations re-enforces
+        # the retired methodology through guidance.
         tail += ("\nIf the correct implementation needs files outside the "
                  "declared write scope, request a write reservation first. It "
                  "binds to your current lease, keeps this session and worktree "

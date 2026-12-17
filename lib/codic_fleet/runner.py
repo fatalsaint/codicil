@@ -1096,6 +1096,9 @@ sys.exit(0 if ok else 1)
         while its session never survives a tick."""
         if not self.c.capacity.qualification_enforced:
             return False
+        if self.c.policy.precond_mode == "declared":
+            return False   # #275 audit: no qualification is required in
+                           # declared mode, so none can need revalidation
         q = t.qualification or {}
         if not q or q.get("digest") != contracts.digest(t.contract):
             return False
@@ -1151,7 +1154,17 @@ sys.exit(0 if ok else 1)
         arbitration, or ''. Pre-dispatch so the blocked ticket surfaces
         its holder instead of spending a claim round each tick, and other
         eligible tickets still get slots (no starvation). Only ACTIVE
-        reservations block: an unclaimed proposed peer does not."""
+        reservations block: an unclaimed proposed peer does not.
+
+        #275: the gate mirrors the controller's rule, never a stricter one
+        of its own. In declared mode (policy.precond_mode = "declared")
+        Controller.claim exempts declared-file overlap (`and not
+        declared`): declared lists are coordination metadata there, and
+        integration resolves real collisions. Parking such tickets
+        pre-dispatch would silently re-introduce the fence the policy
+        removed and serialize assignments the controller admits."""
+        if self.c.policy.precond_mode == "declared":
+            return ""
         conflict = planning.reservation_conflict(
             state, model.effective_scope(t), exclude=t.id, active_only=True)
         if not conflict:
@@ -1166,8 +1179,17 @@ sys.exit(0 if ok else 1)
     def _qual_block(self, t, state) -> str:
         """#179: why this ticket must not be dispatched yet, or ''. The
         deterministic digest/override/outcome check plus the runner-only
-        source-revision freshness check (the controller owns no git)."""
+        source-revision freshness check (the controller owns no git).
+
+        #275 audit: mirrors Controller.claim, which exempts declared mode
+        from the qualification requirement (`and not declared`). In
+        declared mode qualification is retired methodology (policy
+        authority §4); blocking dispatch on a missing qualification would
+        mechanically re-enforce it through the dispatch path the claim
+        path no longer uses."""
         if not self.c.capacity.qualification_enforced:
+            return ""
+        if self.c.policy.precond_mode == "declared":
             return ""
         if planning.skips_qualification(t):
             # #240 (issue #239): mechanical gate kinds never have - and can
