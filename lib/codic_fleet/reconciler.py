@@ -377,6 +377,22 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             # ticket.scoped: it is busy. A superseded epoch (claim/requeue
             # after launch) still falls through to the fencing path below.
             report["busy"].append(name)
+        elif (kind == "recover" and t is not None
+              and t.status == "integration_conflict"
+              and not t.held and not t.quarantined
+              and str((t.integration or {}).get("resolver") or "") == name
+              and (int((t.integration or {}).get("resolve_epoch") or -1)
+                   == (int(intent["lease_epoch"])
+                       if intent.get("lease_epoch") is not None else -1))):
+            # #278: a live integration resolver is busy while it owns the
+            # current recover claim. Without this branch it fell into the
+            # stale sweep below: pane closed and worker.end every tick,
+            # while the server-hosted session survived the pane and
+            # _recover dispatched a duplicate resolver against it. A
+            # superseded epoch, a held/quarantined ticket, or a ticket that
+            # left integration_conflict still falls through and is stopped
+            # pane + abort hook.
+            report["busy"].append(name)
         elif (t is not None and t.status == "implementing"
               and t.lease_epoch == int(intent.get("lease_epoch") or -1)):
             report["busy"].append(name)
@@ -414,6 +430,17 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
         tid = intent.get("ticket")
         t = state.get(tid) if tid else None
         kind = intent.get("kind")
+        # #278: a recover pane is settled only when the ticket no longer
+        # owns this resolver claim (left integration_conflict, reassigned,
+        # or epoch superseded); a current claim keeps its pane.
+        integ = (getattr(t, "integration", None) or {}) if t else {}
+        recover_current = (
+            t is not None and t.status == "integration_conflict"
+            and not t.held and not t.quarantined
+            and str(integ.get("resolver") or "") == name
+            and int(integ.get("resolve_epoch") or -1)
+                == (int(intent["lease_epoch"])
+                    if intent.get("lease_epoch") is not None else -1))
         settled = (
             (kind == "worker" and (t is None or t.status != "implementing"))
             or (kind == "review" and (t is None or t.status != "review_ready"))
@@ -423,9 +450,17 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             or (kind == "scope" and (t is None
                                      or t.status in ("done", "cancelled")
                                      or t.scoped_digest == t.contract_digest))
+            or (kind == "recover" and not recover_current)
         )
         if settled:
-            backend.terminate(name)
+            # #278: a settled recover pane still gets the full stop - pane
+            # close plus the abort hook - because a server-hosted resolver
+            # outlives its pane (#263); backend.terminate alone leaves it
+            # running against a claim it no longer owns.
+            if kind == "recover":
+                _terminate(c, backend, name)
+            else:
+                backend.terminate(name)
             report["settled"].append(name)
 
     # 2. expire leases that have no live worker and whose deadline has passed.
@@ -706,6 +741,9 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                         c.resource_free(f"rfree-{name}-{sup}-{rnd}", name,
                                         actor=ACTOR,
                                         resume=bool(e.get("verify")))
+                        # #279: verified restoration is the only thing that
+                        # clears the quarantine note decision.
+                        _clear_quarantine_decision(c, name)
                     if sup:
                         supervisor.clear(sup)
                 else:
@@ -732,6 +770,12 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                     c.resource_quarantine(f"rq-{name}-{sup}-{rnd}", name,
                                           reason=why, actor=ACTOR)
                     _note_quarantine(c, name, why)
+                    # #279: drop the failed result so no later pass re-reads
+                    # it as this round's evidence (the ok/busy paths clear
+                    # too; a stale result over a draining phase wedged the
+                    # phase machine when the quarantine op deduped).
+                    if sup:
+                        supervisor.clear(sup)
                 continue
             alive = supervisor.live(sup) if sup else False
             if expired or not alive:
@@ -753,9 +797,14 @@ def _note_quarantine(c: Controller, name: str, why: str) -> None:
     the last holder survived its session. Availability must reflect
     verified restoration, not ledger wishes, so name the situation visibly
     for ops; #266 re-verifies automatically once the cause is repaired."""
+    # #279: generation-scoped op id. A stable id deduped every reopen
+    # after the first verified free had resolved the decision, so a later
+    # incident silently lost its visible note.
+    rec = c.state().decisions.get(f"resource-quarantine:{name}") or {}
+    gen = int(rec.get("generation", 0)) + 1
     try:
         c.decision_open(
-            f"quardec-{name}",
+            f"quardec-{name}-g{gen}",
             {"id": f"resource-quarantine:{name}", "kind": "resource",
              "severity": "warning",
              "subject": f"resource {name} quarantined: {why}",
@@ -769,3 +818,16 @@ def _note_quarantine(c: Controller, name: str, why: str) -> None:
             actor=ACTOR)
     except Rejection:
         pass   # decision already open for this resource
+
+
+def _clear_quarantine_decision(c: Controller, name: str) -> None:
+    """#279: only a verified resource.free clears the quarantine note."""
+    rec = c.state().decisions.get(f"resource-quarantine:{name}") or {}
+    gen = int(rec.get("generation", 1)) or 1
+    try:
+        c.decision_resolve(
+            f"quar-free-{name}-g{gen}", f"resource-quarantine:{name}",
+            resolution="verified restoration (resource.free)",
+            actor=ACTOR)
+    except Rejection:
+        pass   # no note was open for this resource

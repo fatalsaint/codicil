@@ -158,7 +158,13 @@ needs no project text to be present.
 Restoration follows the ordinary release path: a resource with `restore` or
 `health` hooks drains and frees only after verified restoration, so the next
 holder never gets a dirty device. Failed restoration quarantines the resource
-and the runner re-verifies it on a bounded backoff.
+and the runner re-verifies it on a bounded backoff. Every re-verification
+round is a fresh journalled round, so repeated failures keep re-quarantining
+instead of wedging in the draining phase, and the quarantine decision stays
+open until a verified restoration frees the lane. `codic resource resume`
+on a quarantined or still-unverified resource starts a verified
+restore/health round (or reports the round already running); it never
+clears the fence on ledger state alone.
 
 The lane's declared `drains` apply to execution-scoped windows too: opening
 the window marks those services drained in the same journalled event (except
@@ -228,6 +234,7 @@ private while allowing read-only queries.
 | `idle_grace_secs` | int | `120` | Idle time (no valid submission) before one bounded correction request. Long tool runs (`working`) reset the window. |
 | `correction_grace_secs` | int | `120` | Additional time after the correction before the attempt is fenced (protocol failure: repair/requeue, never a reject verdict). Lease expiry remains the last-resort fallback. |
 | `lease_ttl_secs` | int | `3600` | Attempt lease length. The runner renews it every third of the TTL while a session is proven alive (`ticket.heartbeat` events, windowed and deduplicated), so long gate sequences keep their lease; headless workers renew from their own thread. Expiry is reserved for dead harnesses. |
+| `abort_command` | string | `""` | Server-side session stop, run whenever a session is terminated or retired (it receives the session name in `CODIC_ABORT_SESSION`). Closing a pane does not stop a server-hosted agent; projects hosting sessions server-side must set the command that actually stops them. |
 
 #### `[coding_agent]` / `[coding_agents.<kind>]`
 

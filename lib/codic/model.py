@@ -1204,6 +1204,11 @@ def apply(state: State, ev: Event) -> State:
         e["sup"] = p["session"]
         e["deadline"] = p["deadline"]
         e["verify"] = True
+        # #279: a recovery attempt is a new round (#210), exactly like
+        # acquire/restore. Without the bump the reconciler's quarantine
+        # op id (scoped by gen) deduped the second failed round against
+        # the first and the resource wedged in draining forever.
+        e["gen"] = int(e.get("gen", 0)) + 1
     elif ev.type == "resource.verify":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["phase"] = resources.DRAINING
@@ -1211,6 +1216,7 @@ def apply(state: State, ev: Event) -> State:
         e["deadline"] = p["deadline"]
         e["reason"] = ""
         e["verify"] = True
+        e["gen"] = int(e.get("gen", 0)) + 1   # #279, see resource.recover
     elif ev.type == "window.open":
         # #267/#268: execution-scoped acquisition. The reservation reuses the
         # ordinary holder machinery (capacity, fencing, hooks all apply); the

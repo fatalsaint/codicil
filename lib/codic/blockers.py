@@ -258,6 +258,24 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                           "command": f"codic resource resume {name}"}],
                 seed={"reason": e.get("reason", ""),
                       "deadline": e.get("deadline", "")}))
+        elif e.get("phase") == "draining" and e.get("verify"):
+            # #279: a verify/recover round in flight is not a cleared
+            # condition. Until resource.free verifies the restoration the
+            # resource stays fenced and the human decision stays open;
+            # omitting it here made sync auto-resolve the decision the
+            # moment verification started.
+            out.append(_condition(
+                "resource_quarantine", f"resource {name}", "critical",
+                "restoration under verification; the resource stays "
+                "fenced until restore/health hooks pass",
+                resources=[name],
+                evidence={"phase": e.get("phase"),
+                          "reason": e.get("reason", ""),
+                          "deadline": e.get("deadline", ""),
+                          "sup": e.get("sup") or ""},
+                actions=[{"label": "check the device, then verified resume",
+                          "command": f"codic resource resume {name}"}],
+                seed={"verify": name}))
 
     for p in report:
         if p["gated"] and not p["met"]:

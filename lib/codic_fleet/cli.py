@@ -661,7 +661,15 @@ def cmd_resource(f: Codic, a) -> int:
     if a.action == "resume":
         state = c.state()
         e = state.resource_ledger.get(a.name, {})
-        if e.get("phase") == "quarantined":
+        phase = e.get("phase")
+        verifying = phase == "draining" and bool(e.get("verify"))
+        if phase == "quarantined" or verifying:
+            # #279: resume on an unverified resource means verified
+            # restoration, never a flag clear. A draining+verify resource
+            # whose supervisor already failed (or died) gets a fresh
+            # recovery round under a new supervisor session; one whose
+            # verification is still running is reported as such instead
+            # of silently succeeding over the fence.
             cap = c.capacity
             hooks = ((cap.resource_hooks(a.name).get("restore") or [])
                      + (cap.resource_hooks(a.name).get("health") or []))
@@ -669,15 +677,31 @@ def cmd_resource(f: Codic, a) -> int:
                 print(f"resource {a.name} is quarantined and has no restore/health "
                       f"hooks; cannot verify safe state", file=sys.stderr)
                 return 2
-            session = f"sup-{a.name}-verify"
+            from .supervisor import Supervisor
+            sup = Supervisor(f.state / "supervisors")
             deadline = (datetime.now(timezone.utc)
                         + timedelta(seconds=cap.resource_recovery_deadline(a.name))
                         ).strftime("%Y-%m-%dT%H:%M:%SZ")
-            out = c.resource_verify(_op(a), a.name, session=session,
-                                    deadline=deadline, actor=MAINT)
-            from .supervisor import Supervisor
-            Supervisor(f.state / "supervisors").launch(
-                session, hooks, timeout=cap.resource_recovery_deadline(a.name))
+            if verifying:
+                old = str(e.get("sup") or "")
+                if old and sup.live(old):
+                    print(json.dumps(
+                        {"resource": a.name,
+                         "verification": "already running",
+                         "session": old,
+                         "detail": ("restore/health verification is in "
+                                    "progress; the resource frees only on "
+                                    "its verified result")}, sort_keys=True))
+                    return 0
+                session = f"sup-{a.name}-verify-{int(e.get('gen', 0)) + 1}"
+                out = c.resource_recover(_op(a), a.name, session=session,
+                                         deadline=deadline, actor=MAINT)
+            else:
+                session = f"sup-{a.name}-verify"
+                out = c.resource_verify(_op(a), a.name, session=session,
+                                        deadline=deadline, actor=MAINT)
+            sup.launch(session, hooks,
+                       timeout=cap.resource_recovery_deadline(a.name))
             print(json.dumps({"resource": a.name, "verification": "started",
                               "session": session,
                               "result": out.result}, sort_keys=True))

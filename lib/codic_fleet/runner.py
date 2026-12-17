@@ -4087,6 +4087,7 @@ sys.exit(0 if ok else 1)
         state = self.c.state()
         cap = self.c.capacity
         launched: list[str] = []
+        intents_by_sess = self.intents.by_session()
         cands = [t for t in state.tickets.values()
                  if t.status == "integration_conflict" and not t.held
                  and not t.quarantined]
@@ -4106,6 +4107,18 @@ sys.exit(0 if ok else 1)
             if not impl:
                 continue
             agent = f"int-{_slug(t.id)}"[:32]
+            # #278: pane liveness is not proof the server-hosted session is
+            # gone. A recover reservation PLUS an intent for the current
+            # claim epoch means a resolver is live or not yet confirmed
+            # dead; the reconciler's two-observation sweep owns the loss
+            # call. Dispatching here races a survivor with a duplicate.
+            # (No intent: the #215 between-events leak, released below.)
+            if resolver == agent and agent in state.reservations:
+                ri = intents_by_sess.get(agent) or {}
+                if ri.get("kind") == "recover" and \
+                        int(ri.get("lease_epoch") or -1) == \
+                        int(integ.get("resolve_epoch") or -1):
+                    continue
             role = "integrator" if (cap.enabled
                                     and cap.role_models("integrator")) \
                 else "implementer"
