@@ -68,7 +68,21 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC6 (current)
+### 5.0 RC7 (current)
+
+Version `3.0.0rc7`, tag `v3.0.0rc7` (annotated), source
+`52abe19c9fee33cac38a5b8d8b014d54f2b23d4e`. Carries on top of `v3.0.0rc6`:
+fair window scheduling (#277) - durable FIFO waiter queue for
+execution-scoped windows, a bounded provider-recovery fairness gate
+(`window_fairness_secs`, default 900) so back-to-back windows cannot
+starve drained-provider assessment work, cooperative yield advisories
+(no forced preemption), launch-time drain re-checks closing the
+provider admission race, and assessment-first tick order with aging.
+Regression 102/102 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc7.md`. No
+open items at this cut.
+
+### 5.1 RC6 (historical)
 
 Version `3.0.0rc6`, tag `v3.0.0rc6` (annotated), source
 `a4a8141d19655acfe726eb183b8e77006ac2de7b`. Carries on top of `v3.0.0rc5`:
