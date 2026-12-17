@@ -68,6 +68,20 @@ def ticket_open_window(ledger: dict, ticket) -> list[str]:
                    if w.get("ticket") == str(ticket)})
 
 
+def ticket_window_wait(ledger: dict, ticket) -> list:
+    """(resource, place) durable FIFO window waits this ticket holds (#281).
+
+    A queued place means the ticket's required window workload has not
+    run yet; submitting past it would silently drop the place and the
+    lease with it."""
+    out = []
+    for name, e in ledger.items():
+        for q in (e or {}).get("window_queue") or []:
+            if q.get("ticket") == str(ticket):
+                out.append((name, q))
+    return out
+
+
 # #277: assessment stages whose pending work a window's drains can displace.
 _STAGE_ROLE = {"review_ready": "reviewer", "approval_ready": "approver",
                "merge_ready": "integrator"}

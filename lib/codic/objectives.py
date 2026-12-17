@@ -7,7 +7,10 @@ scope is accepted. A project objective additionally depends on its milestones.
 
 A gate is an ordinary journal ticket (`kind="acceptance"`, `gate_for=<id>`) so
 it is visible, scheduled, evidenced and auditable like other work. It is
-excluded from the objective's ticket counts. The controller creates at most one
+excluded from the objective's ticket counts. A cancelled linked ticket is
+retired (#280): reported under `cancelled`, excluded from progress
+accounting and gate deps, but kept in linked history and the scope
+digest. The controller creates at most one
 gate per boundary; a failed gate is not recreated for the same scope, which
 prevents reassessment loops. Corrective work changes the scope digest and
 therefore permits a new gate after that work integrates.
@@ -217,9 +220,16 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
     if obj.id in stack:
         raise ObjectiveError(f"objective dependency cycle at {obj.id}")
     linked = linked_tickets(state, obj)
-    total = len(linked)
+    # #280: a cancelled linked ticket is retired, not outstanding. Cancel
+    # is terminal and maintainer-authored (superseded/consolidated work),
+    # so counting it forever stranded the objective at all_done=false
+    # with no supported untag path. Retired tickets stay in linked
+    # history and in scope_digest (their contracts still bind the scope
+    # identity), but they no longer count in progress accounting.
+    live = [t for t in linked if t.status != "cancelled"]
+    retired = [t for t in linked if t.status == "cancelled"]
     done, active, eligible, missing = [], [], [], []
-    for t in linked:
+    for t in live:
         if t.status == "done":
             done.append(t.id)
         elif t.status in ACTIVE:
@@ -230,7 +240,7 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
     for tid in obj.tickets:
         if state.get(tid) is None:
             missing.append(tid)
-    total = len(linked) + len(missing)
+    total = len(live) + len(missing)
     remaining = total - len(done)
     all_done = not missing and total > 0 and remaining == 0
     if total == 0:
@@ -292,7 +302,8 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
                      "findings": list(last.findings)[-3:]}
     out = {"id": obj.id, "title": obj.title, "kind": obj.kind,
            "total": total, "done": sorted(done),
-           "outstanding": sorted(t.id for t in linked if t.status != "done"),
+           "cancelled": sorted(t.id for t in retired),
+           "outstanding": sorted(t.id for t in live if t.status != "done"),
            "remaining": remaining,
            "met": met, "accepted": accepted_gate is not None,
            "gated": gated, "acceptance": list(obj.acceptance),
@@ -348,7 +359,10 @@ def gate_candidate(state, obj: Objective, prog: dict) -> dict | None:
         "spec": obj.spec,
         "role": obj.role,
         "objective": obj.id,
-        "deps": [t.id for t in linked_tickets(state, obj)],
+        # #280: deps must be satisfiable; deps_done requires status done,
+        # so a retired (cancelled) linked ticket would gate forever.
+        "deps": [t.id for t in linked_tickets(state, obj)
+                 if t.status != "cancelled"],
     }
 
 

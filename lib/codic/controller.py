@@ -399,6 +399,22 @@ class Controller:
                     f"{', '.join(open_wins)}: finish the workload and close "
                     "it (`codic window close <ticket> --resource ...`) "
                     "before submitting")
+            # #281: a pending durable window wait on THIS lease means the
+            # required workload has not run yet. Submitting would release
+            # the lease and silently drop the queue place, sending the
+            # ticket to review without the evidence it is waiting to
+            # produce. The exits are acquiring the window or explicitly
+            # cancelling the wait.
+            waits = [(rname, q) for rname, q in
+                     res_mod.ticket_window_wait(state.resource_ledger, tid)
+                     if q.get("session") == t.session
+                     and int(q.get("epoch", -1)) == int(lease_epoch)]
+            if waits:
+                raise Rejection(
+                    f"{tid} has a pending resource-window wait on "
+                    f"{waits[0][0]}: the required workload has not run "
+                    "yet; acquire the window or cancel the wait "
+                    "(`codic window cancel`) before submitting")
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract")
             # A rejected revision cannot be re-reviewed: the verdict op id is

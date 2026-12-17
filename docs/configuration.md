@@ -147,7 +147,13 @@ deferred until the provider is usable again).
 
 Submission is refused while a window is open: the workload is still running, so
 its evidence is incomplete and releasing the assignment would race the restore
-hooks. Close the window first.
+hooks. Close the window first. Submission is likewise refused while the
+ticket holds a pending durable window wait for its current lease: the
+required workload has not run yet, and submitting would silently drop the
+queue place with the lease. Acquire the window, or cancel the wait with
+`codic window cancel`, before submitting. Idle auto-submission pauses
+while the wait is pending (the lease renews meanwhile) instead of
+converting the wait into a submission.
 
 When the lane is window-scoped, the runner injects this acquire/hold/release
 protocol into every device-obligated native implementer prompt automatically
@@ -450,7 +456,11 @@ role = "integrator"
 ```
 
 Codicil counts a ticket toward an objective once it accepts and integrates
-the work. If you configure objective acceptance commands, Codicil runs them
+the work. A cancelled linked ticket is retired: it is reported under
+`cancelled`, excluded from outstanding/remaining/all_done accounting and
+from acceptance-gate dependencies, and kept in the scope digest, so
+superseding work by cancelling a ticket never strands the objective.
+If you configure objective acceptance commands, Codicil runs them
 at the integrated revision after the linked work is done. An integrator
 assesses the result against the specification.
 

@@ -2392,6 +2392,20 @@ sys.exit(0 if ok else 1)
                     lc.pop("nudged_at", None)
                     self._lc_write(name, lc)
                 continue
+            if kind == "worker" and self._window_wait_pending(t, name, epoch):
+                # #281: idle because the required window is still queued,
+                # not finished. Auto-submitting here would release the
+                # lease, silently drop the durable queue place, and send
+                # the ticket to review without its device evidence. Pause
+                # the inactivity accounting exactly like a planned outage:
+                # the grace clock restarts when the wait ends (acquire,
+                # cancel, fail, or expiry), and heartbeat renewal above
+                # keeps the lease alive meanwhile.
+                if lc.get("idle_since") != _fmt(now) or "nudged_at" in lc:
+                    lc["idle_since"] = _fmt(now)
+                    lc.pop("nudged_at", None)
+                    self._lc_write(name, lc)
+                continue
             if st == "done" and not lc.get("worked"):
                 # A completed turn proves the prompt was accepted (some
                 # TUIs finish between two polls and never show `working`).
@@ -2817,6 +2831,20 @@ sys.exit(0 if ok else 1)
             if deps & set(cap.resource_drains(lane)):
                 return lane
         return ""
+
+    def _window_wait_pending(self, t, session: str, epoch: int) -> bool:
+        """#281: this lease holds a durable FIFO place for a required
+        execution window that has not been acquired yet. The worker going
+        idle while queued is waiting, not finished: idle finalization
+        must defer (controller submit refuses the same state)."""
+        if t is None:
+            return False
+        for _rname, q in resources_mod.ticket_window_wait(
+                self.c.state().resource_ledger, t.id):
+            if q.get("session") == session \
+                    and int(q.get("epoch", -1)) == int(epoch):
+                return True
+        return False
 
     @staticmethod
     def _launch_deterministic(e: Exception) -> bool:
