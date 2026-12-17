@@ -68,7 +68,19 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC8 (current)
+### 5.0 RC9 (current)
+
+Version `3.0.0rc9`, tag `v3.0.0rc9` (annotated), source
+`27ea481e7fa47ec180a95cf8fe0a84d79b474a13`. Carries on top of `v3.0.0rc8`:
+cancelled linked tickets retired from objective progress and gate deps
+with scope digest unchanged (#280), and submit plus idle finalization
+refusing/deferring while a durable window wait is pending for the
+current lease (#281). No new event types or payload fields.
+Regression 104/104 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc9.md`. No
+open items at this cut.
+
+### 5.1 RC8 (historical)
 
 Version `3.0.0rc8`, tag `v3.0.0rc8` (annotated), source
 `b374416d9da7bd39ae72cd937d6c7558dcc0261f`. Carries on top of `v3.0.0rc7`:
