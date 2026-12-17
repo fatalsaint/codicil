@@ -71,13 +71,15 @@ remain part of the authorized cutover, not this rehearsal.
 ### 5.0 RC5 (current)
 
 Version `3.0.0rc5`, tag `v3.0.0rc5` (annotated), source
-`0fb4a4aa3861757a7f71942fd61760a20b72bc56`. Carries on top of `v3.0.0rc4`:
+`d04d2cb49042afa25cf1fb43bee22be4f9a98270`. Carries on top of `v3.0.0rc4`:
 the E2BIG-safe prompt transport with deterministic launch halts (#271,
-`4d01817` reworked in `304c7aa`) and the planned-outage idle accounting
-(#270, `304c7aa`). Regression 98/98 at the tagged tree; artifact checksums,
-upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc5.md`. Known
-open items at this cut: #272, #273, #274 (arrived after the authorized
-scope was set; not carried).
+`4d01817` reworked in `304c7aa`), the planned-outage idle accounting
+(#270, `304c7aa`), and the authorized follow-up corrections: scope-policy
+consistency at submission (#272), stale-gate dispatch/corrective handling
+(#273), and window force-close workload termination with verified-
+restoration fencing (#274) - all in `d04d2cb`. Regression 99/99 at the
+tagged tree; artifact checksums, upgrade/compatibility/rollback
+procedures: `RELEASE-v3.0.0rc5.md`. No open items at this cut.
 
 ### 5.1 RC4 (historical)
 

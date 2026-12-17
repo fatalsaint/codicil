@@ -401,12 +401,16 @@ def t_acceptance_timeout_precedence(tmp):
     plan = json.loads((f.state / "acceptance" / "gate-m1-1-e1.plan.json").read_text())
     assert plan["timeout"] == 7, plan
     # an explicit contract bound wins (the gate ticket the planner would pin)
+    # #273: the digest must be the live one - a gate whose scope digest is
+    # stale is now cancelled before dispatch, so a dummy digest would never
+    # reach the timeout path this test exercises.
     c2 = Controller(f)
+    obj2 = next(o for o in obj_mod.load(f.objectives_path) if o.id == "m1")
     c2.add_ticket("gate-x", "gate-m1-2", title="g", role="integrator",
                   question="Q?", acceptance="A?", files=[], deps=[],
                   actor=MAINT, objective="m1", kind="acceptance",
-                  gate_for="m1", scope_digest="d", commands=["true"],
-                  acceptance_timeout=45)
+                  gate_for="m1", scope_digest=obj_mod.scope_digest(c2.state(), obj2),
+                  commands=["true"], acceptance_timeout=45)
     gate2 = c2.state().get("gate-m1-2")
     assert r._prepare_acceptance(gate2, 1, 1, "s-2")
     plan = json.loads((f.state / "acceptance" / "gate-m1-2-e1.plan.json").read_text())

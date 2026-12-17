@@ -8,7 +8,7 @@ validation belong to that project's operations owner, not to this repository.
 ## 1. Release identity
 
 - Version `3.0.0rc5`, release identity: tag `v3.0.0rc5` (annotated), source
-  revision `0fb4a4aa3861757a7f71942fd61760a20b72bc56` on
+  revision `d04d2cb49042afa25cf1fb43bee22be4f9a98270` on
   `phase5-policy-lifecycle`.
 - Immutable identities preserved: `rc-3.0.0rc1`, `v3.0.0rc2`, `v3.0.0rc3`,
   `v3.0.0rc4` are unchanged and were not moved or re-tagged.
@@ -27,11 +27,27 @@ validation belong to that project's operations owner, not to this repository.
     whose `drains` cover the dependency). Grace clocks restart when the
     resource is usable again. Lease renewal, gone-session fencing, and
     reconciler expiry are untouched.
-  - Earlier RC4-carried items (`8b0f916` window prompt guidance, `3625fc0`
-    procedural amendments #269) are unchanged in this record's scope.
-- Platform neutrality: both corrections read only generic capacity
-  primitives (resource ledger, window map, `depends_on`, `drains`). No
-  project, provider, or device-type assumptions.
+  - `d04d2cb` — #272: the native submission paths apply the same scope
+    policy as integration: the declared file list fences only with
+    `[scope] enforce = true`; `[scope] protected` globs are enforced in
+    every mode. An empty declared list no longer deny-fails every change
+    when enforcement is off.
+  - `d04d2cb` — #273: a gate whose objective scope moved is cancelled
+    before dispatch (no device window, no integrator attempt spent), and
+    a stale (administratively invalidated) rejection no longer applies
+    corrective proposals; corrective planning follows substantive
+    rejections only.
+  - `d04d2cb` — #274: force-closing a window terminates the owning session
+    (pane close plus the project's `[harness] abort_command` hook) before
+    the ledger close, so release asks restore hooks to verify a device
+    whose workload was told to stop; a protocol-failing window owner is
+    terminated before the transition is journalled; a resource whose
+    restoration cannot be verified stays quarantined with a visible
+    decision naming the cause.
+- Platform neutrality: all corrections read only generic capacity
+  primitives (resource ledger, window map, `depends_on`, `drains`,
+  policy scope config, project hooks). No project, provider, or
+  device-type assumptions.
 
 ## 2. Artifacts
 
@@ -39,9 +55,9 @@ Built from the tagged tree (`git checkout v3.0.0rc5`); `dist/` is gitignored,
 so these checksums are the authoritative record:
 
 - `codicil-3.0.0rc5-py3-none-any.whl` sha256
-  `8015eef9cbf7325f252eb06f7be153d4c35bbb228735f21fca6e2657051293aa`
+  `be4b633476bc929db76fd4cf359bb98ab199e7deff6bd5ee186d47164d3e8429`
 - `codicil-3.0.0rc5.tar.gz` sha256
-  `3e67a26ca3ea095d17a0e5c6f96c79f395a2269a4a1fe43718a8d379d63209a5`
+  `18f58d0245e8ed14fb5b4aea14cdda8643f687e124879a55a0a281e6c4db0883`
 
 Reproducible build:
 
@@ -65,10 +81,11 @@ carried change above is present in the installed package.
 
 ## 3. Regression evidence
 
-- Full deterministic suite at the tagged tree: 98/98 green (2026-12-17),
-  including the new `tests/test_idle_and_halt_270.py` (4 tests) and the
-  extended herdr spool test (verbatim content, retire cleanup, stale sweep,
-  concurrent sessions).
+- Full deterministic suite at the tagged tree: 99/99 green (2026-12-17),
+  including the new `tests/test_idle_and_halt_270.py` (4 tests),
+  `tests/test_gate_and_window_272_274.py` (9 tests), and the extended herdr
+  spool test (verbatim content, retire cleanup, stale sweep, concurrent
+  sessions).
 - The window suite (13) and procedural-amendment suite (8) from prior cuts
   remain green unchanged.
 
@@ -95,6 +112,16 @@ Behavior notes on upgrade:
   `depends_on` on models or providers; without it nothing changes.
 - The deterministic-launch-halt path activates only when a launch fails
   with errno E2BIG.
+- Submission scope checks now honor `[scope] enforce` / `[scope]
+  protected` exactly as integration does. A fleet running with
+  `enforce = false` and tickets that declare no files will see attempts
+  stop failing on undeclared-but-unprotected paths - that is the defect
+  correction (#272); protected paths remain fenced in every mode.
+- Stale acceptance gates are cancelled before dispatch and no longer
+  generate corrective tickets (#273).
+- Window force-closes now run the project's `[harness] abort_command`
+  for the owning session before releasing the ledger entry (#274);
+  projects without the hook behave as before at the ledger level.
 
 ## 5. Configuration requirements
 
@@ -105,6 +132,8 @@ No new required or optional keys. Relevant existing keys:
 | `[models.<m>] depends_on` / `[providers.<p>] depends_on` | Declares the resources a model's serving depends on; #270 pauses inactivity accounting for agents whose dependencies are under a planned outage. |
 | `[resources.<lane>] drains` | Resources a window on this lane takes down; #270 reads it as the journalled promise of planned unavailability. |
 | `[harness] idle_grace_secs` / `correction_grace_secs` | The clocks #270 pauses and restarts; semantics unchanged otherwise. |
+| `[harness] abort_command` | The generic workload-recovery seam #274 now also drives on window force-close (in addition to lease revocation, #263). |
+| `policy.toml [scope] enforce` / `protected` | Now applied identically at submission and integration (#272). |
 
 ## 6. Compatibility considerations
 
@@ -135,11 +164,8 @@ installed the same way as §4.
 
 ## 8. Known open items at this cut
 
-- #272 (`[scope] enforce=false` ignored by the native finalize path),
-  #273 (stale acceptance gates dispatched; corrective proposals applied to
-  stale rejections), and #274 (window force-close is ledger-only; the
-  owning session and host workload survive) are open and NOT carried by
-  RC5. They arrived after this cut's authorized scope (#270/#271) was set.
+None. #270, #271, #272, #273, and #274 are all carried and closed at this
+cut; the upstream board has no open issues at tagging time.
 
 ## 9. Out of scope for this delivery
 
