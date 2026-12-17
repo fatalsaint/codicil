@@ -354,6 +354,31 @@ def t_press_enter(tmp):
     assert ["agent", "send-keys", "impl-1", "Enter"] in cs, cs
 
 
+def t_prompt_oversize_rides_file(tmp):
+    """#271: the herdr CLI receives the prompt as ONE argv string; past
+    MAX_ARG_STRLEN (128 KiB) exec dies with OSError(7) E2BIG and the stage
+    retried identically forever. The harness must ride a file and send a
+    pointer instead, measured in bytes (multibyte text counts larger)."""
+    log = fake_herdr(tmp)
+    from codic_fleet.harness import HerdrAgents, _PROMPT_ARGV_LIMIT
+    h = HerdrAgents(workspace="codic")
+    h.prompt("impl-1", "small prompt")
+    sent = [c for c in calls(log) if c[:2] == ["agent", "prompt"]]
+    assert sent and sent[-1][3] == "small prompt", \
+        "small prompts must ride argv unchanged"
+    big = "é" * (_PROMPT_ARGV_LIMIT + 1)   # 2 bytes/char: bytes > chars
+    h.prompt("impl-2", big)
+    sent = [c for c in calls(log) if c[:2] == ["agent", "prompt"]]
+    last = sent[-1]
+    assert len(last[3].encode("utf-8")) < 4096, \
+        f"oversized prompt still rode argv ({len(last[3])} chars)"
+    assert "Read the file" in last[3]
+    path = last[3].split()[3]   # "Read the file <path> in full ..."
+    assert Path(path).read_text(encoding="utf-8") == big, \
+        "the file must carry the full prompt verbatim"
+    os.unlink(path)
+
+
 def t_backend_scoping_fails_safe(tmp):
     from codic_fleet.harness import AgentBackend
 
@@ -418,6 +443,7 @@ if __name__ == "__main__":
         ("agent model config carries the variant", t_write_agent_model_config),
         ("boot planner gets project pin (#194)", t_boot_planner_gets_project_pin),
         ("explicit enter after prompt", t_press_enter),
+        ("oversized prompt rides a file (#271)", t_prompt_oversize_rides_file),
         ("prompt submission contract", t_prompt_submission_contract),
     ]:
         check(name, fn)

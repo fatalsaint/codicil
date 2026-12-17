@@ -15,9 +15,15 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+# #271: Linux caps one argv string at MAX_ARG_STRLEN = 128 KiB. Keep headroom
+# for the rest of the herdr command line.
+_PROMPT_ARGV_LIMIT = 96 * 1024
 
 
 class HarnessError(Exception):
@@ -160,7 +166,13 @@ class HerdrAgents:
         loading lands on a spinner and is lost (observed repeatedly -
         sessions settling idle seconds after launch with no task, the same
         startup race behind the fleet's dead architect sessions, #169).
-        A vanished agent breaks out and the send fails naturally."""
+        A vanished agent breaks out and the send fails naturally.
+
+        #271: a single argv string caps at 128 KiB (Linux MAX_ARG_STRLEN) and
+        the herdr CLI receives the prompt as one argv string, so an assembled
+        prompt past the cap died with OSError(7) E2BIG at exec and the stage
+        retried identically forever. Same remedy as #229's headless path: the
+        prompt rides a file the agent reads; argv carries only a pointer."""
         validate_name(name)
         deadline = time.time() + wait_ready
         while time.time() < deadline:
@@ -168,6 +180,15 @@ class HerdrAgents:
             if a is None or a.get("interactive_ready"):
                 break
             time.sleep(1.0)
+        if len(text.encode("utf-8", "replace")) > _PROMPT_ARGV_LIMIT:
+            with tempfile.NamedTemporaryFile(
+                    "w", suffix=".md", prefix="codic-prompt-", delete=False,
+                    encoding="utf-8", errors="replace") as fh:
+                fh.write(text)
+                prompt_file = fh.name
+            text = (f"Read the file {prompt_file} in full and follow the "
+                    "instructions it contains exactly. Do not edit or delete "
+                    "that file.")
         self._json(["agent", "prompt", name, text], timeout=60)
 
     def press_enter(self, name: str) -> None:
