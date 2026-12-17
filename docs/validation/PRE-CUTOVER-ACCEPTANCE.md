@@ -68,7 +68,19 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC7 (current)
+### 5.0 RC8 (current)
+
+Version `3.0.0rc8`, tag `v3.0.0rc8` (annotated), source
+`b374416d9da7bd39ae72cd937d6c7558dcc0261f`. Carries on top of `v3.0.0rc7`:
+live recovery resolvers stay recognized through reconciliation with
+duplicate dispatch blocked (#278), and failed resource re-verification
+re-quarantines per round with the decision held until verified free
+(#279). No new event types or payload fields (derived gen only).
+Regression 103/103 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc8.md`. No
+open items at this cut.
+
+### 5.1 RC7 (historical)
 
 Version `3.0.0rc7`, tag `v3.0.0rc7` (annotated), source
 `52abe19c9fee33cac38a5b8d8b014d54f2b23d4e`. Carries on top of `v3.0.0rc6`:
