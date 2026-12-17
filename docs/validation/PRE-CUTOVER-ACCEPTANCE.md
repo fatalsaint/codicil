@@ -68,7 +68,18 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC9 (current)
+### 5.0 RC10 (current)
+
+Version `3.0.0rc10`, tag `v3.0.0rc10` (annotated), source
+`c73249b456b37b77467ffdfc3acbd53e23ef17eb`. Carries on top of `v3.0.0rc9`:
+plan application and boot validate objective ticket references against
+the journal plus proposal adds before writing `objectives.toml` or
+proposing (#282). No new event types or payload fields.
+Regression 105/105 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc10.md`. No
+open items at this cut.
+
+### 5.1 RC9 (historical)
 
 Version `3.0.0rc9`, tag `v3.0.0rc9` (annotated), source
 `27ea481e7fa47ec180a95cf8fe0a84d79b474a13`. Carries on top of `v3.0.0rc8`:
