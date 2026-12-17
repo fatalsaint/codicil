@@ -272,7 +272,8 @@ def cmd_run(f: Codic, a) -> int:
         be = AgentBackend(session=str(hc.get("herdr_session", "")),
                           workspace=str(hc.get("workspace", "codic")),
                           start_timeout_secs=int(
-                              hc.get("start_timeout_secs", 60) or 60))
+                              hc.get("start_timeout_secs", 60) or 60),
+                          spool_dir=str(Path(f.state) / "prompt-spool"))
         merge = GitMergeBackend(f.repo)
     else:
         be = backend_mod.get_backend(backend_name, f)
@@ -412,13 +413,15 @@ def cmd_attempts(f: Codic, a) -> int:
     by consecutive non-substantive attempt failures (#158). Amending the
     contract already re-opens attempts (a new digest restarts the chain);
     use this when retrying the unchanged contract is now reasonable. Also
-    re-arms architect scoping paused by repeated launch failures (#169)."""
-    from .runner import clear_scope_retries
+    re-arms architect scoping paused by repeated launch failures (#169)
+    and stage guards held by deterministic launch halts (#271)."""
+    from .runner import clear_scope_retries, clear_stage_guards
     c = _controller(f)
     out = c.attempts_clear(_op(a), a.id, actor=MAINT)
     scoped = clear_scope_retries(f, a.id)
-    print(json.dumps({"cleared": (not out.deduped) or scoped, "ok": True,
-                      "ticket": a.id}, sort_keys=True))
+    guarded = clear_stage_guards(f, a.id)   # #271: re-arm halted stages
+    print(json.dumps({"cleared": (not out.deduped) or scoped or guarded,
+                      "ok": True, "ticket": a.id}, sort_keys=True))
     return 0
 
 def cmd_status(f: Codic, a) -> int:

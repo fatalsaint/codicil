@@ -23,6 +23,7 @@ leaks capacity, and never trusts a stray session.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -36,6 +37,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 from codic import blockers, contracts, eligibility, fs, laws, model, objectives as obj_mod, planning
+from codic import resources as resources_mod
 from . import attloop, cache_gc, handoff as handoff_mod, worktree
 from . import backend as backend_mod
 from .backend import BackendError
@@ -216,6 +218,22 @@ def clear_scope_retries(f, tid: str) -> bool:
         fs.atomic_write(Path(f.state) / "lifecycle" / "scope_retries.json",
                         json.dumps(notes, sort_keys=True))
     return had
+
+
+def clear_stage_guards(f, tid: str) -> int:
+    """#271: re-arm every stage guard held against a ticket. Guards are
+    keyed kind:ticket:evidence and otherwise only reopen on an evidence
+    change; a deterministic launch halt (which never produces new
+    evidence) needs the same operator verb that re-arms attempts."""
+    path = Path(f.state) / "lifecycle" / "guards.json"
+    try:
+        guards = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return 0
+    kept = {k: v for k, v in guards.items() if k.split(":")[1:2] != [str(tid)]}
+    if len(kept) != len(guards):
+        fs.atomic_write(path, json.dumps(kept, sort_keys=True))
+    return len(guards) - len(kept)
 
 
 def read_corrections(f) -> dict:
@@ -476,6 +494,12 @@ class Runner:
                 self.agents.ensure_workspace(str(self.c.f.repo))
             except Exception:  # noqa: BLE001
                 pass
+            # #271: crash-safety sweep - spooled prompts belong to live
+            # sessions (retire clears them); stale files from a dead runner
+            # would otherwise accumulate forever.
+            sweep = getattr(self.agents, "sweep_spool", None)
+            if sweep:
+                sweep()
         ticks = 0
         while True:
             blocked = self.tick().get("blocked") or {}
@@ -765,13 +789,14 @@ sys.exit(0 if ok else 1)
                     + self._role_skill_text("integrator"))
                 if fc.coding_agent(self.c.capacity, kind).get("submit_enter"):
                     self.agents.press_enter(agent)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 try:
                     self.c.worker_end(
                         f"wend-{agent}-{uuid.uuid4().hex[:8]}", agent,
                         actor=INTEG)
                 except Rejection:
                     pass
+                self._launch_halt("acceptance", t, e)   # #271
                 return False
             self.intents.record(f"launch-{t.id}-{attempt}", kind="acceptance",
                                 ticket=t.id, session=agent, cmd=[],
@@ -1697,6 +1722,7 @@ sys.exit(0 if ok else 1)
             except Rejection:
                 pass
             self._launch_failed(t.id, f"agent launch: {e}")
+            self._launch_halt("worker", t, e)   # #271: visible on determinism
             return False
         op = f"launch-{t.id}-{attempt}"
         self.intents.remove(op)   # clears any pending_resource marker
@@ -1774,6 +1800,8 @@ sys.exit(0 if ok else 1)
                         actor=REV)
                 except Rejection:
                     pass
+                if self._launch_halt("review", t, e):
+                    continue   # #271: bounded and decided, no identical retry
                 self._blocked_note("review", t.id, Rejection(str(e)))
                 continue
             diff = ("" if str(t.contract.get("kind", "")) == "validation" else
@@ -1932,6 +1960,7 @@ sys.exit(0 if ok else 1)
                         actor=APP)
                 except Rejection:
                     pass
+                self._launch_halt("approve", t, e)   # #271: bounded + decided
                 continue
             self.intents.record(f"approve-{t.id}-{c8}", kind="approve", ticket=t.id,
                                 session=agent, cmd=[], cwd=str(reviewdir),
@@ -2202,6 +2231,21 @@ sys.exit(0 if ok else 1)
                 continue
             # idle / done: the turn has settled. Start or read the window.
             lc = self._lc_read(name)
+            if self._planned_outage(env):
+                # #270: the silence belongs to the backend, not the agent.
+                # A journalled planned outage (operator drain, or a window
+                # claim that drains a resource this session's model depends
+                # on) makes the agent unable to answer: the correction
+                # would be a doomed retry and the fence would burn an
+                # attempt for a scheduled event. Pause the inactivity
+                # accounting - the grace clock restarts from the moment the
+                # resource is usable again. Lease renewal above, gone-
+                # session fencing, and reconciler expiry are untouched.
+                if lc.get("idle_since") != _fmt(now) or "nudged_at" in lc:
+                    lc["idle_since"] = _fmt(now)
+                    lc.pop("nudged_at", None)
+                    self._lc_write(name, lc)
+                continue
             if st == "done" and not lc.get("worked"):
                 # A completed turn proves the prompt was accepted (some
                 # TUIs finish between two polls and never show `working`).
@@ -2454,6 +2498,69 @@ sys.exit(0 if ok else 1)
         d.mkdir(parents=True, exist_ok=True)
         fs.atomic_write(d / "orphans.json", json.dumps(notes, sort_keys=True))
 
+    def _planned_outage(self, env: dict) -> str:
+        """#270: name a journalled planned outage covering a resource this
+        session's model depends on (model.depends_on / provider.depends_on).
+        Two journalled shapes count: a drained dependency (operator drain or
+        a claim-time window that marked its lane's drains), and an open
+        execution-scoped window on a lane whose `drains` include the
+        dependency - the window's pre-exec hook is what stops the service,
+        and the lane's drain list is the journalled promise it will.
+        Quarantine is NOT planned unavailability and does not pause; the
+        lease deadline stays the backstop for any long outage."""
+        model = str(env.get("model") or "")
+        if not model:
+            return ""
+        cap = self.c.capacity
+        deps = set(fc.model_resources(cap, model))
+        if not deps:
+            return ""
+        ledger = self.c.state().resource_ledger
+        for r in sorted(deps):
+            if (ledger.get(r) or {}).get("drained"):
+                return r
+        for lane, _session, _w in resources_mod.open_windows(ledger):
+            if deps & set(cap.resource_drains(lane)):
+                return lane
+        return ""
+
+    @staticmethod
+    def _launch_deterministic(e: Exception) -> bool:
+        """#271: a failure that repeats identically for identical inputs.
+        E2BIG (argument list too long) is the observed one: no retry can
+        succeed until the inputs or the transport change."""
+        return isinstance(e, OSError) and getattr(e, "errno", None) == errno.E2BIG
+
+    def _launch_halt(self, kind: str, t, e: Exception) -> bool:
+        """#271: classify a stage launch failure. Deterministic failures
+        bump the stage guard (bounded: GUARD_CAP identical retries, then
+        the stage stops re-dispatching until an evidence change or
+        `codic attempts clear`) and open one visible decision naming the
+        cause - never an endless silent retry loop. Transient failures
+        return False and stay on the existing per-stage retry path."""
+        if not self._launch_deterministic(e):
+            return False
+        self._guard_bump(kind, t)
+        try:
+            self.c.decision_open(
+                f"launchhalt-{kind}-{t.id}",
+                {"id": f"launch-halt:{kind}:{t.id}", "kind": "infra",
+                 "severity": "warning",
+                 "subject": (f"ticket {t.id}: {kind} launch halted "
+                             "(deterministic failure)"),
+                 "reason": (f"launch failed deterministically: {repr(e)[-300:]}"
+                            " - retrying identical inputs cannot succeed"),
+                 "tickets": [str(t.id)],
+                 "actions": [
+                     "shrink [context] budgets or the ticket's diff if the "
+                     "failure names an argument-size limit",
+                     f"codic attempts clear {t.id} re-arms the stage",
+                     "or amend the ticket: new inputs re-arm the stage"]},
+                actor=CONT)
+        except Rejection:
+            pass   # decision already open for this stage
+        return True
+
     def _launch_failed(self, tid: str, reason: str) -> None:
         """One more consecutive launch failure for this ticket. At
         model.LAUNCH_LIMIT the scheduler stops claiming it and the blocker
@@ -2548,6 +2655,9 @@ sys.exit(0 if ok else 1)
             self.agents.stop(name)
         except Exception:  # noqa: BLE001
             pass
+        clear = getattr(self.agents, "clear_spool", None)
+        if clear:   # #271: the session is done with its spooled prompt
+            clear(name)
         backend_mod.run_abort_hook(self.c.capacity, name, self.c.f.root)
         clone = str(intent.get("cwd") or "")
         if ("/.codic/state/reviews/" in clone
@@ -3619,6 +3729,8 @@ sys.exit(0 if ok else 1)
         surface it in the blocked report."""
         print(f"recover launch failed for ticket {t.id} ({agent}): {exc!r}",
               file=sys.stderr)
+        if self._launch_halt("recover", t, exc):
+            return   # #271: bounded and decided, no identical retry
         self._guard_bump("recover", t)
         self._blocked_note("recover", t.id,
                            Rejection(f"integrator launch failed: {exc!r}"))
@@ -4082,6 +4194,7 @@ sys.exit(0 if ok else 1)
         except Exception as e:  # noqa: BLE001 - infra, but never silent
             print(f"scope launch failed for ticket {t.id} ({agent}): {e!r}",
                   file=sys.stderr)
+            self._launch_halt("scope", t, e)   # #271: visible on determinism
             count = self._scope_retry_bump(t)
             try:
                 self.c.scope_launch_failed(

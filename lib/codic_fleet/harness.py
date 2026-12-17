@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
@@ -37,10 +38,20 @@ def validate_name(name: str) -> str:
 
 
 class HerdrAgents:
+    # longer than any bounded turn (gate timeouts, lease TTLs); a spool file
+    # older than this has no live session (#271)
+    _SPOOL_RETENTION_SECS = 6 * 3600
+
     def __init__(self, session: str = "", workspace: str = "codic",
-                 start_timeout_secs: int = 60):
+                 start_timeout_secs: int = 60, spool_dir=None):
         self.session = session
         self.workspace = workspace or "codic"
+        # #271: where oversized prompts ride (see prompt()). The runner
+        # points this at the project's state dir so retire-time cleanup
+        # and the startup sweep see one bounded directory; standalone
+        # callers (CLI verbs) get a shared temp location.
+        self.spool_dir = Path(spool_dir) if spool_dir else \
+            Path(tempfile.gettempdir()) / "codic-prompt-spool"
         # #203: a fresh recovery worktree can take longer than a minute to
         # bring the TUI up (cold model cache, large tree); the hardcoded
         # 60s readiness turned slow starts into silent launch failures.
@@ -168,11 +179,13 @@ class HerdrAgents:
         startup race behind the fleet's dead architect sessions, #169).
         A vanished agent breaks out and the send fails naturally.
 
-        #271: a single argv string caps at 128 KiB (Linux MAX_ARG_STRLEN) and
-        the herdr CLI receives the prompt as one argv string, so an assembled
-        prompt past the cap died with OSError(7) E2BIG at exec and the stage
-        retried identically forever. Same remedy as #229's headless path: the
-        prompt rides a file the agent reads; argv carries only a pointer."""
+        #271 transport: herdr's `agent prompt` takes the text as ONE argv
+        string, Linux caps one argv string at MAX_ARG_STRLEN (128 KiB), and
+        the CLI offers no stdin transport - so this adapter's supported
+        equivalent is a spool file: past the headroom the full prompt rides
+        the file (written verbatim, UTF-8) and argv carries only a pointer.
+        Transport is a per-harness decision - the headless worker launcher
+        rides its own mechanism (#229); neither assumes the other's."""
         validate_name(name)
         deadline = time.time() + wait_ready
         while time.time() < deadline:
@@ -181,15 +194,43 @@ class HerdrAgents:
                 break
             time.sleep(1.0)
         if len(text.encode("utf-8", "replace")) > _PROMPT_ARGV_LIMIT:
-            with tempfile.NamedTemporaryFile(
-                    "w", suffix=".md", prefix="codic-prompt-", delete=False,
-                    encoding="utf-8", errors="replace") as fh:
-                fh.write(text)
-                prompt_file = fh.name
-            text = (f"Read the file {prompt_file} in full and follow the "
-                    "instructions it contains exactly. Do not edit or delete "
-                    "that file.")
+            text = self._spool_prompt(name, text)
         self._json(["agent", "prompt", name, text], timeout=60)
+
+    def _spool_prompt(self, name: str, text: str) -> str:
+        """Write the oversized prompt to the session's spool file and
+        return the pointer prompt. One file per session name: concurrent
+        launches are distinct sessions, and a re-prompt to the same session
+        supersedes its previous spool - the pointer always names the file
+        holding the CURRENT prompt."""
+        self.spool_dir.mkdir(parents=True, exist_ok=True)
+        self.sweep_spool()
+        path = self.spool_dir / f"{name}.md"
+        path.write_text(text, encoding="utf-8")
+        return (f"Read the file {path} in full and follow the instructions "
+                "it contains exactly. Do not edit or delete that file.")
+
+    def sweep_spool(self) -> None:
+        """Crash-safety cleanup: a spooled prompt belongs to a live session
+        (retire-time clear_spool is the primary path). A file older than the
+        retention cannot - sweep it so the directory stays bounded."""
+        cutoff = time.time() - self._SPOOL_RETENTION_SECS
+        try:
+            for p in self.spool_dir.glob("*.md"):
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        p.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def clear_spool(self, name: str) -> None:
+        """Retire-time cleanup: the session is finished with its spool."""
+        try:
+            (self.spool_dir / f"{name}.md").unlink()
+        except OSError:
+            pass
 
     def press_enter(self, name: str) -> None:
         """Some TUIs (omp) receive the prompt text but not the final newline
@@ -255,9 +296,16 @@ class AgentBackend:
     name = "herdr"
 
     def __init__(self, session: str = "", workspace: str = "codic",
-                 start_timeout_secs: int = 60):
+                 start_timeout_secs: int = 60, spool_dir=None):
         self.agents = HerdrAgents(session=session, workspace=workspace,
-                                  start_timeout_secs=start_timeout_secs)
+                                  start_timeout_secs=start_timeout_secs,
+                                  spool_dir=spool_dir)
+
+    def sweep_spool(self) -> None:
+        self.agents.sweep_spool()
+
+    def clear_spool(self, name: str) -> None:
+        self.agents.clear_spool(name)
 
     def available(self) -> bool:
         return self.agents.available()

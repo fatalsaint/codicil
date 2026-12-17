@@ -20,6 +20,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -357,11 +358,15 @@ def t_press_enter(tmp):
 def t_prompt_oversize_rides_file(tmp):
     """#271: the herdr CLI receives the prompt as ONE argv string; past
     MAX_ARG_STRLEN (128 KiB) exec dies with OSError(7) E2BIG and the stage
-    retried identically forever. The harness must ride a file and send a
-    pointer instead, measured in bytes (multibyte text counts larger)."""
+    retried identically forever. The adapter's supported transport is a
+    spool file: the full prompt rides the file verbatim (byte-measured,
+    multibyte counts larger), argv carries only a pointer, and the spool
+    is bounded - retire clears the session's file, the sweep reaps stale
+    ones, concurrent sessions never collide."""
     log = fake_herdr(tmp)
     from codic_fleet.harness import HerdrAgents, _PROMPT_ARGV_LIMIT
-    h = HerdrAgents(workspace="codic")
+    spool = tmp / "spool"
+    h = HerdrAgents(workspace="codic", spool_dir=spool)
     h.prompt("impl-1", "small prompt")
     sent = [c for c in calls(log) if c[:2] == ["agent", "prompt"]]
     assert sent and sent[-1][3] == "small prompt", \
@@ -374,9 +379,40 @@ def t_prompt_oversize_rides_file(tmp):
         f"oversized prompt still rode argv ({len(last[3])} chars)"
     assert "Read the file" in last[3]
     path = last[3].split()[3]   # "Read the file <path> in full ..."
+    assert path == str(spool / "impl-2.md"), "spool is per-session"
     assert Path(path).read_text(encoding="utf-8") == big, \
         "the file must carry the full prompt verbatim"
-    os.unlink(path)
+    # re-prompt supersedes the same session's spool (pointer names it)
+    h.prompt("impl-2", "x" * (_PROMPT_ARGV_LIMIT + 1))
+    # retire-time cleanup
+    h.clear_spool("impl-2")
+    assert not Path(path).exists(), "retire must reclaim the session spool"
+    # crash-safety sweep: stale files reaped, fresh ones kept
+    stale = spool / "ghost.md"
+    stale.write_text("x")
+    old = time.time() - 7 * 3600
+    os.utime(stale, (old, old))
+    h.prompt("impl-3", "x" * (_PROMPT_ARGV_LIMIT + 1))
+    assert not stale.exists(), "the sweep must reap stale spools"
+    assert (spool / "impl-3.md").exists(), "fresh spools must survive"
+    # concurrent launches: distinct sessions, distinct spools
+    import threading
+    errs: list = []
+
+    def go(n):
+        try:
+            h.prompt(f"par-{n}", (f"payload-{n}-") * 40000)
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+
+    ts = [threading.Thread(target=go, args=(n,)) for n in (1, 2)]
+    for th in ts:
+        th.start()
+    for th in ts:
+        th.join()
+    assert not errs, errs
+    assert "payload-1-" in (spool / "par-1.md").read_text()
+    assert "payload-2-" in (spool / "par-2.md").read_text()
 
 
 def t_backend_scoping_fails_safe(tmp):

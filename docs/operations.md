@@ -61,6 +61,23 @@ codic ticket amend T42 --procedural --question "clarified: use the run log alrea
 
 It updates the contract text and revision while keeping the active lease, the qualification (or maintainer override), and any recorded verdict: the digest-keyed qualification re-binds to the new digest instead of dying, so a clarification costs no architect re-scope and never orphans a running worker. The mechanism is refused outright - and tells you to amend without the flag - if the change touches the substantive core: acceptance criteria, file scope, role, ticket kind, gate definition, resource requirements, or dependencies. Evidence integrity is untouched: verdicts are bound to commits, and a procedural amendment neither clears nor re-binds them.
 
+## Planned outages and halted launches
+
+When a resource an agent's model depends on (`depends_on` on the model or its
+provider) goes down for a planned, journalled reason - an operator drain, or
+an open window on a lane whose `drains` include it - the runner pauses that
+agent's inactivity accounting: no correction prompt is sent and no attempt is
+fenced for silence the backend caused. The grace clocks restart when the
+resource is usable again. Lease expiry and dead-session fencing are never
+paused.
+
+A launch failure that cannot succeed on the same inputs (E2BIG: the assembled
+prompt exceeded the OS argument limit) halts its stage after bounded retries
+and opens a decision naming the cause instead of retrying forever. Oversized
+prompts normally ride the harness spool automatically; if a halt still
+appears, shrink `[context]` budgets or the ticket's diff, then
+`codic attempts clear <id>` re-arms the stage.
+
 ## Work with managed devices
 
 Use `codic resources` to inspect the resource ledger. A drain suspends new reservations without preempting existing holders. A quarantined device needs verified recovery before you let new work use it. The [deployment guide](../deploy/README.md) covers hook verification, read-only queries, and what to do when admission state is unknown.
