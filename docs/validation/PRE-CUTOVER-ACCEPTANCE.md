@@ -68,7 +68,18 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC5 (current)
+### 5.0 RC6 (current)
+
+Version `3.0.0rc6`, tag `v3.0.0rc6` (annotated), source
+`a4a8141d19655acfe726eb183b8e77006ac2de7b`. Carries on top of `v3.0.0rc5`:
+execution-scoped `window.open` applies the lane's declared `drains` in
+the same event (#276), lifting exactly the drains it marked after
+verified restoration when the lane needs it, and never claiming or
+clearing a manual drain. Regression 101/101 at the tagged tree; artifact
+checksums, upgrade/compatibility/rollback procedures:
+`RELEASE-v3.0.0rc6.md`. No open items at this cut.
+
+### 5.1 RC5 (historical)
 
 Version `3.0.0rc5`, tag `v3.0.0rc5` (annotated), source
 `bd45dbee631d329dbe3ac37c8974ecee80d67b1c`. Carries on top of `v3.0.0rc4`:
