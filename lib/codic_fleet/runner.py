@@ -462,6 +462,17 @@ class Runner:
         report = reconcile(self.c, self.backend, now=now, supervisor=self.sup)
         report["finalized"] = self._finalize_agents()
         report["acceptance"] = self._acceptance()
+        # #277: under contention, pending assessment/integration work goes
+        # before ADDITIONAL implementation claims (aging-bounded, see
+        # _assess_first). Implements still run later in this same tick
+        # with whatever slots remain.
+        assess_first, claimable_ids, backlog_present = self._assess_first()
+        if assess_first:
+            self._blocked.pop("review", None)
+            report["reviewed"] = self._dispatch_reviews()
+            self._blocked.pop("approve", None)
+            report["approved"] = self._dispatch_approvals()
+            report["merged"] = self._merge()
         # A blocked note describes the CURRENT tick only: if the failure
         # shape changes (capacity opens, then the launch itself breaks) a
         # stale "capacity limit 0" note would mislead the operator. Each
@@ -470,13 +481,16 @@ class Runner:
         report["scheduled"] = self._schedule()
         report["acceptance_run"] = self._acceptance_execution()
         report["resources"] = self._resources()
+        report["window_yields"] = self._window_yields()
         report["cache_gc"] = self._cache_gc()
         report["budgets"] = self._budgets()
-        self._blocked.pop("review", None)
-        report["reviewed"] = self._dispatch_reviews()
-        self._blocked.pop("approve", None)
-        report["approved"] = self._dispatch_approvals()
-        report["merged"] = self._merge()
+        if not assess_first:
+            self._blocked.pop("review", None)
+            report["reviewed"] = self._dispatch_reviews()
+            self._blocked.pop("approve", None)
+            report["approved"] = self._dispatch_approvals()
+            report["merged"] = self._merge()
+        self._assess_defer_update(claimable_ids, backlog_present)
         self._blocked.pop("recover", None)
         report["recovered"] = self._recover()
         report["scoped"] = self._scope_tickets()
@@ -1310,10 +1324,19 @@ sys.exit(0 if ok else 1)
                                 lease_epoch=out.result["lease_epoch"])
             # If the ticket needs a resource with pre-execution hooks, the
             # worker waits until that resource is ready (driven by _resources);
-            # otherwise launch immediately.
+            # otherwise launch immediately. #277: a provider drained since
+            # admission defers the same way - the pending marker makes
+            # _resources relaunch once the provider is usable again.
             res = out.result.get("resources") or []
             needs_pre = any(self.c.capacity.resource_hooks(r).get("pre_exec") for r in res)
-            if needs_pre:
+            if needs_pre or self._model_drained(out.result.get("model") or ""):
+                penv = dict(env)
+                penv["pending_resource"] = "1"
+                self.intents.remove(f"launch-{t.id}-{attempt}")
+                self.intents.record(f"launch-{t.id}-{attempt}", kind="worker",
+                                    ticket=t.id, session=session, cmd=cmd,
+                                    cwd=self.cwd, env=penv,
+                                    lease_epoch=out.result["lease_epoch"])
                 continue
             if self._launch(session, cmd, env):
                 launched.append(t.id)
@@ -1502,7 +1525,8 @@ sys.exit(0 if ok else 1)
             # the hooks run under their supervisor; this pass defers the
             # pane, and _resources starts it once the lane reports ready.
             res = out.result.get("resources") or []
-            if any(cap.resource_hooks(r).get("pre_exec") for r in res) \
+            if (any(cap.resource_hooks(r).get("pre_exec") for r in res)
+                    or self._model_drained(launcher_model)) \
                     and not self._lane_ready(res):
                 self.intents.record(
                     f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
@@ -1674,6 +1698,14 @@ sys.exit(0 if ok else 1)
             "2. Run the device workload only after step 1 exits 0.\n"
             f"3. Release: `{pre} close {t.id} --resource {dev} --worker "
             f"{worker} --epoch {epoch}`\n"
+            f"Waiting takes a durable FIFO place: `--wait` enqueues before "
+            f"polling, so your turn is journal order, not poll speed. If "
+            f"you abandon a wait, cancel it: `{pre} cancel {t.id} "
+            f"--resource {dev} --worker {worker} --epoch {epoch}`. The "
+            f"runner may send a cooperative yield advisory when your "
+            f"window's drains block assessment work - close at your next "
+            f"safe workload boundary if you can; it is advisory, never a "
+            f"forced preemption.\n"
             f"Inspect what you hold with `{pre} status {t.id}`. Never run "
             "device work without an open window, and close the window "
             "before submitting: submission is refused while a window is "
@@ -1703,13 +1735,32 @@ sys.exit(0 if ok else 1)
                 f"- bound to: ticket {t.id}, attempt {epoch}, session "
                 f"{session}, expires in 24h")
 
+    def _model_drained(self, model: str) -> str:
+        """#277: the resource a model's current ledger state names as
+        drained at THIS moment (fresh read), or ''. Admission-time
+        observations go stale the instant a window opens; every launch
+        path re-checks immediately before starting an agent so a stale
+        selection cannot authorize a launch against a stopped provider."""
+        if not model:
+            return ""
+        led = self.c.state().resource_ledger
+        for r in fc.model_resources(self.c.capacity, model):
+            if (led.get(r) or {}).get("drained"):
+                return r
+        return ""
+
     def _lane_ready(self, res: list[str]) -> bool:
         """#210: a resource with pre-exec hooks is only workable once the
         hooks ran for its holders (phase ready); `free` means nobody has
         brought it up yet. A hookless resource is workable whenever it is
-        not mid-acquisition/draining/quarantined."""
+        not mid-acquisition/draining/quarantined. #277: a drained
+        resource is never workable - deferred launches re-check here, so
+        a stale admission observation cannot start an agent against a
+        provider a window has since drained."""
         led = self.c.state().resource_ledger
         for r in res:
+            if (led.get(r) or {}).get("drained"):
+                return False
             ph = led.get(r, {}).get("phase", "free")
             if self.c.capacity.resource_hooks(r).get("pre_exec"):
                 if ph != "ready":
@@ -1736,6 +1787,21 @@ sys.exit(0 if ok else 1)
             clone = worktree.ensure(self.c.f.repo, t.id, epoch, base)
             self._write_agent_model(clone, launcher_model)
             kind = fc.agent_kind(cap, launcher_model)
+            # #277 race re-check: the provider may have drained while the
+            # clone was prepared (admission observed it up at claim). Do
+            # not start an agent against a stopped provider: leave a
+            # pending intent for the deferred pass, no attempt burned.
+            drained_r = self._model_drained(launcher_model)
+            if drained_r:
+                self.intents.record(
+                    f"launch-{t.id}-{attempt}", kind="worker", ticket=t.id,
+                    session=session, cmd=[], cwd=str(clone),
+                    env={"model": launcher_model, "commit": "",
+                         "worker": worker, "base": base,
+                         "attempt": str(attempt),
+                         "pending_resource": "1"},
+                    lease_epoch=epoch)
+                return False
             self.agents.start(session, kind, str(clone),
                               args=agent_worker.native_agent_args(cap,
                                                                   launcher_model),
@@ -1850,6 +1916,23 @@ sys.exit(0 if ok else 1)
                 if self._launch_halt("review", t, e):
                     continue   # #271: bounded and decided, no identical retry
                 self._blocked_note("review", t.id, Rejection(str(e)))
+                continue
+            # #277: provider may have drained during clone preparation.
+            # Never start the pane against a stopped provider: release
+            # the reservation and hold the review for a later tick.
+            drained_r = self._model_drained(model or "")
+            if drained_r:
+                worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
+                try:
+                    self.c.worker_end(
+                        f"wend-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                        actor=REV)
+                except Rejection:
+                    pass
+                self._blocked_note(
+                    "review", t.id,
+                    Rejection(f"model provider resource {drained_r!r} drained "
+                              "before launch; holding the review (#277)"))
                 continue
             diff = ("" if str(t.contract.get("kind", "")) == "validation" else
                     subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
@@ -1969,6 +2052,22 @@ sys.exit(0 if ok else 1)
                 except Rejection:
                     pass
                 self._blocked_note("approve", t.id, Rejection(str(e)))
+                continue
+            # #277: provider may have drained during clone preparation
+            # (see _dispatch_reviews_native).
+            drained_r = self._model_drained(model or "")
+            if drained_r:
+                worktree.cleanup(worktree.review_path(self.c.f.repo, agent))
+                try:
+                    self.c.worker_end(
+                        f"wend-{agent}-{uuid.uuid4().hex[:8]}", agent,
+                        actor=APP)
+                except Rejection:
+                    pass
+                self._blocked_note(
+                    "approve", t.id,
+                    Rejection(f"model provider resource {drained_r!r} drained "
+                              "before launch; holding the approval (#277)"))
                 continue
             diff = ("" if str(t.contract.get("kind", "")) == "validation" else
                     subprocess.run(["git", "-C", str(self.c.f.repo), "show", t.commit],
@@ -2544,6 +2643,154 @@ sys.exit(0 if ok else 1)
         d = self.c.f.state / "lifecycle"
         d.mkdir(parents=True, exist_ok=True)
         fs.atomic_write(d / "orphans.json", json.dumps(notes, sort_keys=True))
+
+    def _assess_first(self) -> tuple[bool, set, bool]:
+        """#277: should this tick dispatch pending reviews/approvals/
+        integration before new implementation claims? True when assessment
+        backlog exists and no claimable implement ticket has already been
+        deferred twice by assessment-first ticks (aging bound: implements
+        are delayed, never starved - and implements still run later in
+        the same tick with remaining slots). Returns (first, claimable
+        implement ids, backlog_present)."""
+        try:
+            st = self.c.state()
+        except Exception:  # noqa: BLE001 - ordering must never break a tick
+            return False, set(), False
+        if getattr(st, "admission", "") != "running":
+            return False, set(), False
+        backlog = any(t.status in ("review_ready", "approval_ready",
+                                   "merge_ready")
+                      and not t.held and not t.quarantined
+                      for t in st.tickets.values())
+        if not backlog:
+            return False, set(), False
+        try:
+            ready = eligibility.claimable(st)
+        except Exception:  # noqa: BLE001
+            ready = []
+        ids = {t.id for t in ready}
+        defers = self._lc_read("assess_defer")
+        aged = any(int(defers.get(i, 0) or 0) >= 2 for i in ids)
+        return (not aged), ids, True
+
+    def _assess_defer_update(self, claimable_ids: set,
+                             backlog_present: bool) -> None:
+        """#277: aging bookkeeping for _assess_first. Claimable implements
+        that did not launch while backlog existed accrue deferral; two
+        deferrals restore implement-first order next tick."""
+        defers = self._lc_read("assess_defer")
+        if not backlog_present:
+            if defers:
+                self._lc_write("assess_defer", {})
+            return
+        st = self.c.state()
+        dirty = False
+        for tid in list(defers):
+            if tid not in claimable_ids:
+                defers.pop(tid, None)
+                dirty = True
+        for tid in claimable_ids:
+            t = st.tickets.get(tid)
+            if t is not None and t.status == "proposed" and not t.leased_to:
+                defers[tid] = int(defers.get(tid, 0) or 0) + 1
+                dirty = True
+            elif tid in defers:
+                defers.pop(tid, None)
+                dirty = True
+        if dirty:
+            self._lc_write("assess_defer", defers)
+
+    def _window_yields(self) -> list[str]:
+        """#277: cooperative yield advisories. An open execution window
+        held past the lane's fairness horizon while displaced assessment
+        backlog waits gets ONE advisory per window: a visible decision, a
+        lifecycle note, and a best-effort prompt to the holder session.
+        Advisory only - the holder closes at its next safe boundary if it
+        can; nothing here fences, expires, or preempts it (the existing
+        max-hold wedge and lease fencing remain the safety mechanisms).
+        Fairness limits: a holder that cannot safely yield keeps the lane
+        until its workload phase ends or safety expiry intervenes; the
+        decision records that openly."""
+        cap = self.c.capacity
+        st = self.c.state()
+        notes = self._lc_read("window_yielded")
+        dirty = False
+        out: list[str] = []
+        open_keys: set[str] = set()
+        for lane, sess, w in resources_mod.open_windows(st.resource_ledger):
+            fair = cap.resource_window_fairness_secs(lane)
+            if fair <= 0:
+                continue
+            drains = [d for d in cap.resource_drains(lane) if d != lane]
+            if not drains:
+                continue
+            backlog = resources_mod.lane_displaced(
+                st, cap, lane, drains, exclude_ticket=w.get("ticket"))
+            if not backlog:
+                continue
+            try:
+                opened = _parse(str(w.get("at") or ""))
+            except (ValueError, TypeError):
+                continue
+            if (_parse(now_utc()) - opened).total_seconds() < fair:
+                continue
+            key = f"{lane}:{sess}:{w.get('at')}"
+            open_keys.add(key)
+            if key in notes:
+                continue
+            notes[key] = {"ticket": str(w.get("ticket") or ""),
+                          "resource": lane,
+                          "backlog": [t.id for t in backlog][:6],
+                          "at": now_utc()}
+            dirty = True
+            out.append(f"yield:{lane}:{w.get('ticket')}")
+            names = ", ".join(t.id for t in backlog[:5])
+            try:
+                self.c.decision_open(
+                    f"winyield-{lane}-{sess}",
+                    {"id": f"window-yield:{lane}", "kind": "window",
+                     "severity": "warning",
+                     "subject": (f"lane {lane} window displaces provider "
+                                 f"work ({names})"),
+                     "reason": (f"ticket {w.get('ticket')} has held {lane} "
+                                f"past the {fair}s fairness horizon while "
+                                f"assessment work depending on drained "
+                                f"provider(s) {drains} waits. This is "
+                                f"advisory: cooperative yield at the next "
+                                f"safe workload boundary is requested; no "
+                                f"forced preemption applies"),
+                     "tickets": [str(w.get("ticket") or "")]
+                                + [t.id for t in backlog[:5]],
+                     "actions": ["close the window at the next safe "
+                                 "workload boundary and reacquire with "
+                                 "'codic window open --wait' afterwards",
+                                 "or keep the window while yielding is "
+                                 "unsafe and note why"]},
+                    actor=CONT)
+            except Rejection:
+                pass    # decision already open for this lane
+            if self.agents is not None:
+                try:
+                    if self.agents.live(sess):
+                        self.agents.prompt(
+                            sess,
+                            "\n\n## WINDOW YIELD ADVISORY (#277)\n"
+                            f"Assessment work ({names}) is waiting for "
+                            f"provider(s) {drains} drained by your window "
+                            f"on {lane}. Advisory only, not a fence: close "
+                            "the window at your next safe workload "
+                            "boundary if you can (finish the current "
+                            "device phase first), then reacquire. You "
+                            "will be prompted once per window.\n")
+                except Exception:  # noqa: BLE001 - advisory is best-effort
+                    pass
+        for k in list(notes):
+            if k not in open_keys:
+                notes.pop(k, None)
+                dirty = True
+        if dirty:
+            self._lc_write("window_yielded", notes)
+        return out
 
     def _planned_outage(self, env: dict) -> str:
         """#270: name a journalled planned outage covering a resource this
@@ -3290,7 +3537,11 @@ sys.exit(0 if ok else 1)
                     acts.append(f"launch:{t.id}")
                 continue
             needs_pre = any(cap.resource_hooks(r).get("pre_exec") for r in res)
-            if not needs_pre:
+            # #277: a pending_resource marker (pre-exec deferral or a
+            # provider drained at admission) also relaunches here, gated
+            # by _lane_ready's drained check.
+            pending = str(ienv.get("pending_resource") or "") == "1"
+            if not needs_pre and not pending:
                 # An ordinary (non-deferred) dead worker is not this pass's
                 # business: relaunching it behind the lease protocol would
                 # re-run a settled attempt. The lifecycle reconciler fences
@@ -3306,6 +3557,19 @@ sys.exit(0 if ok else 1)
                 continue
             if self._launch(t.session, intent["cmd"], intent.get("env") or {}):
                 acts.append(f"launch:{t.id}")
+                if pending and intent.get("op_id"):
+                    # clear the deferral marker: the intent now describes a
+                    # running worker, re-recorded without it (#277)
+                    self.intents.remove(str(intent["op_id"]))
+                    cenv = {k: v for k, v in ienv.items()
+                            if k != "pending_resource"}
+                    self.intents.record(
+                        str(intent["op_id"]),
+                        kind=str(intent.get("kind") or "worker"),
+                        ticket=t.id, session=t.session,
+                        cmd=list(intent.get("cmd") or []),
+                        cwd=str(intent.get("cwd") or self.cwd), env=cenv,
+                        lease_epoch=intent.get("lease_epoch"))
 
         # 3. run restoration for draining resources that have no supervisor
         #    yet (the worker's completion put them here); free happens only
@@ -3422,6 +3686,16 @@ sys.exit(0 if ok else 1)
                     Rejection("no independent reviewer-capable model has "
                               "capacity; holding the review"))
                 continue
+            # #277: selection read a tick-start snapshot; a window may have
+            # drained the provider since. Re-check before reserving.
+            drained_r = self._model_drained(model or "")
+            if drained_r:
+                held.append(t.id)
+                self._blocked_note(
+                    "review", t.id,
+                    Rejection(f"model provider resource {drained_r!r} drained "
+                              "since selection; holding the review (#277)"))
+                continue
             try:
                 self.c.worker_start(
                     f"wstart-{session}-{uuid.uuid4().hex[:8]}", session,
@@ -3486,6 +3760,15 @@ sys.exit(0 if ok else 1)
                               "no approver-capable model has capacity; "
                               "holding the approval"))
                 self._approver_held(t, family_block=fam_block)
+                continue
+            # #277: fresh drain re-check before reserving (see reviews).
+            drained_r = self._model_drained(model or "")
+            if drained_r:
+                held.append(t.id)
+                self._blocked_note(
+                    "approve", t.id,
+                    Rejection(f"model provider resource {drained_r!r} drained "
+                              "since selection; holding the approval (#277)"))
                 continue
             try:
                 self.c.worker_start(
@@ -4451,6 +4734,10 @@ sys.exit(0 if ok else 1)
         return acts
 
     def _launch(self, session: str, cmd: list[str], env: dict) -> bool:
+        # #277: last-moment authorization re-check - never start a worker
+        # whose model provider has drained since it was admitted.
+        if self._model_drained(str((env or {}).get("model") or "")):
+            return False
         launch = getattr(self.backend, "launch", None)
         if launch is None:
             # The interactive agent backend wraps Herdr agents only; it has

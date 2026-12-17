@@ -39,12 +39,16 @@ def entry(ledger: dict, name: str) -> dict:
         e = {"phase": FREE, "holders": {}, "drained": False,
              "sup": None, "deadline": "", "reason": "",
              "drain_by": "", "drain_auto": False, "drain_reason": "",
-             "verify": False, "windows": {}}
+             "verify": False, "windows": {}, "window_queue": [],
+             "window_closed_at": ""}
         ledger[name] = e
     # execution-scoped windows (#267/#268): {session: {ticket, epoch, at}}
     # records the live attempts holding this resource for a bounded workload
     # instead of a whole assignment. Old journals replay without the key.
     e.setdefault("windows", {})
+    # #277: durable FIFO waiter queue + last-close stamp (fairness gate).
+    e.setdefault("window_queue", [])
+    e.setdefault("window_closed_at", "")
     return e
 
 
@@ -62,6 +66,46 @@ def ticket_open_window(ledger: dict, ticket) -> list[str]:
     return sorted({name for name, e in ledger.items()
                    for w in (e or {}).get("windows", {}).values()
                    if w.get("ticket") == str(ticket)})
+
+
+# #277: assessment stages whose pending work a window's drains can displace.
+_STAGE_ROLE = {"review_ready": "reviewer", "approval_ready": "approver",
+               "merge_ready": "integrator"}
+
+
+def lane_displaced(state, cap, resource: str, drains: list[str],
+                   exclude_ticket=None) -> list:
+    """Pending assessment work that a window on `resource` displaces by
+    draining `drains`: tickets in review/approval/merge-ready (or an
+    unclaimed acceptance gate) whose every eligible model route depends on
+    at least one drained resource. Work with an alternative route outside
+    the drains is not displaced. Tickets that themselves need the lane
+    (validation work requiring the exclusive resource, held or
+    quarantined tickets that cannot dispatch anyway) are excluded, so
+    the fairness gate can never circular-wait on lane work."""
+    out = []
+    for t in state.tickets.values():
+        if exclude_ticket is not None and t.id == str(exclude_ticket):
+            continue
+        if getattr(t, "quarantined", False) or getattr(t, "held", False):
+            continue
+        is_gate = (t.status == "proposed" and not t.leased_to
+                   and str(t.contract.get("kind", "")) == "acceptance")
+        if t.status not in _STAGE_ROLE and not is_gate:
+            continue
+        if resource in (getattr(t, "resources", None) or []):
+            continue    # the ticket needs the lane itself: not displaced
+        if t.contract.get("requires_device") and \
+                getattr(cap, "device_resource", "") == resource:
+            continue
+        role = _STAGE_ROLE.get(t.status, t.role)
+        models = cap.role_models(role) or cap.role_models(t.role)
+        if not models:
+            continue
+        drain_set = set(drains)
+        if all(drain_set & set(cap.model_resources(m)) for m in models):
+            out.append(t)
+    return out
 
 
 def in_use(ledger: dict, name: str) -> int:

@@ -472,6 +472,38 @@ class Capacity:
         return int(self.resources.get(name, {}).get(
             "window_max_hold_secs", 0))
 
+    def resource_window_fairness_secs(self, name: str) -> int:
+        """#277: provider-recovery gap after a window closes on a lane that
+        drained its declared providers. While aged displaced assessment
+        backlog exists, the next window open on the lane is refused until
+        this many seconds have passed since the last close (dependent
+        holders already running extend the gap until they finish). Also
+        the advisory yield threshold: a holder still running past it while
+        displaced backlog waits receives a cooperative yield request.
+        0 disables the fairness gate and yield advisories (legacy
+        behavior). Default 900s: long enough for a dependent agent to
+        actually start and work, bounded so device work cannot starve."""
+        return int(self.resources.get(name, {}).get(
+            "window_fairness_secs", 900))
+
+    def model_resources(self, model: str) -> list[str]:
+        """Resources a model depends on, via the model or its provider
+        (`depends_on`). Mirrors codic_fleet.fleet_capacity.model_resources
+        for Core-side checks (the #277 fairness gate)."""
+        mc = self.models.get(model, {})
+        out = [str(r) for r in (mc.get("depends_on") or [])]
+        prov_name = str(mc.get("provider") or "")
+        if prov_name:
+            out += [str(r) for r in
+                    ((self.providers.get(prov_name) or {}).get("depends_on")
+                     or [])]
+        seen, deduped = set(), []
+        for r in out:
+            if r not in seen:
+                seen.add(r)
+                deduped.append(r)
+        return deduped
+
     def resource_closure(self, names: list[str]) -> list[str]:
         """Transitive dependency closure of the requested resources, deps
         first, deduped. Reserving a resource reserves what it depends on."""

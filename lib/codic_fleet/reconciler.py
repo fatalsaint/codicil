@@ -633,6 +633,33 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
             except Rejection:
                 pass
 
+    # 3f. #277: drop durable window-queue places whose lease generation is
+    #     gone (ticket no longer implementing, epoch superseded, session
+    #     changed, or quarantined). Journalled lease-ending transitions
+    #     already purge via the reducer; this sweep settles places left by
+    #     paths that never journalled a release (runner restart onto a new
+    #     session, operator edits). Order of survivors is untouched.
+    st = c.state()
+    for name, e in list(st.resource_ledger.items()):
+        for x in list((e.get("window_queue") or [])):
+            tid = str(x.get("ticket") or "")
+            t = st.get(tid)
+            stale = (t is None or t.status != "implementing"
+                     or t.quarantined
+                     or t.lease_epoch != int(x.get("epoch", -1))
+                     or t.session != x.get("session"))
+            if not stale:
+                continue
+            try:
+                out = c.window_dequeue(
+                    f"win-deq-{name}-{x.get('session')}-{now}", tid,
+                    resource=name, actor=ACTOR, reason="stale waiter")
+                if not out.deduped:
+                    report.setdefault("window_waiters_dropped", []).append(
+                        f"{name}:{tid}")
+            except Rejection:
+                pass
+
     # 4. reconcile resource hook phases against the supervisor's actual result
     #    and the independent recovery deadline. A hook that reported success
     #    advances the phase; a failure or an expired deadline quarantines the

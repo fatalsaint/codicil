@@ -77,6 +77,7 @@ journal-backed; validation windows drain, execute, restore and verify.
 | `window_scoped` | bool | `false` | A `requires_device` claim does not reserve this resource for the whole assignment; the worker acquires it per workload with `codic window`. See [Execution-scoped resource windows](#execution-scoped-resource-windows). |
 | `window_wait_timeout_secs` | int | `3600` | Default bound a `codic window open` waits for the lane to become ready. |
 | `window_max_hold_secs` | int | `0` | Ceiling on one window hold; `0` means unlimited. A hold past the ceiling is force-closed and drained by reconciliation. This is a wedge guard, not an engineering budget. |
+| `window_fairness_secs` | int | `900` | Provider-recovery gap after a window closes: while assessment work displaced by the lane's drains is pending, the next window open is refused for this long (dependent holders extend it by running). Also the cooperative-yield advisory horizon. `0` disables fairness gating and yield advisories. |
 
 ##### Execution-scoped resource windows
 
@@ -119,6 +120,30 @@ for another holder to release and for the pre-exec hooks to finish, then returns
 with the lane `ready`. `--wait 0` reserves and returns immediately. A ticket may
 hold at most one window per resource and may open and close it as often as its
 assignment needs.
+
+Waiting is fair and durable (#277). `open --wait` first takes a journalled
+FIFO place in the lane's queue (bound to the caller's lease generation), and
+only the head of the queue may acquire; poll timing never decides priority.
+Places survive runner restarts and die with their lease (attempt fail,
+expiry, quarantine, cancel, or submission); reconciliation drops abandoned
+places whose session or epoch no longer matches. `codic window cancel`
+surrenders a place voluntarily, and `codic window status` shows holders and
+the queue. After a window closes on a lane with declared `drains`, the next
+open is refused for up to `window_fairness_secs` while assessment work that
+was displaced by those drains is still pending, so back-to-back windows
+cannot starve provider-dependent reviews, approvals, and integration; work
+with an alternative provider route, and work that itself needs the lane,
+does not count as displaced, and at the cap the lane proceeds so device
+work cannot starve either. A holder still running past the fairness horizon
+with displaced backlog waiting receives one cooperative yield advisory (a
+visible decision plus a prompt to its session): close at the next safe
+workload boundary and reacquire afterwards. Yielding is advisory only,
+never a forced preemption; the limits are that a holder which cannot safely
+yield keeps the lane until its phase ends or the safety expiry
+(`window_max_hold_secs`, lease fencing) intervenes, and already-running
+dependent agents are paused by the window's pre-exec hook as a planned
+outage rather than blocked at admission (new launches are refused or
+deferred until the provider is usable again).
 
 Submission is refused while a window is open: the workload is still running, so
 its evidence is incomplete and releasing the assignment would race the restore

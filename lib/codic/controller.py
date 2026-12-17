@@ -1181,17 +1181,38 @@ class Controller:
         drain that already exists, so a pre-existing manual drain is never
         claimed by the window) - claim-time windows do the same, and
         model selection/admission then refuses new dependency-dependent
-        work while the window owns the lane."""
+        work while the window owns the lane. #277: acquisition is FIFO by
+        durable queue place (only the head may open while a queue exists),
+        and after a close the lane observes a bounded provider-recovery
+        gap while assessment work displaced by the last window is pending,
+        so back-to-back windows cannot starve it; dependent holders
+        already running keep the gap alive by reserving the resource."""
         def build(state: model.State):
             t = self._fence(state, tid, worker, lease_epoch)
             if not t.session:
                 raise Rejection(f"ticket {tid} has no worker session")
-            res_mod.entry(state.resource_ledger, resource)
+            lane_e = res_mod.entry(state.resource_ledger, resource)
             if any(w.get("ticket") == str(tid)
-                   for w in res_mod.entry(state.resource_ledger,
-                                         resource)["windows"].values()):
+                   for w in lane_e["windows"].values()):
                 raise Rejection(f"ticket {tid} already holds a window on "
                                 f"{resource}; close it before opening another")
+            # #277 queue gate: while waiters are queued only the head may
+            # open - poll timing never decides priority.
+            queue = list(lane_e.get("window_queue") or [])
+            if queue:
+                head = queue[0]
+                if not (str(head.get("ticket")) == str(tid)
+                        and head.get("session") == t.session
+                        and int(head.get("epoch", -1)) == int(lease_epoch)):
+                    pos = next((i + 1 for i, x in enumerate(queue)
+                                if str(x.get("ticket")) == str(tid)
+                                and x.get("session") == t.session),
+                               len(queue) + 1)
+                    raise Rejection(
+                        f"window on {resource} refused: queued #{pos} "
+                        f"behind ticket {head.get('ticket')} (durable FIFO, "
+                        f"#277); enqueue with 'codic window open --wait' "
+                        f"to take a place")
             closure = self.capacity.resource_closure([resource])
             ok, why = res_mod.admit(self.capacity, state.resource_ledger,
                                     closure)
@@ -1204,6 +1225,50 @@ class Controller:
                             and not (state.resource_ledger.get(d) or {}).get(
                                 "drained"):
                         drains.append(d)
+            # #277 fairness gate: assessment work that was already waiting
+            # while the previous window held this lane drained gets a
+            # bounded recovery gap before the next window. The gap is
+            # measured from the last close; tickets with an alternative
+            # route, tickets needing the lane itself, and held/quarantined
+            # tickets never count (lane_displaced). At the cap the lane
+            # proceeds: device work cannot starve either.
+            fair = self.capacity.resource_window_fairness_secs(resource)
+            if fair > 0 and drains and lane_e.get("window_closed_at"):
+                try:
+                    closed_at = _parse(str(lane_e["window_closed_at"]))
+                except (ValueError, TypeError):
+                    closed_at = None
+                if closed_at is not None:
+                    aged = []
+                    for bt in res_mod.lane_displaced(
+                            state, self.capacity, resource, drains,
+                            exclude_ticket=tid):
+                        # #277: pipeline-entry time (survives stage hops);
+                        # acceptance gates never enter it, their updated_at
+                        # is the fallback.
+                        ready_raw = str(getattr(bt, "assess_since", "")
+                                        or bt.updated_at or "")
+                        try:
+                            ready_at = _parse(ready_raw)
+                        except (ValueError, TypeError):
+                            continue
+                        if ready_at <= closed_at:
+                            aged.append(bt)
+                    if aged:
+                        resume_at = closed_at + timedelta(seconds=fair)
+                        if _parse(now_utc()) < resume_at:
+                            oldest = min(
+                                aged,
+                                key=lambda x: str(getattr(x, "assess_since", "")
+                                                  or x.updated_at or ""))
+                            since = str(getattr(oldest, "assess_since", "")
+                                        or oldest.updated_at or "")
+                            raise Rejection(
+                                f"window on {resource} refused: fairness "
+                                f"recovery - ticket {oldest.id} has waited "
+                                f"since {since} for drained "
+                                f"provider(s) {drains}; provider gap until "
+                                f"{_fmt(resume_at)} (#277)")
             payload = {"ticket": str(tid), "resource": resource,
                        "session": t.session, "lease_epoch": int(lease_epoch),
                        "closure": closure}
@@ -1261,6 +1326,66 @@ class Controller:
                     {"ticket": str(tid), "resource": resource,
                      "restoring": bool(restore)})
         return self._transact(op_id, "window.close", str(tid), actor, build)
+
+    def window_enqueue(self, op_id, tid, *, resource, worker, lease_epoch,
+                       actor) -> Outcome:
+        """#277: take a durable FIFO place in the lane's window queue. The
+        lease fence binds the place to this attempt: only the current
+        holder may queue, and the place dies with the lease (reducer purge
+        on release, reconciler sweep on abandonment). Acquisition order is
+        journal order, never poll timing."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if not t.session:
+                raise Rejection(f"ticket {tid} has no worker session")
+            e = res_mod.entry(state.resource_ledger, resource)
+            if any(w.get("ticket") == str(tid)
+                   for w in e["windows"].values()):
+                raise Rejection(f"ticket {tid} already holds a window on "
+                                f"{resource}")
+            q = list(e.get("window_queue") or [])
+            for i, x in enumerate(q):
+                if x.get("ticket") == str(tid) \
+                        and x.get("session") == t.session:
+                    raise Rejection(
+                        f"ticket {tid} is already queued #{i + 1} for "
+                        f"window on {resource}")
+            return ({"ticket": str(tid), "resource": resource,
+                     "session": t.session,
+                     "lease_epoch": int(lease_epoch)},
+                    {"ticket": str(tid), "resource": resource,
+                     "position": len(q) + 1})
+        return self._transact(op_id, "window.enqueue", str(tid), actor, build)
+
+    def window_dequeue(self, op_id, tid, *, resource, actor,
+                       lease_epoch=None, worker=None, reason="") -> Outcome:
+        """#277: surrender a queue place. With `lease_epoch` the call is the
+        lease holder cancelling its own wait (fenced like window_close);
+        without it the call is reconciliation dropping an abandoned place
+        (lease superseded, session changed, ticket no longer implementing)."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            q = list(e.get("window_queue") or [])
+            mine = [x for x in q if x.get("ticket") == str(tid)]
+            if not mine:
+                raise Rejection(f"ticket {tid} has no queued window wait on "
+                                f"{resource}")
+            if lease_epoch is not None:
+                t = self._fence(state, tid, worker, lease_epoch)
+                mine = [x for x in mine if x.get("session") == t.session
+                        and int(x.get("epoch", -1)) == int(lease_epoch)]
+                if not mine:
+                    raise Rejection(
+                        f"ticket {tid} has no queued window wait on "
+                        f"{resource} for lease epoch {lease_epoch}")
+            x = mine[0]
+            return ({"ticket": str(tid), "resource": resource,
+                     "session": x["session"],
+                     "lease_epoch": int(x.get("epoch", 0)),
+                     "reason": str(reason or "")},
+                    {"ticket": str(tid), "resource": resource,
+                     "session": x["session"]})
+        return self._transact(op_id, "window.dequeue", str(tid), actor, build)
 
     def resource_resume(self, op_id, resource, *, actor) -> Outcome:
         """Lift an admission suspension. A quarantined resource cannot be

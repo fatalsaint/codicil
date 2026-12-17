@@ -209,7 +209,10 @@ def t_success_releases_dependents(tmp):
     settle(r)
     assert c.state().get("A").status == "done"
     assert (repo / "a.txt").read_text() == "A\n", "clean worktree must follow main"
-    c.claim("cb2", "B", worker="w2", actor=IMPL)
+    # #277: integration dispatches before new implement claims in the same
+    # tick, so the runner may already have claimed B when A completed.
+    if c.state().get("B").status != "implementing":
+        c.claim("cb2", "B", worker="w2", actor=IMPL)
     assert c.state().get("B").status == "implementing"
 
 

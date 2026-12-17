@@ -119,6 +119,11 @@ class Ticket:
     checkpoints: list = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
+    assess_since: str = ""   # #277: when the ticket entered the assessment
+                             # pipeline (submit/window result); survives
+                             # review->approval->merge stage transitions so
+                             # fairness aging measures total wait, not the
+                             # last stage hop. "" outside the pipeline.
     created_seq: int = 0
 
     def projection(self) -> dict:
@@ -458,6 +463,19 @@ def _release(state: "State", t: "Ticket", *, restored: bool = False) -> None:
     if getattr(t, "cap_locks", None):
         budgets.release(state.budgets, t.cap_locks)
         t.cap_locks = {}
+    _drop_window_queue(state, t.id)
+    t.assess_since = ""   # #277: leaving an assignment leaves the pipeline
+
+
+def _drop_window_queue(state: "State", tid) -> None:
+    """#277: a ticket whose lease ended (released, failed, expired,
+    requeued, submitted) can no longer wait for a window: its durable
+    queue places die with the lease generation that requested them."""
+    for e in state.resource_ledger.values():
+        q = e.get("window_queue") or []
+        if q:
+            e["window_queue"] = [x for x in q
+                                 if str(x.get("ticket")) != str(tid)]
 
 
 def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
@@ -632,6 +650,7 @@ def apply(state: State, ev: Event) -> State:
         t.quarantined = True
         t.held = True
         t.leased_to = None
+        _drop_window_queue(state, t.id)   # #277: fenced attempts cannot wait
         t.findings.append({"quarantine": p["reason"], "at": at})
         t.updated_at = at
     elif ev.type == "ticket.submit":
@@ -646,6 +665,7 @@ def apply(state: State, ev: Event) -> State:
         t.model = t.provider = None
         t.resources = []
         _release(state, t)
+        t.assess_since = at   # #277: assessment pipeline entry
         t.updated_at = at
     elif ev.type == "ticket.scoped":
         t = state.tickets[str(ev.ticket)]
@@ -797,10 +817,12 @@ def apply(state: State, ev: Event) -> State:
         t.status = "done"
         t.merge_commit = p["merge_commit"]
         t.merge_evidence = None
+        t.assess_since = ""   # #277: pipeline exit
         t.updated_at = at
     elif ev.type == "ticket.merge_fail":
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
+        t.assess_since = ""   # #277: pipeline exit (rework)
         t.repairs += 1
         t.merge_evidence = p.get("evidence") or None
         t.merge_verification = {}
@@ -883,6 +905,7 @@ def apply(state: State, ev: Event) -> State:
         # freshly to the resolution commit.
         status = str(p.get("review_status") or "review_ready")
         t.status = status
+        t.assess_since = at   # #277: re-enters the assessment pipeline
         if status == "review_ready":
             t.review = {}          # the resolved tree earns a fresh verdict
         # approval_ready (mechanical carry): t.review stays as the accepted
@@ -954,6 +977,8 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         t.status = "cancelled"
         t.leased_to = None
+        t.assess_since = ""
+        _drop_window_queue(state, t.id)   # #277
         t.updated_at = at
     elif ev.type == "attempt.chain_clear":
         # maintainer re-arm: retry the unchanged contract (#158 "attempts
@@ -1046,6 +1071,7 @@ def apply(state: State, ev: Event) -> State:
             resources.undrain(state.resource_ledger, name, by=str(t.id))
         _release(state, t, restored=True)
         t.resources = []
+        t.assess_since = at   # #277: assessment pipeline entry
         t.updated_at = at
     elif ev.type == "ticket.window_fail":
         t = state.tickets[str(ev.ticket)]
@@ -1073,6 +1099,7 @@ def apply(state: State, ev: Event) -> State:
         else:
             _release(state, t, restored=False)
         t.resources = []
+        t.assess_since = at   # #277: assessment pipeline entry
         t.updated_at = at
     elif ev.type == "ticket.scope_grant":
         t = state.tickets[str(ev.ticket)]
@@ -1217,9 +1244,28 @@ def apply(state: State, ev: Event) -> State:
         e["windows"][p["session"]] = {"ticket": str(p["ticket"]),
                                       "epoch": int(p["lease_epoch"]),
                                       "at": at, "closure": list(p["closure"])}
+        # #277: opening consumes the opener's durable queue place (the
+        # controller only admits the queue head; replay stays exact).
+        e["window_queue"] = [q for q in (e.get("window_queue") or [])
+                             if q.get("session") != p["session"]]
+    elif ev.type == "window.enqueue":
+        # #277: durable FIFO waiter place, bound to one lease generation.
+        e = resources.entry(state.resource_ledger, p["resource"])
+        q = list(e.get("window_queue") or [])
+        if not any(x.get("session") == p["session"] for x in q):
+            q.append({"ticket": str(p["ticket"]), "session": p["session"],
+                      "epoch": int(p["lease_epoch"]), "at": at})
+        e["window_queue"] = q
+    elif ev.type == "window.dequeue":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["window_queue"] = [q for q in (e.get("window_queue") or [])
+                             if q.get("session") != p["session"]]
     elif ev.type == "window.close":
         e = resources.entry(state.resource_ledger, p["resource"])
         e.get("windows", {}).pop(p["session"], None)
+        # #277: the fairness gate measures the provider-recovery gap from
+        # the last close on this lane.
+        e["window_closed_at"] = at
         for name in p.get("closure", [p["resource"]]):
             en = resources.entry(state.resource_ledger, name)
             en["holders"].pop(p["session"], None)
@@ -1418,6 +1464,7 @@ def apply(state: State, ev: Event) -> State:
     elif ev.type == "work.complete":
         t = state.tickets[str(ev.ticket)]
         t.status = "done"
+        t.assess_since = ""
         t.updated_at, t.updated_seq = at, ev.seq
     elif ev.type in ("verdict.fact", "integration.fact", "scope_check.fact",
                      "attestation.fact", "check.fact", "target.fact",

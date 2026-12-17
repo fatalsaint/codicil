@@ -59,15 +59,29 @@ semantics change.
   `window_max_hold_secs` ceiling, following the ordinary verified-restore
   path.
 - Configuration is per resource: `window_scoped`, `window_wait_timeout_secs`
-  (bounded blocking wait for availability, no busy-polling), and
+  (bounded blocking wait for availability, no busy-polling),
   `window_max_hold_secs` (wedge guard, default unlimited; deliberately not
-  an engineering budget).
-- Agent surface: `codic window open|close|status`, authenticated by the
-  worker's lease identity (`--worker`, `--epoch`).
+  an engineering budget), and `window_fairness_secs` (#277 provider-
+  recovery gap and cooperative-yield horizon, default 900; 0 disables).
+- Agent surface: `codic window open|close|cancel|status`, authenticated by
+  the worker's lease identity (`--worker`, `--epoch`).
 
 No new scheduler, no parallel resource subsystem: windows are ordinary
 holders with an extra lease-generation binding, driven by the existing
 runner pass and reconciler sweeps.
+
+## Addendum (#277): durable FIFO queue and provider fairness
+
+Supersedes the earlier consequence that waiting is contention-retry, not a
+queue. Live operation showed poll timing deciding acquisition and
+back-to-back windows starving provider-dependent assessment work for hours,
+so waiting is now a journalled FIFO place per lane (`window.enqueue` /
+`window.dequeue`), bound to one lease generation, head-only acquisition,
+reducer purge on lease end, and a reconciler sweep for abandoned places.
+After a close, a lane with declared drains observes a bounded recovery gap
+while displaced assessment backlog (no alternative route) is pending;
+holders past the horizon get one cooperative yield advisory. No forced
+preemption: safety expiry and fencing remain the only involuntary ends.
 
 ## Consequences
 
@@ -84,10 +98,8 @@ runner pass and reconciler sweeps.
 - Window lifetime is durable: a runner restart leaves a live window
   untouched; a dead agent's window is force-closed when its lease is
   fenced, not before, so a slow start is never cut off.
-- Waiting for a busy lane is contention-retry at a fixed poll interval,
-  not a reserved FIFO queue; with a small number of waiters the fairness
-  gap is bounded by the poll interval. A strict queue was rejected as a
-  new subsystem the requirement does not need.
+- Waiting for a busy lane is a durable FIFO queue (#277 addendum):
+  journal order decides acquisition, poll timing never does.
 - The claim-time model is untouched for every project that does not set
   `window_scoped`; both models may coexist across resources in one fleet.
 - Adoption is per project and per resource: a fleet enables

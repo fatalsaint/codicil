@@ -515,11 +515,47 @@ def cmd_window(f: Codic, a) -> int:
                 wins.append({"resource": name, "ticket": w.get("ticket"),
                              "session": sess, "epoch": w.get("epoch"),
                              "opened_at": w.get("at", "")})
+            queue = [{"ticket": x.get("ticket"), "session": x.get("session"),
+                      "epoch": x.get("epoch"), "queued_at": x.get("at", ""),
+                      "position": i + 1}
+                     for i, x in enumerate(e.get("window_queue") or [])
+                     if not a.ticket or x.get("ticket") == a.ticket]
+            if queue:
+                wins.append({"resource": name, "queue": queue,
+                             "last_close": e.get("window_closed_at", "")})
         print(json.dumps({"windows": wins}, sort_keys=True))
         return 0
+    if a.action == "cancel":
+        try:
+            out = c.window_dequeue(_op(a), a.ticket, resource=a.resource,
+                                   lease_epoch=a.epoch, worker=a.worker,
+                                   actor={"role": a.role, "id": a.worker})
+        except Rejection as e:
+            print(json.dumps({"ok": False, "reason": str(e)}, sort_keys=True))
+            return 1
+        return _emit(out)
     if a.action == "open":
         op = _op(a)
         deadline = _time.monotonic() + max(0, a.wait)
+        if a.wait > 0:
+            # #277: waiting takes a durable FIFO place BEFORE polling, so
+            # acquisition order is journal order - an aggressive poller
+            # cannot jump the queue, and the place survives restarts.
+            try:
+                c.window_enqueue(op + "-wait", a.ticket,
+                                 resource=a.resource, worker=a.worker,
+                                 lease_epoch=a.epoch,
+                                 actor={"role": a.role, "id": a.worker})
+            except Rejection as e:
+                msg = str(e)
+                if "already holds a window" in msg:
+                    pass        # already acquired: fall through to open
+                elif "already queued" in msg:
+                    pass        # place retained from an earlier attempt
+                else:
+                    print(json.dumps({"ok": False, "reason": msg},
+                                     sort_keys=True))
+                    return 1
         while True:
             try:
                 out = c.window_open(op, a.ticket, resource=a.resource,
@@ -1254,6 +1290,12 @@ def build_parser():
     wc.add_argument("--epoch", type=int, required=True)
     wc.add_argument("--role", default="implementer")
     wc.set_defaults(fn=cmd_window)
+    wx = wa.add_parser("cancel"); mut(wx)
+    wx.add_argument("ticket"); wx.add_argument("--resource", required=True)
+    wx.add_argument("--worker", required=True)
+    wx.add_argument("--epoch", type=int, required=True)
+    wx.add_argument("--role", default="implementer")
+    wx.set_defaults(fn=cmd_window)
     ws = wa.add_parser("status"); mut(ws)
     ws.add_argument("ticket", nargs="?", default="")
     ws.set_defaults(fn=cmd_window)
