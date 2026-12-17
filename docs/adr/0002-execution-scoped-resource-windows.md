@@ -40,7 +40,12 @@ semantics change.
   opened-at, closure}`. Two new journalled operations, `window.open` and
   `window.close`, reuse the existing holder reservation, so capacity,
   admission fencing, hook phases, and release/restore semantics apply
-  unchanged. `ticket.submit` refuses while the ticket has an open window.
+  unchanged. `window.open` also suspends the lane's declared `drains` in the
+  same event (a claim-time window does the same at claim); the window
+  records the drains it marked and lifting them waits for verified
+  restoration on lanes that need it (#276). A pre-existing or later manual
+  drain is never claimed or cleared by a window. `ticket.submit` refuses
+  while the ticket has an open window.
   The lease fence authenticates agent calls: only the worker holding the
   ticket's current lease generation may open or close its window, so a
   stale or fenced attempt can neither acquire the lane nor release the

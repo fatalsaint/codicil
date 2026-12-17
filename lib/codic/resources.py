@@ -106,10 +106,15 @@ def mark_drained(ledger: dict, name: str, *, by: str, reason: str) -> None:
 
 def undrain(ledger: dict, name: str, *, by: str | None = None) -> bool:
     """Lift a drain. An automatic window drain may only be lifted by the
-    ticket that requested it (or by explicit maintainer action with by=None)."""
+    ticket that requested it (or by explicit maintainer action with by=None).
+    A manual drain (drain_auto false) is lifted only explicitly: a window
+    release must never clear it (#275/#276)."""
     e = entry(ledger, name)
-    if by is not None and e.get("drain_by") not in (None, "", str(by)):
-        return False
+    if by is not None:
+        if not e.get("drain_auto"):
+            return False
+        if e.get("drain_by") not in (None, "", str(by)):
+            return False
     e["drained"] = False
     e["drain_by"] = ""
     e["drain_reason"] = ""

@@ -1176,7 +1176,12 @@ class Controller:
         resources refuse with the holder named; no maintainer step is
         involved. The reservation is the same durable holder machinery the
         claim-time model uses, so hooks, capacity, and reconciliation all
-        apply unchanged."""
+        apply unchanged. #276: the lane's declared `drains` are suspended
+        in the same event (excluding the window's own closure and any
+        drain that already exists, so a pre-existing manual drain is never
+        claimed by the window) - claim-time windows do the same, and
+        model selection/admission then refuses new dependency-dependent
+        work while the window owns the lane."""
         def build(state: model.State):
             t = self._fence(state, tid, worker, lease_epoch)
             if not t.session:
@@ -1192,11 +1197,25 @@ class Controller:
                                     closure)
             if not ok:
                 raise Rejection(f"window on {resource} refused: {why}")
-            return ({"ticket": str(tid), "resource": resource,
-                     "session": t.session, "lease_epoch": int(lease_epoch),
-                     "closure": closure},
-                    {"ticket": str(tid), "resource": resource,
-                     "closure": closure})
+            drains: list[str] = []
+            for r in closure:
+                for d in self.capacity.resource_drains(r):
+                    if d not in drains and d not in closure \
+                            and not (state.resource_ledger.get(d) or {}).get(
+                                "drained"):
+                        drains.append(d)
+            payload = {"ticket": str(tid), "resource": resource,
+                       "session": t.session, "lease_epoch": int(lease_epoch),
+                       "closure": closure}
+            # #276: omit when empty so a journal written by a fleet that
+            # uses no lane drains stays replay-compatible with RC5.
+            if drains:
+                payload["drains"] = drains
+            result = {"ticket": str(tid), "resource": resource,
+                      "closure": closure}
+            if drains:
+                result["drains"] = drains
+            return payload, result
         return self._transact(op_id, "window.open", str(tid), actor, build)
 
     def window_close(self, op_id, tid, *, resource, actor,

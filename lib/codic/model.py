@@ -579,6 +579,8 @@ def apply(state: State, ev: Event) -> State:
         if t.cap_locks:
             budgets.reserve(state.budgets, t.cap_locks, t.id)
         for name in p.get("drains", []) or []:
+            if (state.resource_ledger.get(name) or {}).get("drained"):
+                continue    # #276: never claim a drain already in force
             resources.mark_drained(state.resource_ledger, name,
                                    by=str(t.id), reason=p.get("drain_reason")
                                    or f"window {t.id}")
@@ -1152,6 +1154,12 @@ def apply(state: State, ev: Event) -> State:
         e["sup"] = None
         e["deadline"] = ""
         e["verify"] = False
+        # #276: this is the verified-restoration endpoint; lift the drains
+        # a closed execution window deferred until the lane is provably clean.
+        for dname in list(e.get("drain_lift") or []):
+            if (state.resource_ledger.get(dname) or {}).get("drain_auto"):
+                resources.undrain(state.resource_ledger, dname, by=None)
+        e["drain_lift"] = []
         if p.get("resume"):
             e["drained"] = False
             e["drain_by"] = ""
@@ -1186,6 +1194,26 @@ def apply(state: State, ev: Event) -> State:
         resources.reserve(state.resource_ledger, p["closure"],
                           p["session"], p["ticket"])
         e = resources.entry(state.resource_ledger, p["resource"])
+        # #276: suspend the lane's declared drain targets in the same event,
+        # exactly as a claim-time window does. Only drains that are not
+        # already in force are marked and recorded on the lane, so a
+        # pre-existing manual drain is never claimed or lifted by this
+        # window; the lane keeps the list until its last window releases.
+        marked: list[str] = []
+        for dname in p.get("drains") or []:
+            en = resources.entry(state.resource_ledger, str(dname))
+            if en.get("drained"):
+                continue
+            resources.mark_drained(state.resource_ledger, str(dname),
+                                   by=str(p["ticket"]),
+                                   reason=f"window {p['ticket']} on {p['resource']}")
+            marked.append(str(dname))
+        if marked:
+            cur = list(e.get("window_drains") or [])
+            for dname in marked:
+                if dname not in cur:
+                    cur.append(dname)
+            e["window_drains"] = cur
         e["windows"][p["session"]] = {"ticket": str(p["ticket"]),
                                       "epoch": int(p["lease_epoch"]),
                                       "at": at, "closure": list(p["closure"])}
@@ -1204,6 +1232,23 @@ def apply(state: State, ev: Event) -> State:
                     en["phase"] = resources.FREE
                     en["sup"] = None
                     en["deadline"] = ""
+        # #276: a lane's window drains belong to its last closing window.
+        # Lift them immediately when the lane needs no restoration; when it
+        # does, keep them fenced and lift only at verified resource.free
+        # (never on ledger close alone).
+        if not e.get("windows"):
+            pending = list(e.get("window_drains") or [])
+            if pending:
+                e["window_drains"] = []
+                if p.get("restore"):
+                    e["drain_lift"] = sorted(
+                        set(list(e.get("drain_lift") or []) + pending))
+                else:
+                    for dname in pending:
+                        if (state.resource_ledger.get(dname) or {}).get(
+                                "drain_auto"):
+                            resources.undrain(state.resource_ledger, dname,
+                                              by=None)
     elif ev.type == "resource.drain":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["drained"] = True
@@ -1211,6 +1256,12 @@ def apply(state: State, ev: Event) -> State:
             e["drain_by"] = p["by"]
             e["drain_auto"] = bool(p.get("auto"))
             e["drain_reason"] = p.get("reason", "")
+        else:
+            # manual maintainer drain: own it explicitly so an automatic
+            # window drain can never mistake or lift it (#276)
+            e["drain_by"] = ""
+            e["drain_auto"] = False
+            e["drain_reason"] = str(p.get("reason", "") or "")
     elif ev.type == "resource.resume":
         e = resources.entry(state.resource_ledger, p["resource"])
         # Clearing admission suspension is safe; clearing an unsafe phase is

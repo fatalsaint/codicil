@@ -130,7 +130,8 @@ PAYLOAD_SPEC: dict[str, dict[str, bool]] = {
     # execution-scoped windows (#267/#268): a bounded workload hold bound to
     # one lease generation; closure follows the ordinary release path.
     "window.open":        {"ticket": True, "resource": True, "session": True,
-                           "lease_epoch": True, "closure": True},
+                           "lease_epoch": True, "closure": True,
+                           "drains": False},
     "window.close":       {"ticket": True, "resource": True, "session": True,
                            "restore": False, "closure": False},
     "law.apply":        {"law_rev": True, "digest": True, "laws": False},

@@ -135,6 +135,14 @@ Restoration follows the ordinary release path: a resource with `restore` or
 holder never gets a dirty device. Failed restoration quarantines the resource
 and the runner re-verifies it on a bounded backoff.
 
+The lane's declared `drains` apply to execution-scoped windows too: opening
+the window marks those services drained in the same journalled event (except
+any drain already in force), so model selection and admission refuse new
+work that depends on them for the whole window. Closing the window lifts only
+the drains the window marked, after verified restoration when the lane needs
+it; a manual `codic resource drain` is never claimed or cleared by a window,
+whether it predates the window or is added while it is open.
+
 Reconciliation owns the durable cleanup, so a window never leaks the lane. It
 force-closes a window whose ticket stopped implementing, whose lease was
 superseded or quarantined, or whose hold passed `window_max_hold_secs`. A runner

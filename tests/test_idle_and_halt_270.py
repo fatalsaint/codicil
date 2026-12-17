@@ -198,9 +198,10 @@ def t_window_lane_drain_pauses_clock(tmp):
                  actor=IMPL).result["lease_epoch"]
     c.window_open("wo-1", "T9", resource="dev0", worker="w-T9",
                   lease_epoch=ep, actor=IMPL)
-    assert r._planned_outage({"model": "free"}) == "dev0", \
-        "an open window on a lane whose drains cover the dependency is a " \
-        "planned outage for agents served by it"
+    assert r._planned_outage({"model": "free"}) == "svc", \
+        "an open window on a lane whose drains cover the dependency marks " \
+        "that dependency drained in the same event (#276), so the outage " \
+        "is named by the drained dependency"
     c.window_close("wc-1", "T9", resource="dev0", worker="w-T9",
                    lease_epoch=ep, actor=IMPL)
     assert r._planned_outage({"model": "free"}) == ""
