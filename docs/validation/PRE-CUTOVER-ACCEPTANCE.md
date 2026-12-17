@@ -71,15 +71,17 @@ remain part of the authorized cutover, not this rehearsal.
 ### 5.0 RC5 (current)
 
 Version `3.0.0rc5`, tag `v3.0.0rc5` (annotated), source
-`d04d2cb49042afa25cf1fb43bee22be4f9a98270`. Carries on top of `v3.0.0rc4`:
+`bd45dbee631d329dbe3ac37c8974ecee80d67b1c`. Carries on top of `v3.0.0rc4`:
 the E2BIG-safe prompt transport with deterministic launch halts (#271,
 `4d01817` reworked in `304c7aa`), the planned-outage idle accounting
 (#270, `304c7aa`), and the authorized follow-up corrections: scope-policy
 consistency at submission (#272), stale-gate dispatch/corrective handling
-(#273), and window force-close workload termination with verified-
-restoration fencing (#274) - all in `d04d2cb`. Regression 99/99 at the
-tagged tree; artifact checksums, upgrade/compatibility/rollback
-procedures: `RELEASE-v3.0.0rc5.md`. No open items at this cut.
+(#273), window force-close workload termination with verified-
+restoration fencing (#274) - all in `d04d2cb` - and the declared-mode
+dispatch/prompt consistency from the policy-consistency audit (#275,
+`bd45dbe`). Regression 100/100 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc5.md`. No
+open items at this cut.
 
 ### 5.1 RC4 (historical)
 

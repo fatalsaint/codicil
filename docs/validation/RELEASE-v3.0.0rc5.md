@@ -8,7 +8,7 @@ validation belong to that project's operations owner, not to this repository.
 ## 1. Release identity
 
 - Version `3.0.0rc5`, release identity: tag `v3.0.0rc5` (annotated), source
-  revision `d04d2cb49042afa25cf1fb43bee22be4f9a98270` on
+  revision `bd45dbee631d329dbe3ac37c8974ecee80d67b1c` on
   `phase5-policy-lifecycle`.
 - Immutable identities preserved: `rc-3.0.0rc1`, `v3.0.0rc2`, `v3.0.0rc3`,
   `v3.0.0rc4` are unchanged and were not moved or re-tagged.
@@ -44,10 +44,24 @@ validation belong to that project's operations owner, not to this repository.
     terminated before the transition is journalled; a resource whose
     restoration cannot be verified stays quarantined with a visible
     decision naming the cause.
-- Platform neutrality: all corrections read only generic capacity
-  primitives (resource ledger, window map, `depends_on`, `drains`,
-  policy scope config, project hooks). No project, provider, or
-  device-type assumptions.
+  - `bd45dbe` — #275 + policy-consistency audit: the runner's pre-dispatch
+    gates now mirror the controller's declared-mode exemptions instead of
+    silently re-enforcing them: declared-file overlap no longer parks
+    tickets when `precond_mode = declared`, and qualification (retired
+    methodology in declared mode) no longer blocks dispatch or drives
+    revalidation. The prompt paths state the fence the policy enforces:
+    with `[scope] enforce = false` the implementer prompt reads the file
+    list as coordination metadata, the write-reservation ritual is only
+    offered where the list actually fences, and the architect prompt no
+    longer promises write-scope failures that cannot occur. The audit
+    verified the remaining paths (claim, integration, submission,
+    exec-admission, review/approve prompts, advisory scope checks)
+    consistent; protected globs, authority grants, evidence binding, and
+    resource fencing are untouched.
+- Platform neutrality: all corrections read only generic capacity and
+  policy primitives (resource ledger, window map, `depends_on`, `drains`,
+  policy scope/preconditions config, project hooks). No project, provider,
+  or device-type assumptions.
 
 ## 2. Artifacts
 
@@ -55,9 +69,9 @@ Built from the tagged tree (`git checkout v3.0.0rc5`); `dist/` is gitignored,
 so these checksums are the authoritative record:
 
 - `codicil-3.0.0rc5-py3-none-any.whl` sha256
-  `be4b633476bc929db76fd4cf359bb98ab199e7deff6bd5ee186d47164d3e8429`
+  `258d2a52b3779bf9f25460d8a1ffc3962f993458ca9a3d12963372eeab6623a1`
 - `codicil-3.0.0rc5.tar.gz` sha256
-  `18f58d0245e8ed14fb5b4aea14cdda8643f687e124879a55a0a281e6c4db0883`
+  `1694672cfbcc2a1f95e4d8bbe00fc4404bd2840c7a311c657ad14f6cf88b74b1`
 
 Reproducible build:
 
@@ -81,9 +95,10 @@ carried change above is present in the installed package.
 
 ## 3. Regression evidence
 
-- Full deterministic suite at the tagged tree: 99/99 green (2026-12-17),
+- Full deterministic suite at the tagged tree: 100/100 green (2026-12-17),
   including the new `tests/test_idle_and_halt_270.py` (4 tests),
-  `tests/test_gate_and_window_272_274.py` (9 tests), and the extended herdr
+  `tests/test_gate_and_window_272_274.py` (9 tests),
+  `tests/test_policy_consistency_275.py` (7 tests), and the extended herdr
   spool test (verbatim content, retire cleanup, stale sweep, concurrent
   sessions).
 - The window suite (13) and procedural-amendment suite (8) from prior cuts
@@ -122,6 +137,14 @@ Behavior notes on upgrade:
 - Window force-closes now run the project's `[harness] abort_command`
   for the owning session before releasing the ledger entry (#274);
   projects without the hook behave as before at the ledger level.
+- Fleets running `precond_mode = declared` will see the runner stop
+  parking tickets on declared-file overlap and stop requiring
+  qualifications at dispatch - both are the controller's declared-mode
+  exemptions applied consistently (#275). v2-compat fleets are
+  unaffected. Implementer/architect prompt wording now follows
+  `[scope] enforce`; with enforcement off the declared list is presented
+  as coordination metadata and the write-reservation ritual is not
+  offered.
 
 ## 5. Configuration requirements
 
@@ -133,7 +156,8 @@ No new required or optional keys. Relevant existing keys:
 | `[resources.<lane>] drains` | Resources a window on this lane takes down; #270 reads it as the journalled promise of planned unavailability. |
 | `[harness] idle_grace_secs` / `correction_grace_secs` | The clocks #270 pauses and restarts; semantics unchanged otherwise. |
 | `[harness] abort_command` | The generic workload-recovery seam #274 now also drives on window force-close (in addition to lease revocation, #263). |
-| `policy.toml [scope] enforce` / `protected` | Now applied identically at submission and integration (#272). |
+| `policy.toml [scope] enforce` / `protected` | Now applied identically at submission and integration (#272), and reflected in agent prompt guidance (#275). |
+| `policy.toml [preconditions] mode` | `declared` now also exempts dispatch from scope-hold and qualification admission, mirroring `Controller.claim` (#275). |
 
 ## 6. Compatibility considerations
 
@@ -164,8 +188,8 @@ installed the same way as §4.
 
 ## 8. Known open items at this cut
 
-None. #270, #271, #272, #273, and #274 are all carried and closed at this
-cut; the upstream board has no open issues at tagging time.
+None. #270, #271, #272, #273, #274, and #275 are all carried and closed at
+this cut; the upstream board has no open issues at tagging time.
 
 ## 9. Out of scope for this delivery
 
