@@ -767,8 +767,15 @@ def cmd_plan(f: Codic, a) -> int:
         from codic import objectives as obj_mod
         if data.get("objectives") and not obj_mod.load(f.objectives_path):
             try:
-                f.objectives_path.write_text(obj_mod.render(
-                    obj_mod.from_plan(data.get("objectives") or [])))
+                planned = obj_mod.from_plan(data.get("objectives") or [])
+                # #282: validate references BEFORE writing or proposing:
+                # a typo ticket id must fail closed here, not persist as
+                # a permanent missing entry in objectives.toml.
+                known = set(c.state().tickets) | {
+                    str(x["id"]) for x in (data.get("add") or [])
+                    if isinstance(x, dict) and x.get("id")}
+                obj_mod.validate_ticket_refs(planned, known)
+                f.objectives_path.write_text(obj_mod.render(planned))
             except obj_mod.ObjectiveError as e:
                 print(f"plan: invalid objectives: {e}", file=sys.stderr)
                 return 2
@@ -895,8 +902,14 @@ def cmd_boot(f: Codic, a) -> int:
     from codic import objectives as obj_mod
     if data.get("objectives") and not obj_mod.load(f.objectives_path):
         try:
-            f.objectives_path.write_text(obj_mod.render(
-                obj_mod.from_plan(data.get("objectives") or [])))
+            planned = obj_mod.from_plan(data.get("objectives") or [])
+            # #282: same fail-closed reference validation as plan apply,
+            # before objectives.toml is written or anything is proposed.
+            known = set(c.state().tickets) | {
+                str(x["id"]) for x in adds
+                if isinstance(x, dict) and x.get("id")}
+            obj_mod.validate_ticket_refs(planned, known)
+            f.objectives_path.write_text(obj_mod.render(planned))
         except obj_mod.ObjectiveError as e:
             print(f"boot: invalid planned objectives: {e}", file=sys.stderr)
             return 2

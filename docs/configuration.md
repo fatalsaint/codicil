@@ -456,7 +456,14 @@ role = "integrator"
 ```
 
 Codicil counts a ticket toward an objective once it accepts and integrates
-the work. A cancelled linked ticket is retired: it is reported under
+the work. When a plan applies planned objectives (`plan --from --apply`,
+`boot`), every declared ticket id is validated against the journal and
+the proposal's own adds before `objectives.toml` is written; an unknown
+id fails the application naming the objective and the id(s), so a typo
+cannot persist as a permanent `missing` entry. Hand-written
+`objectives.toml` is not checked at load: declaring a ticket before it
+exists remains allowed and reports as `missing` until it is created. A
+cancelled linked ticket is retired: it is reported under
 `cancelled`, excluded from outstanding/remaining/all_done accounting and
 from acceptance-gate dependencies, and kept in the scope digest, so
 superseding work by cancelling a ticket never strands the objective.

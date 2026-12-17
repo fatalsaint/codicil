@@ -395,6 +395,26 @@ def from_plan(raw: list[dict]) -> list[Objective]:
     return out
 
 
+def validate_ticket_refs(objs: list[Objective], known_ids) -> None:
+    """#282: every declared ticket id must resolve to a ticket that exists
+    in the journal or is added by the same proposal. A typo id ("23" for
+    "T23") written through unchecked would surface only later as a
+    permanent `missing` entry inflating the objective total, so plan
+    application fails closed here, naming the objective and the unknown
+    ids, before objectives.toml is written."""
+    known = {str(k) for k in known_ids}
+    bad = []
+    for o in objs:
+        unknown = [str(t) for t in o.tickets if str(t) not in known]
+        if unknown:
+            bad.append(f"objective {o.id} references unknown ticket(s) "
+                       f"{unknown}")
+    if bad:
+        raise ObjectiveError(
+            "; ".join(bad) + " (ids must exist in the journal or in this "
+            "proposal's adds; fix the plan or create the tickets first)")
+
+
 def _toml_str(s: str) -> str:
     return json.dumps(str(s))
 
