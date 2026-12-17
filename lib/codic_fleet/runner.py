@@ -606,6 +606,31 @@ sys.exit(0 if ok else 1)
                             drains=()) -> bool:
         """Prepare a detached acceptance command job in an isolated clone."""
         from . import worktree
+        # #273: a gate whose objective scope moved after creation is
+        # guaranteed to be rejected as stale by acceptance_decide. Do not
+        # spend an exclusive device window and an integrator attempt on an
+        # assessment that cannot stand: cancel the stale gate now. The
+        # boundary machinery creates a fresh gate with the current digest
+        # when the objective is again at an acceptance boundary.
+        gate_for = str(t.contract.get("gate_for") or "")
+        if gate_for:
+            state = self.c.state()
+            objs = obj_mod.discover(state, obj_mod.load(self.c.f.objectives_path))
+            by_id = {o.id: o for o in objs}
+            obj = by_id.get(gate_for)
+            if obj is not None:
+                cur = obj_mod.scope_digest(state, obj, by_id)
+                if cur != str(t.contract.get("scope_digest") or ""):
+                    try:
+                        self.c.cancel(
+                            f"gate-stale-{t.id}-{cur[:12]}", t.id,
+                            reason=("objective scope changed before dispatch; "
+                                    "stale gate cancelled without spending the "
+                                    "assessment (#273)"),
+                            actor=CONT)
+                    except Rejection:
+                        pass
+                    return False
         try:
             worktree.remove(self.c.f.repo, t.id, epoch)
             base = self.target
@@ -2741,6 +2766,14 @@ sys.exit(0 if ok else 1)
         kind = str(intent.get("kind") or "")
         tid = str(intent.get("ticket") or "")
         env = intent.get("env") or {}
+        # #274: an attempt that dies with a window open must stop its host
+        # workload BEFORE the failure is journalled: the release path then
+        # asks the restore hooks to verify a device whose workload was told
+        # to stop (pane close + the project's abort hook, #263), instead of
+        # a device still physically held by a survivor of the dead attempt.
+        if t is not None and resources_mod.ticket_open_window(
+                self.c.state().resource_ledger, tid):
+            self._terminate_session(name)
         if t is not None and kind != "worker":
             self._guard_bump(kind, t)
         landed = True

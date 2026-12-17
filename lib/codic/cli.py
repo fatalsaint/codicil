@@ -383,7 +383,12 @@ def cmd_accept(f: Codic, a) -> int:
                               decision=a.decision, reason=a.reason,
                               evidence=evidence, commit=a.commit, actor=actor)
     corrective = None
-    if a.decision == "reject" and getattr(a, "corrective_file", ""):
+    # #273: corrective planning follows a SUBSTANTIVE rejection only. When
+    # the controller overrode the decision as stale (objective scope moved),
+    # the assessment was administratively invalidated - its corrective
+    # proposals are evidence about a product that no longer exists.
+    if (a.decision == "reject" and getattr(a, "corrective_file", "")
+            and not out.result.get("stale")):
         try:
             data = json.loads(Path(a.corrective_file).read_text())
             prop = c.propose(_op(a) + "-corrective",

@@ -26,6 +26,29 @@ from codic.capacity import Capacity
 from . import worktree
 from . import fleet_capacity as fc
 
+
+def scope_violations(root: Path, wt: Path, sha: str,
+                     allowed: list[str], base: str = "") -> list[str]:
+    """#272: submission must apply the SAME scope policy as integration
+    (Runner._scope_violation): the declared file list fences only when the
+    project enforces scope; protected globs are boundaries in every mode.
+    verify_scope treats an empty allowed list as deny-all, so calling it
+    unconditionally turned `files = []` (coordination metadata in declared
+    mode) into a substantive violation of every change, even with
+    [scope] enforce = false."""
+    from codic.paths import Codic
+    from codic.policy import Policy
+    pol = Policy.load(Codic(Path(root)).policy_path)
+    viol: list[str] = []
+    if pol.scope_enforced:
+        viol = list(worktree.verify_scope(wt, sha, allowed, base=base))
+    if pol.scope_protected:
+        import fnmatch
+        changed = worktree.changed_paths(wt, sha, base=base)
+        viol += [p for p in changed
+                 if any(fnmatch.fnmatch(p, g) for g in pol.scope_protected)]
+    return sorted(set(viol))
+
 DECISION_RE = re.compile(r"(?im)^\s*DECISION:\s*(accept|reject)\b")
 
 
@@ -548,8 +571,8 @@ def run_worker() -> int:
         return _attempt_fail(tid, worker, epoch,
                              f"infra: commit {sha} never reached the main "
                              "repository (clone fetch failed)")
-    viol = worktree.verify_scope(wt, sha,
-                                 list(t.get("write_scope") or t.get("files", [])))
+    viol = scope_violations(Path(_root()), wt, sha,
+                            list(t.get("write_scope") or t.get("files", [])))
     if viol:
         return _attempt_fail(tid, worker, epoch,
                              f"write-scope violation (outside ticket files): {viol}")
@@ -1247,9 +1270,9 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
     t = _ticket_at(root, binp, tid)
     # Cumulative scope: for a repair the diff against the commit's own parent
     # hides paths the rejected implementation introduced.
-    viol = worktree.verify_scope(clone, sha,
-                                 list(t.get("write_scope") or t.get("files", [])),
-                                 base=base)
+    viol = scope_violations(root, clone, sha,
+                            list(t.get("write_scope") or t.get("files", [])),
+                            base=base)
     if viol:
         # Work-product failure: the attempt violated its write scope.
         return out(_cli_at(root, binp, "attempt-fail", tid, "--worker", worker,

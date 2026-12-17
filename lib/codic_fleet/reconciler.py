@@ -47,8 +47,13 @@ def _terminate(c, backend, name: str) -> None:
     (opencode serve --service and friends) keeps its session running after
     the pane disappears - observed burning device windows for 70 minutes past
     lease revocation. Terminate the pane AND run the project's server-side
-    abort hook so a fenced worker cannot keep mutating shared state."""
-    backend.terminate(name)
+    abort hook so a fenced worker cannot keep mutating shared state. The
+    hook runs even when the pane is already gone: what must be told to stop
+    is the host-side workload, which outlives its pane (#274)."""
+    try:
+        backend.terminate(name)
+    except Exception:  # noqa: BLE001 - a vanished pane must not skip the hook
+        pass
     run_abort_hook(c.capacity, name, c.f.root)
 
 ACTOR = {"role": "controller", "id": "reconcile"}
@@ -610,6 +615,15 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                     why = f"hold exceeded {ceiling}s ceiling"
             if not why:
                 continue
+            # #274: the ledger must not outrun the physical world. Terminate
+            # the owning session BEFORE the ledger close - pane close plus
+            # the project's abort hook (the generic seam, #263) through
+            # which a project stops whatever host-side workload its session
+            # started. Only then does the release path ask the restore hooks
+            # to verify the device, so verification sees a device whose
+            # workload was told to stop instead of one still physically
+            # held by a survivor of the dead attempt.
+            _terminate(c, backend, sess)
             try:
                 out = c.window_close(f"win-force-{name}-{sess}-{now}", tid,
                                      resource=name, actor=ACTOR)
@@ -690,6 +704,7 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                         why = f"hook failed for {name}"
                     c.resource_quarantine(f"rq-{name}-{sup}-{rnd}", name,
                                           reason=why, actor=ACTOR)
+                    _note_quarantine(c, name, why)
                 continue
             alive = supervisor.live(sup) if sup else False
             if expired or not alive:
@@ -701,4 +716,29 @@ def reconcile(c: Controller, backend, *, now: str | None = None, supervisor=None
                        else "supervisor died without a result")
                 c.resource_quarantine(f"rq-{name}-{sup or 'x'}-{rnd}", name,
                                       reason=f"{why} for {name}", actor=ACTOR)
+                _note_quarantine(c, name, why)
     return report
+
+
+def _note_quarantine(c: Controller, name: str, why: str) -> None:
+    """#274: a quarantined resource stays fenced because physical
+    restoration could not be verified - most often because a workload of
+    the last holder survived its session. Availability must reflect
+    verified restoration, not ledger wishes, so name the situation visibly
+    for ops; #266 re-verifies automatically once the cause is repaired."""
+    try:
+        c.decision_open(
+            f"quardec-{name}",
+            {"id": f"resource-quarantine:{name}", "kind": "resource",
+             "severity": "warning",
+             "subject": f"resource {name} quarantined: {why}",
+             "reason": ("restore/health verification failed or never "
+                        "reported; the resource stays fenced until a "
+                        "verified restoration - a surviving workload of "
+                        "the last holder is the usual cause"),
+             "actions": [f"check for surviving host workloads holding {name}",
+                         "run the project restore/health hooks, then "
+                         f"codic resource verify {name}"]},
+            actor=ACTOR)
+    except Rejection:
+        pass   # decision already open for this resource

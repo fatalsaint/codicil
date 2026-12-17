@@ -68,7 +68,18 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC4 (current)
+### 5.0 RC5 (current)
+
+Version `3.0.0rc5`, tag `v3.0.0rc5` (annotated), source
+`0fb4a4aa3861757a7f71942fd61760a20b72bc56`. Carries on top of `v3.0.0rc4`:
+the E2BIG-safe prompt transport with deterministic launch halts (#271,
+`4d01817` reworked in `304c7aa`) and the planned-outage idle accounting
+(#270, `304c7aa`). Regression 98/98 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc5.md`. Known
+open items at this cut: #272, #273, #274 (arrived after the authorized
+scope was set; not carried).
+
+### 5.1 RC4 (historical)
 
 Version `3.0.0rc4`, tag `v3.0.0rc4` (annotated), source
 `9341a109b6bf232a4cd5d6f0e38f5fbdac51c638`. Carries on top of `v3.0.0rc3`:
@@ -78,7 +89,7 @@ amendments (#269, `3625fc0`, `40c0e55`), and acceptance bookkeeping
 (`161de10`). Regression 97/97 at the tagged tree; artifact checksums,
 upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc4.md`.
 
-### 5.1 RC3 (historical)
+### 5.2 RC3 (historical)
 
 Version `3.0.0rc3`, tag `v3.0.0rc3` (annotated), source
 `cfe781a9de1bd55e2909e21c8389d993ab9464db`. Carries the four field-activation
