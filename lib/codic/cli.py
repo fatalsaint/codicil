@@ -25,7 +25,8 @@ from pathlib import Path
 
 from . import (__version__, contracts, eligibility, laws,
                model, projections, resources as res_mod)
-from .controller import Controller, Outcome, Rejection
+from .controller import Controller, Outcome, Rejection, _parse
+from .fs import now_utc
 from .journal import Journal, JournalError
 from .paths import Codic
 
@@ -312,6 +313,21 @@ def cmd_heartbeat(f: Codic, a) -> int:
     c = _controller(f, lease_ttl_secs=a.lease_ttl)
     return _emit(c.heartbeat(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
                              actor={"role": a.role, "id": a.worker}))
+
+
+def cmd_escalate(f: Codic, a) -> int:
+    """#283: non-failing infrastructure escalation by the lease holder.
+    Opens a visible decision for Operations; lease and window wait are
+    untouched. See Controller.escalate."""
+    c = _controller(f)
+    try:
+        out = c.escalate(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
+                         reason=a.reason,
+                         actor={"role": a.role, "id": a.worker})
+    except Rejection as e:
+        print(json.dumps({"ok": False, "reason": str(e)}, sort_keys=True))
+        return 1
+    return _emit(out)
 
 
 def cmd_checkpoint(f: Codic, a) -> int:
@@ -786,6 +802,21 @@ def cmd_decide(f: Codic, a) -> int:
         if 0 <= idx < len(human):
             b = human[idx]
     if b is None:
+        # #283: producer-opened decisions (worker escalations, window
+        # yields) are not derived blockers conditions, so they never
+        # appear in the compute list above. An open decision addressed
+        # by its stable id resolves directly.
+        rec = c.state().decisions.get(target)
+        if rec is not None and rec.get("status") == "open":
+            try:
+                c.decision_ack(f"decision-ack-{target}-{_op(a)}", target,
+                               action="", actor=MAINT)
+            except Rejection:
+                pass
+            out = c.decision_resolve(_op(a), target, actor=MAINT,
+                                     resolution="resolved by maintainer")
+            blockers.sync(c, _human_decisions(c), actor=MAINT)
+            return _emit(out)
         print(f"no decision {target!r} (have {len(human)})", file=sys.stderr)
         return 1
     try:
@@ -815,18 +846,51 @@ def cmd_decide(f: Codic, a) -> int:
 
 
 
+RUNNER_HEARTBEAT_STALE_SECS = 120
+
+
 def cmd_runner(f: Codic, a) -> int:
     pidp = f.runner_pid_path
     if a.action == "status":
-        pid = int(pidp.read_text().strip()) if pidp.exists() else None
+        # #283: liveness comes from the durable heartbeat every runner
+        # tick writes, falling back to the pidfile every launch mode now
+        # writes. pid:null alone is never authoritative: a direct or
+        # foreground runner registers both records, so null means no
+        # runner has run (or has run since records were cleared).
+        hb = {}
+        try:
+            hb = json.loads(f.runner_heartbeat_path.read_text())
+        except (OSError, ValueError):
+            hb = {}
+        pid = hb.get("pid")
+        if pid is None and pidp.exists():
+            try:
+                pid = int(pidp.read_text().strip())
+            except ValueError:
+                pid = None
         alive = False
         if pid:
             try:
-                os.kill(pid, 0)
+                os.kill(int(pid), 0)
                 alive = True
             except OSError:
                 alive = False
-        print(json.dumps({"running": alive, "pid": pid, "log": str(f.runner_log_path)}))
+        last_tick = str(hb.get("at") or "")
+        age = None
+        if last_tick:
+            try:
+                age = max(0, int((_parse(now_utc())
+                                  - _parse(last_tick)).total_seconds()))
+            except (ValueError, TypeError):
+                age, last_tick = None, ""
+        log = str(hb.get("log") or f.runner_log_path)
+        print(json.dumps({
+            "running": alive, "pid": pid, "log": log,
+            "last_tick": last_tick or None,
+            "heartbeat_age_secs": age,
+            "responsive": bool(alive and age is not None
+                               and age <= RUNNER_HEARTBEAT_STALE_SECS)},
+            sort_keys=True))
         return 0
     if a.action == "stop":
         if not pidp.exists():
@@ -1325,6 +1389,11 @@ def build_parser():
     hb.add_argument("id"); hb.add_argument("--worker", required=True)
     hb.add_argument("--epoch", type=int, required=True); hb.add_argument("--role", default="implementer")
     hb.add_argument("--lease-ttl", type=int, default=3600); hb.set_defaults(fn=cmd_heartbeat)
+
+    esc = sub.add_parser("escalate"); mut(esc)
+    esc.add_argument("id"); esc.add_argument("--worker", required=True)
+    esc.add_argument("--epoch", type=int, required=True); esc.add_argument("--role", default="implementer")
+    esc.add_argument("--reason", required=True); esc.set_defaults(fn=cmd_escalate)
 
     ck = sub.add_parser("checkpoint"); mut(ck)
     ck.add_argument("id"); ck.add_argument("--worker", required=True)

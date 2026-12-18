@@ -498,7 +498,36 @@ class Runner:
         report["decisions"] = self._sync_decisions()
         report["blocked"] = {ph: "\n".join(notes)
                              for ph, notes in self._blocked.items()}
+        self._write_heartbeat()
         return report
+
+    def _write_heartbeat(self) -> None:
+        """#283: durable runner liveness ({pid, at, log}), written every
+        tick so workers and operators can distinguish a healthy runner
+        from a dead or hung one via `codic runner status` instead of
+        out-of-band ps checks. Best-effort: a heartbeat failure must
+        never break engineering."""
+        import os as _os
+        log = ""
+        try:
+            log = _os.readlink("/proc/self/fd/1")
+        except OSError:
+            log = ""
+        rec = {"pid": _os.getpid(), "at": now_utc()}
+        if log and not log.startswith("socket:"):
+            rec["log"] = log
+        try:
+            p = self.c.f.runner_heartbeat_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fs.atomic_write(p, json.dumps(rec, sort_keys=True))
+            # #283: tick-only embedders (no run() loop) register a pidfile
+            # too, so status works however the runner was started.
+            pidp = self.c.f.runner_pid_path
+            if not pidp.exists() or \
+                    pidp.read_text().strip() != str(_os.getpid()):
+                pidp.write_text(f"{_os.getpid()}\n")
+        except OSError:
+            pass
 
     def run(self, *, interval: float = 1.0, max_ticks: int = 0) -> None:
         if self.agents is not None:
@@ -514,25 +543,42 @@ class Runner:
             sweep = getattr(self.agents, "sweep_spool", None)
             if sweep:
                 sweep()
-        ticks = 0
-        while True:
-            blocked = self.tick().get("blocked") or {}
-            if blocked != getattr(self, "_shown_blocked", {}):
-                # #173: log a blocker once when it appears (and once when the
-                # phase is clear again), never every tick. #221: a phase can
-                # carry several blocked tickets; print one line per note so no
-                # rejection is masked by a later one in the same phase.
-                self._shown_blocked = dict(blocked)
-                for ph, why in sorted(blocked.items()):
-                    for line in str(why).split("\n"):
-                        if line:
-                            print(f"blocked [{ph}]: {line}")
-                if not blocked:
-                    print("dispatch unblocked")
-            ticks += 1
-            if max_ticks and ticks >= max_ticks:
-                return
-            time.sleep(interval)
+        # #283: every launch mode registers itself (boot already wrote the
+        # pidfile for its detached child; foreground/direct launches now
+        # write their own), so `codic runner status` never reports a
+        # healthy direct runner as absent.
+        try:
+            self.c.f.runner_pid_path.write_text(f"{os.getpid()}\n")
+        except OSError:
+            pass
+        self._write_heartbeat()
+        try:
+            ticks = 0
+            while True:
+                blocked = self.tick().get("blocked") or {}
+                if blocked != getattr(self, "_shown_blocked", {}):
+                    # #173: log a blocker once when it appears (and once when the
+                    # phase is clear again), never every tick. #221: a phase can
+                    # carry several blocked tickets; print one line per note so no
+                    # rejection is masked by a later one in the same phase.
+                    self._shown_blocked = dict(blocked)
+                    for ph, why in sorted(blocked.items()):
+                        for line in str(why).split("\n"):
+                            if line:
+                                print(f"blocked [{ph}]: {line}")
+                    if not blocked:
+                        print("dispatch unblocked")
+                ticks += 1
+                if max_ticks and ticks >= max_ticks:
+                    return
+                time.sleep(interval)
+        finally:
+            try:
+                if self.c.f.runner_pid_path.read_text().strip() == \
+                        str(os.getpid()):
+                    self.c.f.runner_pid_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # -- milestone/project acceptance gates --------------------------------
     def _spec_for(self, obj) -> str:
@@ -1709,7 +1755,22 @@ sys.exit(0 if ok else 1)
             f"Inspect what you hold with `{pre} status {t.id}`. Never run "
             "device work without an open window, and close the window "
             "before submitting: submission is refused while a window is "
-            "open.")
+            "open.\n"
+            f"While waiting, keep your lease alive yourself: "
+            f"`{sys.executable} {self.bin} --codic {self.c.f.root} "
+            f"heartbeat {t.id} --worker {worker} --epoch {epoch}`. "
+            "Check runner liveness with "
+            f"`{sys.executable} {self.bin} --codic {self.c.f.root} "
+            "runner status` (`responsive`/`last_tick`): a suspected "
+            "runner outage is NOT a reason to cancel your wait or fail "
+            "your attempt. Do not cancel the durable wait or fail on "
+            "suspected runner death; escalate instead: "
+            f"`{sys.executable} {self.bin} --codic {self.c.f.root} "
+            f"escalate {t.id} --worker {worker} --epoch {epoch} "
+            "--reason '<what you observed>'`. Your queue place and "
+            "lease survive a runner restart while you heartbeat; "
+            "re-running `window open --wait` reattaches to the same "
+            "place.")
 
     def _identity_block(self, t, session: str, worker: str, epoch: int) -> str:
         """Launch-issued actor identity token (policy-authority.md). The

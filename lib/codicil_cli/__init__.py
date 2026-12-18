@@ -19,6 +19,11 @@ def build():
     try:
         from codic_fleet import cli as _fleet
         _fleet.register(sub, mut)
+        # Core cmd_decide resolves decisions through a helper whose
+        # fleet-aware inputs (orphans, launch failures, merge infra)
+        # live in Fleet. Inject it at composition (the temporary seam);
+        # without this the composed `codic decide` raised NameError.
+        _core._human_decisions = _fleet._human_decisions
     except ImportError:
         pass
     return p

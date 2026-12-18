@@ -809,6 +809,39 @@ class Controller:
                     {"ticket": str(tid), "lease_deadline": deadline})
         return self._transact(op_id, "ticket.heartbeat", str(tid), actor, build)
 
+    def escalate(self, op_id, tid, *, worker, lease_epoch, reason, actor) -> Outcome:
+        """#283: a lease holder reports suspected infrastructure failure
+        (for example a dead runner) WITHOUT failing its attempt. Opens a
+        visible infrastructure decision (notified to the configured hook
+        by the runner's decision sync, resolved by a maintainer via
+        `codic decide <id>`); the lease, assignment, and any durable
+        window wait are untouched. Only the current lease holder may
+        escalate its ticket."""
+        did = f"worker-escalation:{tid}"
+        def build(state: model.State):
+            self._fence(state, tid, worker, lease_epoch)
+            rec = state.decisions.get(did)
+            if rec is not None and rec.get("status") == "open":
+                raise Rejection(
+                    f"decision {did} is already open (escalation in "
+                    "progress); the lease and any window wait stay intact "
+                    "while Operations responds")
+            gen = int(rec.get("generation", 0)) + 1 if rec is not None else 1
+            payload = {
+                "id": did, "kind": "infrastructure", "severity": "high",
+                "subject": f"worker {worker} escalates ticket {tid}",
+                "reason": str(reason or "suspected infrastructure failure"),
+                "tickets": [str(tid)], "resources": [], "evidence": {},
+                "actions": [{"label": "check runner liveness",
+                             "command": "codic runner status"},
+                            {"label": "restart the runner if it is down; "
+                                      "the worker keeps its lease and "
+                                      "window wait by heartbeating",
+                             "command": "codic run"}],
+                "blocker": False, "generation": gen}
+            return payload, {"decision": did, "escalated": True}
+        return self._transact(op_id, "decision.open", None, actor, build)
+
     def lease_reclaim(self, op_id, tid, *, worker, lease_epoch, session,
                       actor) -> Outcome:
         """#227: re-attach the CURRENT attempt's lease onto a zombie lease -

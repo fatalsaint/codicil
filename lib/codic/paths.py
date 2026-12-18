@@ -103,6 +103,12 @@ class Codic:
     def runner_log_path(self) -> Path:
         return self.state / "runner.log"
 
+    @property
+    def runner_heartbeat_path(self) -> Path:
+        # #283: durable runner liveness record ({pid, at, log}), written
+        # every tick by Runner; read by `codic runner status`.
+        return self.state / "lifecycle" / "runner-heartbeat.json"
+
     # regenerable projections (never authoritative)
     @property
     def tickets_dir(self) -> Path:

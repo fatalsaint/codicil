@@ -155,6 +155,17 @@ queue place with the lease. Acquire the window, or cancel the wait with
 while the wait is pending (the lease renews meanwhile) instead of
 converting the wait into a submission.
 
+If the runner process is suspected dead while a wait is pending, do not
+cancel the wait or fail the attempt. Keep the lease alive yourself with
+`codic heartbeat <ticket> --worker <worker> --epoch <epoch>` (your queue
+place survives while the lease is alive and is purged only when the
+lease ends), check `codic runner status`, and report the suspected
+outage with `codic escalate <ticket> --worker <w> --epoch <n> --reason
+"..."`, which opens a visible infrastructure decision for Operations
+without touching your lease or wait. Re-running `window open --wait`
+reattaches to the same durable place; duplicate waiter processes for
+one lease collapse to that single place.
+
 When the lane is window-scoped, the runner injects this acquire/hold/release
 protocol into every device-obligated native implementer prompt automatically
 (naming the configured lane and the ticket's own lease identity). Projects may
@@ -241,6 +252,20 @@ private while allowing read-only queries.
 | `correction_grace_secs` | int | `120` | Additional time after the correction before the attempt is fenced (protocol failure: repair/requeue, never a reject verdict). Lease expiry remains the last-resort fallback. |
 | `lease_ttl_secs` | int | `3600` | Attempt lease length. The runner renews it every third of the TTL while a session is proven alive (`ticket.heartbeat` events, windowed and deduplicated), so long gate sequences keep their lease; headless workers renew from their own thread. Expiry is reserved for dead harnesses. |
 | `abort_command` | string | `""` | Server-side session stop, run whenever a session is terminated or retired (it receives the session name in `CODIC_ABORT_SESSION`). Closing a pane does not stop a server-hosted agent; projects hosting sessions server-side must set the command that actually stops them. |
+
+Runner liveness is durable and observable from every launch mode
+(`boot`, foreground `run`, direct `codic-fleet run`): the runner writes
+its pid to `.codic/state/runner.pid` and a heartbeat
+(`{pid, at, log}`) to `.codic/state/lifecycle/runner-heartbeat.json` on
+every tick. `codic runner status` reports `running` (pid exists),
+`responsive` (heartbeat age ≤ 120s), `last_tick`, and the actual log
+path (the heartbeat records where stdout points, so a direct launch's
+redirect target is named, not just `boot`'s default). `pid: null` with
+no heartbeat means no runner has registered. Codicil does not
+auto-restart a dead runner: run it under your service supervisor
+(systemd, supervisord, or equivalent) with restart-on-failure, or
+restart it manually; worker leases and window queue places survive a
+restart while workers heartbeat or their sessions stay live.
 
 #### `[coding_agent]` / `[coding_agents.<kind>]`
 
