@@ -68,7 +68,21 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC10 (current)
+### 5.0 RC11 (current)
+
+Version `3.0.0rc11`, tag `v3.0.0rc11` (annotated), source
+`1cecf7b07a26e470d2b4b5ecd96861e7592b7642`. Carries on top of `v3.0.0rc10`:
+runner liveness observable from every launch mode (pidfile plus
+per-tick durable heartbeat, status reports
+running/responsive/last_tick/log), a lease-fenced worker escalate verb
+opening a notified infrastructure decision without failing the
+attempt, decide-by-id resolution for producer-opened decisions, and
+documented/injected safe-wait behavior (#283). No new event types.
+Regression 106/106 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc11.md`. No
+open items at this cut.
+
+### 5.1 RC10 (historical)
 
 Version `3.0.0rc10`, tag `v3.0.0rc10` (annotated), source
 `c73249b456b37b77467ffdfc3acbd53e23ef17eb`. Carries on top of `v3.0.0rc9`:
