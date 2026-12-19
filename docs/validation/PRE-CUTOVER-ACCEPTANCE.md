@@ -68,7 +68,20 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC13 (current)
+### 5.0 RC14 (current)
+
+Version `3.0.0rc14`, tag `v3.0.0rc14` (annotated), source
+`05ccd6629722cd9ad7458f570387cf76306f6e4f`. Carries on top of `v3.0.0rc13`:
+settled idle/done workers stop lease renewal (in-flight and queued
+waiters excepted), the planned-outage pause is bounded with
+own-window holders unpaused, so completed workers finalize and
+release drain-gate holdings instead of deadlocking windows (#286).
+No new event types or payload fields.
+Regression 109/109 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc14.md`. No
+open items at this cut.
+
+### 5.1 RC13 (historical)
 
 Version `3.0.0rc13`, tag `v3.0.0rc13` (annotated), source
 `8a8a6fbe3e3ec6f4a2d3c3d338f372ad0fd6ad13`. Carries on top of `v3.0.0rc12`:
