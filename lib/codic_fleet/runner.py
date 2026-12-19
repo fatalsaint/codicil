@@ -482,6 +482,7 @@ class Runner:
         report["acceptance_run"] = self._acceptance_execution()
         report["resources"] = self._resources()
         report["window_yields"] = self._window_yields()
+        report["window_head_prompted"] = self._window_head_prompts()
         report["cache_gc"] = self._cache_gc()
         report["budgets"] = self._budgets()
         if not assess_first:
@@ -772,7 +773,10 @@ sys.exit(0 if ok else 1)
         # and the acceptance window ran lane-less.
         resources = _ticket_resources(t)
         drains = [str(d) for d in (env.get("drains") or [])]
-        ok, _why = res_mod.drains_clear(state.resource_ledger, drains)
+        # #284: same supervisor gate exclusion as execution windows.
+        excluded = self._drain_gate_exclusions(state, resources, t.id)
+        ok, _why = res_mod.drains_clear(state.resource_ledger, drains,
+                                        exclude_tickets=excluded)
         if not ok:
             self._drain_block_note(t.id, _why)
             return False
@@ -1770,7 +1774,9 @@ sys.exit(0 if ok else 1)
             "--reason '<what you observed>'`. Your queue place and "
             "lease survive a runner restart while you heartbeat; "
             "re-running `window open --wait` reattaches to the same "
-            "place.")
+            "place. If you end your turn while queued, the runner "
+            "prompts you once when you reach the head and the lane is "
+            "free.")
 
     def _identity_block(self, t, session: str, worker: str, epoch: int) -> str:
         """Launch-issued actor identity token (policy-authority.md). The
@@ -2893,6 +2899,96 @@ sys.exit(0 if ok else 1)
                 return lane
         return ""
 
+    def _drain_gate_exclusions(self, state, lanes, opener_ticket) -> set:
+        """#284: tickets whose drain-target holdings must not gate a
+        window supervisor's launch on `lanes`: the opener itself plus
+        every ticket queued for any of those lanes. Queued agents are
+        parked behind their own durable place and cannot finish or
+        release without the window; counting them deadlocks the
+        supervisor behind its own waiters."""
+        out = {str(opener_ticket)} if opener_ticket else set()
+        for lane in lanes or []:
+            e = state.resource_ledger.get(str(lane)) or {}
+            for q in e.get("window_queue") or []:
+                if q.get("ticket"):
+                    out.add(str(q["ticket"]))
+        return out
+
+    def _window_head_prompts(self) -> list[str]:
+        """#284: wake an idle-ended queue head. An agent blocked inside
+        `window open --wait` resumes by itself when its turn opens; an
+        agent that ended its turn idle holding the durable place is
+        never prompted by anyone (finalization defers silently, #281),
+        so it parks at the head in front of every waiter behind it.
+        When the head's session has settled idle/done, the lane has no
+        open window, no holders, and is not fenced, prompt it once per
+        headship (lane/session/epoch/queued-at) to open now. Advisory
+        only: the controller fence and FIFO admission still decide."""
+        if self.execution != "real" or self.agents is None:
+            return []
+        cap = self.c.capacity
+        st = self.c.state()
+        notes = self._lc_read("window_head_notified")
+        dirty = False
+        out: list[str] = []
+        open_keys: set[str] = set()
+        for lane, e in sorted(st.resource_ledger.items()):
+            q = list(e.get("window_queue") or [])
+            if not q:
+                continue
+            head = q[0]
+            tid = str(head.get("ticket") or "")
+            sess = str(head.get("session") or "")
+            t = st.get(tid)
+            if (t is None or t.status != "implementing"
+                    or t.quarantined or t.held or t.session != sess
+                    or int(head.get("epoch", -1)) != int(t.lease_epoch)):
+                continue
+            if e.get("windows") or e.get("holders"):
+                continue        # lane held or reserved: head waits its turn
+            if e.get("phase") not in ("free", "ready"):
+                continue        # fenced/restoring: nothing to open yet
+            key = f"{lane}:{sess}:{head.get('epoch')}:{head.get('at')}"
+            open_keys.add(key)
+            if key in notes:
+                continue
+            try:
+                status = self.agents.status(sess)
+            except Exception:  # noqa: BLE001 - advisory is best-effort
+                continue
+            if status not in ("idle", "done"):
+                continue        # working/blocked: parked in --wait, resumes itself
+            notes[key] = {"ticket": tid, "resource": lane,
+                          "session": sess, "at": now_utc()}
+            dirty = True
+            out.append(tid)
+            worker = str(t.leased_to or "")
+            pre = f"{sys.executable} {self.bin} --codic {self.c.f.root} window"
+            try:
+                self.agents.prompt(
+                    sess,
+                    "\n\n## WINDOW QUEUE HEAD (#284)\n"
+                    f"You are at the head of the durable FIFO queue for "
+                    f"lane `{lane}` and the lane is currently free. Run "
+                    f"now: `{pre} open {tid} --resource {lane} "
+                    f"--worker {worker} --epoch {int(t.lease_epoch)} "
+                    f"--wait {cap.resource_window_wait_timeout(lane)}` "
+                    "(a fairness-recovery refusal keeps retrying inside "
+                    "--wait with your place intact). If you no longer "
+                    f"need the window, cancel instead: `{pre} cancel "
+                    f"{tid} --resource {lane} --worker {worker} "
+                    f"--epoch {int(t.lease_epoch)}` so the next waiter "
+                    "can proceed.\n")
+            except Exception:  # noqa: BLE001 - advisory is best-effort
+                pass
+        for k in list(notes):
+            if k not in open_keys:
+                notes.pop(k, None)
+                dirty = True
+        if dirty:
+            self._lc_write("window_head_notified", notes)
+        return out
+
     def _window_wait_pending(self, t, session: str, epoch: int) -> bool:
         """#281: this lease holds a durable FIFO place for a required
         execution window that has not been acquired yet. The worker going
@@ -3526,7 +3622,13 @@ sys.exit(0 if ok else 1)
                 intent = by_sess[window]
                 env = intent.get("env") or {}
                 drains = list(env.get("drains") or cap.resource_drains(name))
-                ok, _why = res_mod.drains_clear(state.resource_ledger, drains)
+                # #284: the opener and tickets queued for this lane are
+                # parked behind their own windows; their holdings must
+                # not deadlock this supervisor behind its own waiters.
+                excluded = self._drain_gate_exclusions(
+                    state, [name], intent.get("ticket"))
+                ok, _why = res_mod.drains_clear(state.resource_ledger, drains,
+                                                exclude_tickets=excluded)
                 if not ok:
                     self._drain_block_note(intent.get("ticket"), _why)
                     continue        # non-preemptive: wait for holders to finish

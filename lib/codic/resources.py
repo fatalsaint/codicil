@@ -180,12 +180,25 @@ def undrain(ledger: dict, name: str, *, by: str | None = None) -> bool:
     return True
 
 
-def drains_clear(ledger: dict, names: list[str]) -> tuple[bool, str]:
+def drains_clear(ledger: dict, names: list[str],
+                 exclude_tickets=()) -> tuple[bool, str]:
     """True when every drained dependency has no holders left. Holders are
-    productive workers; we wait for them, never terminate them."""
+    productive workers; we wait for them, never terminate them.
+
+    #284: `exclude_tickets` names tickets whose holdings do not count
+    for a window supervisor's launch gate: the window opener itself and
+    tickets queued for that lane. Those agents are already parked
+    (blocked in `window open --wait` or idle-deferred behind their
+    queue place) and cannot finish or release without the window the
+    supervisor is about to run; counting them deadlocks the supervisor
+    behind its own waiters. Their holders stay recorded for admission,
+    and stopping the service under them is the planned-outage shape
+    (#270). Non-excluded holders still gate exactly as before."""
+    excluded = {str(t) for t in (exclude_tickets or ())}
     for name in names:
         e = ledger.get(name, {})
-        n = len(e.get("holders", {}))
+        n = sum(1 for _sess, tid in (e.get("holders") or {}).items()
+                if str(tid) not in excluded)
         if n:
             return False, f"resource {name!r} still has {n} holder(s)"
     return True, ""
