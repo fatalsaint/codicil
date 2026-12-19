@@ -68,7 +68,20 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC14 (current)
+### 5.0 RC15 (current)
+
+Version `3.0.0rc15`, tag `v3.0.0rc15` (annotated), source
+`0ba8243cce62aabc6f4a5a5e04f6283038e759cb`. Carries on top of `v3.0.0rc14`:
+settled own-window holders defer finalization while their window is
+active (lease renews, one prompt per window), and open-window submit
+refusals defer instead of infra attempt-failing, so no duplicate
+attempt starts beside a live device workload (#287). No new event
+types or payload fields.
+Regression 110/110 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc15.md`. No
+open items at this cut.
+
+### 5.1 RC14 (historical)
 
 Version `3.0.0rc14`, tag `v3.0.0rc14` (annotated), source
 `05ccd6629722cd9ad7458f570387cf76306f6e4f`. Carries on top of `v3.0.0rc13`:
