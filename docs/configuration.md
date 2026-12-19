@@ -174,7 +174,11 @@ launch exactly as before. The gate applies to every window launch
 path (#285): claim-time and acceptance supervisors, and execution-
 scoped worker windows, whose pre-exec launch waits behind the same
 `drains_clear` check instead of stopping the drained service under
-unrelated active holders.
+unrelated active holders. A non-queued holder that has completed its
+turn finalizes despite the outage after a bounded pause
+(max(idle+correction grace, lease_ttl/3), #286) and releases its
+holders, so the gate cannot deadlock behind a completed worker; a
+holder frozen by its own open window is not paused at all.
 
 When the lane is window-scoped, the runner injects this acquire/hold/release
 protocol into every device-obligated native implementer prompt automatically
@@ -260,7 +264,7 @@ private while allowing read-only queries.
 | `workspace` | string | `codic` | Workspace the backend creates panes in. |
 | `idle_grace_secs` | int | `120` | Idle time (no valid submission) before one bounded correction request. Long tool runs (`working`) reset the window. |
 | `correction_grace_secs` | int | `120` | Additional time after the correction before the attempt is fenced (protocol failure: repair/requeue, never a reject verdict). Lease expiry remains the last-resort fallback. |
-| `lease_ttl_secs` | int | `3600` | Attempt lease length. The runner renews it every third of the TTL while a session is proven alive (`ticket.heartbeat` events, windowed and deduplicated), so long gate sequences keep their lease; headless workers renew from their own thread. Expiry is reserved for dead harnesses. |
+| `lease_ttl_secs` | int | `3600` | Attempt lease length. The runner renews it every third of the TTL while a session is proven alive and in flight (`ticket.heartbeat` events, windowed and deduplicated), so long gate sequences keep their lease; headless workers renew from their own thread. A settled idle/done session with no pending window wait stops renewing (#286), and its planned-outage idle pause is bounded (see windows), so a completed worker cannot hold its claim resources behind a drain gate forever. Expiry is reserved for dead harnesses. |
 | `abort_command` | string | `""` | Server-side session stop, run whenever a session is terminated or retired (it receives the session name in `CODIC_ABORT_SESSION`). Closing a pane does not stop a server-hosted agent; projects hosting sessions server-side must set the command that actually stops them. |
 
 Runner liveness is durable and observable from every launch mode

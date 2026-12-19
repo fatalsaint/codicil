@@ -2370,7 +2370,20 @@ sys.exit(0 if ok else 1)
                 miss_clear(self.c.f, name, who="finalize")
             if (st != "gone" and kind in ("worker", "acceptance")
                     and t is not None and t.status == "implementing"
-                    and epoch == t.lease_epoch):
+                    and epoch == t.lease_epoch
+                    # #286: renewal only for in-flight sessions or durable
+                    # window waiters. A settled idle/done session with no
+                    # pending wait has no live computation to protect:
+                    # renewing it indefinitely kept its lease (and claim
+                    # holders) alive behind a drain gate forever. Queued
+                    # waiters keep renewing so lease+place survive (#281).
+                    # A zombie lease (leased_to None on this session) is
+                    # exempt: the reclaim inside this branch re-attaches
+                    # the current attempt exactly once (#227), after
+                    # which this gate applies normally.
+                    and (st in ("working", "blocked", "unknown")
+                         or t.leased_to is None
+                         or self._window_wait_pending(t, name, epoch))):
                 # #161: a native session cannot heartbeat itself - the
                 # harness blocks on it for the whole attempt. Renew while
                 # the session is proven alive so a multi-hour gate sequence
@@ -2444,7 +2457,8 @@ sys.exit(0 if ok else 1)
                 continue
             # idle / done: the turn has settled. Start or read the window.
             lc = self._lc_read(name)
-            if self._planned_outage(env):
+            outage = self._planned_outage(env)
+            if outage:
                 # #270: the silence belongs to the backend, not the agent.
                 # A journalled planned outage (operator drain, or a window
                 # claim that drains a resource this session's model depends
@@ -2454,11 +2468,52 @@ sys.exit(0 if ok else 1)
                 # accounting - the grace clock restarts from the moment the
                 # resource is usable again. Lease renewal above, gone-
                 # session fencing, and reconciler expiry are untouched.
-                if lc.get("idle_since") != _fmt(now) or "nudged_at" in lc:
-                    lc["idle_since"] = _fmt(now)
+                # #286: the pause is BOUNDED and skipped for the ticket's
+                # own open window. Unbounded, a completed idle worker
+                # holding the drained resource deadlocked the window
+                # drain gate behind it forever (its holds never release
+                # because finalization never runs). Past the bound the
+                # settled turn finalizes from its worktree (controller-
+                # side collection needs no model service) and releases;
+                # a holder frozen by its OWN window takes the normal
+                # completion path immediately instead. Queued waiters
+                # are unaffected: the window-wait branch below still
+                # defers them after this block.
+                own_lanes = (resources_mod.ticket_open_window(
+                    self.c.state().resource_ledger, tid)
+                    if t is not None else [])
+                own_window = any(
+                    outage == lane
+                    or outage in cap.resource_drains(lane)
+                    for lane in own_lanes)
+                if not own_window:
+                    bound = max(grace + cgrace, int(self.c.lease_ttl) // 3)
+                    since_raw = str(lc.get("outage_since") or "")
+                    since = None
+                    if since_raw:
+                        try:
+                            since = _parse(since_raw)
+                        except (ValueError, TypeError):
+                            since = None
+                    if since is None:
+                        lc["outage_since"] = _fmt(now)
+                        lc["idle_since"] = _fmt(now)
+                        lc.pop("nudged_at", None)
+                        self._lc_write(name, lc)
+                        continue
+                    if (now - since).total_seconds() < bound:
+                        if lc.get("idle_since") != _fmt(now) \
+                                or "nudged_at" in lc:
+                            lc["idle_since"] = _fmt(now)
+                            lc.pop("nudged_at", None)
+                            self._lc_write(name, lc)
+                        continue
+                    lc.pop("outage_since", None)
+                    lc["idle_since"] = since_raw
                     lc.pop("nudged_at", None)
                     self._lc_write(name, lc)
-                continue
+            elif lc.pop("outage_since", None) is not None:
+                self._lc_write(name, lc)
             if kind == "worker" and self._window_wait_pending(t, name, epoch):
                 # #281: idle because the required window is still queued,
                 # not finished. Auto-submitting here would release the
