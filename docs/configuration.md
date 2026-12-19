@@ -166,11 +166,15 @@ without touching your lease or wait. Re-running `window open --wait`
 reattaches to the same durable place; duplicate waiter processes for
 one lease collapse to that single place. An agent that ended its turn
 while queued is prompted once when it reaches the head and the lane is
-free (#284). The claim-time/acceptance window supervisor's drain gate
-excludes holdings of the opener ticket and of tickets queued for that
-lane (#284): those agents are already parked behind their windows, so
-counting them would deadlock the supervisor behind its own waiters.
-Non-queued holders still gate launch exactly as before.
+free (#284). The window drain gate excludes holdings of the opener
+ticket and of tickets queued for that lane (#284): those agents are
+already parked behind their windows, so counting them would deadlock
+the launch behind its own waiters. Non-queued holders still gate
+launch exactly as before. The gate applies to every window launch
+path (#285): claim-time and acceptance supervisors, and execution-
+scoped worker windows, whose pre-exec launch waits behind the same
+`drains_clear` check instead of stopping the drained service under
+unrelated active holders.
 
 When the lane is window-scoped, the runner injects this acquire/hold/release
 protocol into every device-obligated native implementer prompt automatically

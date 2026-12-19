@@ -3669,6 +3669,35 @@ sys.exit(0 if ok else 1)
             hooks = cap.resource_hooks(name).get("pre_exec") or []
             if not hooks:
                 continue
+            # #285: an open execution-scoped window on this lane gates
+            # its pre-exec launch on the lane's declared drains exactly
+            # like the supervisor path above. The holder session here is
+            # a worker (kind="worker"), so it never matched the
+            # kind="window" branch and used to launch hooks with no
+            # drains_clear check at all, stopping the drained service
+            # under unrelated non-queued holders. Opener ticket(s) and
+            # tickets queued for this lane are excluded (#284); other
+            # holders park the launch behind a visible drain-block
+            # decision until they finish, release, or queue themselves.
+            # Lanes with no open window keep the ordinary path unchanged.
+            wins = e.get("windows") or {}
+            if wins:
+                closure = cap.resource_closure([name])
+                gate_drains = [d for d in cap.resource_drains(name)
+                               if d not in closure]
+                if gate_drains:
+                    opener_tickets = {str(w.get("ticket"))
+                                      for w in wins.values() if w.get("ticket")}
+                    excluded = self._drain_gate_exclusions(
+                        state, [name], None) | opener_tickets
+                    ok, _why = res_mod.drains_clear(
+                        state.resource_ledger, gate_drains,
+                        exclude_tickets=excluded)
+                    note_tid = next(iter(sorted(opener_tickets)), None)
+                    if not ok:
+                        self._drain_block_note(note_tid, _why)
+                        continue        # non-preemptive: wait for holders to finish
+                    self._drain_block_note(note_tid, "")
             sess = sorted(e["holders"])[0]
             sup = f"sup-{name}-acq"
             deadline = _plus(cap.resource_recovery_deadline(name))
