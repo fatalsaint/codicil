@@ -68,7 +68,19 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC11 (current)
+### 5.0 RC12 (current)
+
+Version `3.0.0rc12`, tag `v3.0.0rc12` (annotated), source
+`6c4cc94d609566ee7c468e68986acd34ced3c24a`. Carries on top of `v3.0.0rc11`:
+idle-ended window queue heads are prompted once per headship when the
+lane is free, and window supervisor drain gates exclude the opener
+and queued-for-lane holdings so queued holders cannot deadlock them
+(#284). No new event types or payload fields.
+Regression 107/107 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc12.md`. No
+open items at this cut.
+
+### 5.1 RC11 (historical)
 
 Version `3.0.0rc11`, tag `v3.0.0rc11` (annotated), source
 `1cecf7b07a26e470d2b4b5ecd96861e7592b7642`. Carries on top of `v3.0.0rc10`:
