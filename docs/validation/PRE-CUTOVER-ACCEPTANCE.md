@@ -68,7 +68,18 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC12 (current)
+### 5.0 RC13 (current)
+
+Version `3.0.0rc13`, tag `v3.0.0rc13` (annotated), source
+`8a8a6fbe3e3ec6f4a2d3c3d338f372ad0fd6ad13`. Carries on top of `v3.0.0rc12`:
+execution-scoped worker windows pass the same drains_clear gate as
+supervisors (opener and queued-for-lane holdings excluded, non-queued
+holders gate pre-exec launch) (#285). No new event types or payload
+fields. Regression 108/108 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc13.md`. No
+open items at this cut.
+
+### 5.1 RC12 (historical)
 
 Version `3.0.0rc12`, tag `v3.0.0rc12` (annotated), source
 `6c4cc94d609566ee7c468e68986acd34ced3c24a`. Carries on top of `v3.0.0rc11`:
