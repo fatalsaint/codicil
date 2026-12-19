@@ -178,7 +178,12 @@ unrelated active holders. A non-queued holder that has completed its
 turn finalizes despite the outage after a bounded pause
 (max(idle+correction grace, lease_ttl/3), #286) and releases its
 holders, so the gate cannot deadlock behind a completed worker; a
-holder frozen by its own open window is not paused at all.
+holder frozen by its own open window is not outage-paused, but its
+finalization defers while that window is in its active phase (#287):
+a submit refusal because the window is still open defers instead of
+attempt-failing, so no duplicate attempt starts beside a live device
+workload. The runner prompts such a holder once per window to close
+it when the workload is done.
 
 When the lane is window-scoped, the runner injects this acquire/hold/release
 protocol into every device-obligated native implementer prompt automatically

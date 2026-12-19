@@ -1111,6 +1111,20 @@ sys.exit(0 if ok else 1)
             print(f"finalize retry for ticket {tid} ({name}): {err[:200]}",
                   file=sys.stderr)
             return False
+        if resources_mod.ticket_open_window(
+                self.c.state().resource_ledger, tid):
+            # #287: submit cannot succeed while the ticket's own window
+            # is open (#267 gate). Defer instead of infra attempt-fail:
+            # keep attempt/session/window, throttle the retry by
+            # restarting the idle clock, and prompt once per window.
+            # A duplicate attempt must never start beside a payload
+            # that may still hold the device.
+            lc = self._lc_read(name)
+            lc["idle_since"] = _fmt(_parse(now_utc()))
+            lc.pop("nudged_at", None)
+            self._lc_write(name, lc)
+            self._prompt_own_window_once(cur, name)
+            return False
         reason = ("infra: finalize submission refused: "
                   + err.removeprefix("refused: ")[:1500])
         try:
@@ -2376,13 +2390,16 @@ sys.exit(0 if ok else 1)
                     # pending wait has no live computation to protect:
                     # renewing it indefinitely kept its lease (and claim
                     # holders) alive behind a drain gate forever. Queued
-                    # waiters keep renewing so lease+place survive (#281).
+                    # waiters keep renewing so lease+place survive (#281),
+                    # as do own-window holders (#287) while their lane
+                    # is in its active phase and a workload may be live.
                     # A zombie lease (leased_to None on this session) is
                     # exempt: the reclaim inside this branch re-attaches
                     # the current attempt exactly once (#227), after
                     # which this gate applies normally.
                     and (st in ("working", "blocked", "unknown")
                          or t.leased_to is None
+                         or self._own_window_active(t)
                          or self._window_wait_pending(t, name, epoch))):
                 # #161: a native session cannot heartbeat itself - the
                 # harness blocks on it for the whole attempt. Renew while
@@ -2514,6 +2531,25 @@ sys.exit(0 if ok else 1)
                     self._lc_write(name, lc)
             elif lc.pop("outage_since", None) is not None:
                 self._lc_write(name, lc)
+            if kind == "worker" and t is not None \
+                    and self._own_window_active(t):
+                # #287: settled turn, own window in its active phase: a
+                # device workload may still be live under the window
+                # (e.g. a long driver the agent launched before its turn
+                # settled). Finalizing would submit-refuse (open window,
+                # #267) and convert to an infra attempt-fail beside the
+                # live payload. Defer like a queue waiter: clock pauses,
+                # lease renews above while the lane is active, one
+                # prompt per window tells the agent to close when done.
+                # A reserved-but-never-acquired window (phase free) does
+                # not defer here; its refusal throttles in the outcome
+                # path below instead (#286 timed-out-wait shape).
+                if lc.get("idle_since") != _fmt(now) or "nudged_at" in lc:
+                    lc["idle_since"] = _fmt(now)
+                    lc.pop("nudged_at", None)
+                    self._lc_write(name, lc)
+                self._prompt_own_window_once(t, name)
+                continue
             if kind == "worker" and self._window_wait_pending(t, name, epoch):
                 # #281: idle because the required window is still queued,
                 # not finished. Auto-submitting here would release the
@@ -3043,6 +3079,74 @@ sys.exit(0 if ok else 1)
         if dirty:
             self._lc_write("window_head_notified", notes)
         return out
+
+    def _own_windows(self, t) -> list:
+        """#287: (lane, window-record) pairs this ticket currently holds
+        open as execution windows."""
+        if t is None:
+            return []
+        st = self.c.state()
+        out = []
+        for lane in resources_mod.ticket_open_window(
+                st.resource_ledger, t.id):
+            e = st.resource_ledger.get(lane) or {}
+            for _sess, w in (e.get("windows") or {}).items():
+                if str(w.get("ticket")) == str(t.id):
+                    out.append((lane, w))
+        return out
+
+    def _own_window_active(self, t) -> bool:
+        """#287: this ticket holds an open window whose lane is in its
+        active phase (acquiring/ready): a device workload may be live
+        under it even when the agent turn has settled."""
+        if t is None:
+            return False
+        st = self.c.state()
+        return any((st.resource_ledger.get(lane) or {}).get("phase")
+                   in ("acquiring", "ready")
+                   for lane, _w in self._own_windows(t))
+
+    def _prompt_own_window_once(self, t, session: str) -> None:
+        """#287: tell a settled own-window holder once per window that
+        finalization is deferred until it closes the window, instead
+        of freezing silently behind its own window (#286 shape) or
+        being finalized under a live workload. Best-effort advisory."""
+        if t is None or self.agents is None:
+            return
+        notes = self._lc_read("own_window_deferred")
+        dirty = False
+        live_keys = set()
+        for lane, w in self._own_windows(t):
+            key = f"{lane}:{session}:{w.get('at')}"
+            live_keys.add(key)
+            if key in notes:
+                continue
+            notes[key] = {"ticket": str(t.id), "resource": lane,
+                          "at": now_utc()}
+            dirty = True
+            worker = str(t.leased_to or "")
+            pre = f"{sys.executable} {self.bin} --codic {self.c.f.root} window"
+            try:
+                self.agents.prompt(
+                    session,
+                    "\n\n## WINDOW STILL OPEN (#287)\n"
+                    f"Your execution window on `{lane}` is still open, "
+                    "so finalization is deferred until you close it "
+                    "(submission is refused while a window is open). "
+                    f"When the device workload is done, close it: "
+                    f"`{pre} close {t.id} --resource {lane} "
+                    f"--worker {worker} --epoch {int(t.lease_epoch)}` "
+                    "and then submit. If the workload is still running, "
+                    "keep waiting: your lease renews while the lane is "
+                    "active. You will be prompted once per window.\n")
+            except Exception:  # noqa: BLE001 - advisory is best-effort
+                pass
+        for k in list(notes):
+            if k not in live_keys:
+                notes.pop(k, None)
+                dirty = True
+        if dirty:
+            self._lc_write("own_window_deferred", notes)
 
     def _window_wait_pending(self, t, session: str, epoch: int) -> bool:
         """#281: this lease holds a durable FIFO place for a required
