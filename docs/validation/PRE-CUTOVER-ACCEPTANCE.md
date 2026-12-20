@@ -68,7 +68,21 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC15 (current)
+### 5.0 RC16 (current)
+
+Version `3.0.0rc16`, tag `v3.0.0rc16` (annotated), source
+`9da164a087aaf188cd25722e4c352696af4ee359`. Carries on top of `v3.0.0rc15`:
+declared mode also exempts the architect qualification scheduler and
+`claim --next` ready filtering, matching claim/_qual_block/_scope_hold
+retirement, ending blocked_reservation architect launch loops (#288).
+No new event types or payload fields.
+Regression 111/111 at the tagged tree on recorded rerun (two timing
+flakes on the first run under host load ~18, disclosed in the release
+record); artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc16.md`. No
+open items at this cut.
+
+### 5.1 RC15 (historical)
 
 Version `3.0.0rc15`, tag `v3.0.0rc15` (annotated), source
 `0ba8243cce62aabc6f4a5a5e04f6283038e759cb`. Carries on top of `v3.0.0rc14`:
