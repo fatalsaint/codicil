@@ -68,7 +68,20 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC17 (current)
+### 5.0 RC18 (current)
+
+Version `3.0.0rc18`, tag `v3.0.0rc18` (annotated), source
+`d54ccaa6372668e209304132d936de46a0de115b`. Carries on top of `v3.0.0rc17`:
+`resource.free` retires orphan windows without lifting their drains
+(fail-closed), and every replay reconstructs automatic drains for
+still-open windows, so pre-upgrade journals cannot lose drain
+protection for an active window (#290). No new event types or payload
+fields.
+Regression 113/113 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc18.md`. No
+open items at this cut.
+
+### 5.1 RC17 (historical)
 
 Version `3.0.0rc17`, tag `v3.0.0rc17` (annotated), source
 `5ffabaa21d755a99e0f779ed79d84ce742a5e19a`. Carries on top of `v3.0.0rc16`:
