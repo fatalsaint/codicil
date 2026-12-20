@@ -68,7 +68,19 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC16 (current)
+### 5.0 RC17 (current)
+
+Version `3.0.0rc17`, tag `v3.0.0rc17` (annotated), source
+`5ffabaa21d755a99e0f779ed79d84ce742a5e19a`. Carries on top of `v3.0.0rc16`:
+`resource.free` retires orphan window records and lifts their drains,
+and `window_open` resumes a same-lease orphaned record while refusing
+other tickets under unreconciled orphans (#289). No new event types or
+payload fields.
+Regression 112/112 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc17.md`. No
+open items at this cut.
+
+### 5.1 RC16 (historical)
 
 Version `3.0.0rc16`, tag `v3.0.0rc16` (annotated), source
 `9da164a087aaf188cd25722e4c352696af4ee359`. Carries on top of `v3.0.0rc15`:
