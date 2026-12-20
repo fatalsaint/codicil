@@ -406,7 +406,11 @@ instance; actual cost is recorded from the harness, never from agent output.
 ticket's gates are whatever `[[preconditions.rule]]` entries you declare. With
 no rules a ticket moves `proposed -> active -> done` with no qualification,
 review, approval, integration, or scope requirement. That is the generic
-default; it is not a missing configuration.
+default; it is not a missing configuration. Qualification is retired
+methodology in declared mode end to end (#288): claim admits without it, the
+dispatch blockers ignore it, the architect scheduler does not launch for it,
+and `claim --next` does not filter on it. Manual `ticket qualify` remains
+available as an advisory record.
 
 To reproduce the V2 pipeline (qualification on claim, independent review and
 approval, a passed scope check, and integration to the target branch) either

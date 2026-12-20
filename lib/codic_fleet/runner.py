@@ -4826,6 +4826,15 @@ sys.exit(0 if ok else 1)
         # proceeds unqualified instead of silently waiting forever.
         if self._admission_paused():
             return []    # #217: the architect launch is new work
+        if self.c.policy.precond_mode == "declared":
+            # #288: qualification is retired methodology in declared
+            # mode - claim, _qual_block and _scope_hold all exempt it
+            # (#275) - so the scheduler must not launch it either.
+            # Otherwise blocked_reservation outcomes whose blockers sit
+            # outside the declared scope requalify (absence of overlap
+            # reads as cleared) and re-launch the architect forever.
+            # Manual `ticket qualify` remains available.
+            return []
         if self.c.capacity.qualification_enforced:
             for t in self.c.state().tickets.values():
                 if (t.status == "proposed" and not t.leased_to

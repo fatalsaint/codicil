@@ -465,11 +465,14 @@ def cmd_fleet(f: Codic, a) -> int:
 def _ready_ids(c: Controller) -> list[str]:
     from . import eligibility, planning
     ready = eligibility.claimable(c.state())
-    if c.capacity.qualification_enforced:
+    if c.capacity.qualification_enforced \
+            and c.policy.precond_mode != "declared":
         # #179: `claim --next` must not pick a ticket the claim gate will
         # refuse; the unqualified stay visible on the board, off the queue.
         # #240: mechanical gate kinds ARE queue-ready - claim admits them
         # without qualification (ticket_qualify refuses to issue one).
+        # #288: declared mode retires the gate at claim too, so the
+        # ready queue must not filter on it either.
         ready = [t for t in ready if planning.skips_qualification(t)
                  or not planning.qualification_block(t)]
     return [t.id for t in ready]
