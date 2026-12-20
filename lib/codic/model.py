@@ -91,6 +91,14 @@ class Ticket:
     qual_override: dict = field(default_factory=dict)  # maintainer override
     qual_bypass: dict = field(default_factory=dict)    # bounded stage-death
                                                        # escape (#181)
+    # Declared-mode advisory scoping accounting (approved plan), DERIVED
+    # from the journal only (worker.start scope / attempt.chain_clear /
+    # ticket.qualified folds), keyed by FULL contract digest and retained
+    # for the ticket's life: {digest: journal_seq}. Consumption survives
+    # restarts and A->B->A digest round trips; absence is fail-closed.
+    advisory_launches: dict = field(default_factory=dict)
+    advisory_retries: dict = field(default_factory=dict)
+    advisory_verdicts: dict = field(default_factory=dict)  # {digest: {op_id, seq}}
     impl_worker: str | None = None
     degraded: dict = field(default_factory=dict)
     scope_fail: dict = field(default_factory=dict)
@@ -691,6 +699,12 @@ def apply(state: State, ev: Event) -> State:
                 str(d) for d in p["blocked_by"]
                 if str(d) and str(d) != t.id))
         t.scoped_digest = str(p["contract_digest"])   # display compat
+        # Declared-mode advisory settlement identity (approved plan):
+        # the exact qualify op that produced this verdict, per digest.
+        # Settlement matches this op id, never timestamps.
+        t.advisory_verdicts = {
+            **(t.advisory_verdicts or {}),
+            str(p["contract_digest"]): {"op_id": ev.op_id, "seq": ev.seq}}
         if p.get("guidance"):
             t.guidance = str(p["guidance"])
         t.scope_fail = {}
@@ -985,6 +999,10 @@ def apply(state: State, ev: Event) -> State:
         # clear"). The chain restarts at the next failure.
         t = state.tickets[str(ev.ticket)]
         t.fail_chain = {}
+        # Declared-mode advisory retry authorization (approved plan):
+        # positive, durable, per current full digest as of this fold.
+        t.advisory_retries = {**(t.advisory_retries or {}),
+                              t.contract_digest: ev.seq}
     elif ev.type == "attempt.fail":
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
@@ -1039,6 +1057,17 @@ def apply(state: State, ev: Event) -> State:
             "role": p["role"], "model": p.get("model"), "provider": p.get("provider"),
             "resources": list(p.get("resources", [])), "ticket": str(ev.ticket),
             "kind": p["kind"], "restore": dict(p.get("resource_restore", {}))}
+        # Declared-mode advisory accounting (approved plan): a scope
+        # launch consumes the automatic attempt for the ticket's digest
+        # as of this fold. Attribution by fold-time digest means a
+        # claim/amend racing the reservation can never debit the
+        # candidate digest the scheduler selected.
+        if p.get("kind") == "scope":
+            _wt = state.tickets.get(str(ev.ticket))
+            if _wt is not None:
+                _wt.advisory_launches = {
+                    **(_wt.advisory_launches or {}),
+                    _wt.contract_digest: ev.seq}
         resources.reserve(state.resource_ledger, p.get("resources", []),
                           p["session"], str(ev.ticket))
     elif ev.type == "worker.end":

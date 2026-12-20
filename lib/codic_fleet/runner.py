@@ -2322,7 +2322,8 @@ sys.exit(0 if ok else 1)
             epoch = int(intent.get("lease_epoch") or 0)
             if _submission_landed(t, kind) and not (
                     kind == "scope" and t is not None
-                    and self._scope_revalidation(t)):
+                    and self._scope_revalidation(t)) and not (
+                    kind == "scope" and self._advisory_pending(t, intent)):
                 # #199: a revalidation candidate is NOT landed - the pane
                 # must survive to record the new revision, or dispatch and
                 # release loop every tick
@@ -3148,6 +3149,46 @@ sys.exit(0 if ok else 1)
         if dirty:
             self._lc_write("own_window_deferred", notes)
 
+    @staticmethod
+    def _advisory_eligible(t, digest: str) -> bool:
+        """Approved plan: one automatic advisory attempt per ticket/full
+        digest, journal-projected. Eligible iff no launch recorded at
+        this digest and no verdict at this digest, or a maintainer
+        chain_clear retry for this digest postdates the last launch
+        and any verdict then recorded. Consumption is retained per
+        digest (A->B->A never restores A's attempt); absence of
+        projection fields is fail-closed (no retry)."""
+        launches = getattr(t, "advisory_launches", None) or {}
+        retries = getattr(t, "advisory_retries", None) or {}
+        verdicts = getattr(t, "advisory_verdicts", None) or {}
+        if digest not in launches and digest not in verdicts:
+            return True
+        launched_seq = int(launches.get(digest, -1))
+        retry_seq = int(retries.get(digest, -1))
+        if retry_seq <= launched_seq:
+            return False
+        vseq = int((verdicts.get(digest) or {}).get("seq", -1))
+        return vseq < retry_seq
+
+    def _advisory_pending(self, t, intent) -> bool:
+        """Approved plan: an advisory scope intent settles only on its
+        OWN ticket.qualified event (exact op id, this ticket, current
+        full digest via the advisory_verdicts projection). The prior
+        verdict's scoped_digest match never retires a retry session.
+        Claim (status change) and amend (digest change) lapse the
+        exception to the generic cleanup paths."""
+        if t is None or t.status != "proposed":
+            return False
+        env = (intent or {}).get("env") or {}
+        op = str(env.get("advisory_op_id") or "")
+        digest = str(env.get("advisory_digest") or "")
+        if not op or not digest:
+            return False
+        if contracts.digest(t.contract) != digest:
+            return False
+        v = (t.advisory_verdicts or {}).get(digest) or {}
+        return str(v.get("op_id") or "") != op
+
     def _window_wait_pending(self, t, session: str, epoch: int) -> bool:
         """#281: this lease holds a durable FIFO place for a required
         execution window that has not been acquired yet. The worker going
@@ -3692,7 +3733,8 @@ sys.exit(0 if ok else 1)
         return True
 
     def _submission_command(self, kind: str, t, *, name: str, epoch: int,
-                            env: dict | None = None) -> str:
+                            env: dict | None = None,
+                            op_id: str | None = None) -> str:
         """The exact controller-issued submission command embedded in agent
         prompts. Identity (ticket, reviewer/approver/worker, commit, lease
         epoch) and the idempotent op id are fixed by the controller; the
@@ -3748,13 +3790,16 @@ sys.exit(0 if ok else 1)
             # dispatch a dedup replay - exit 0, nothing journalled, the
             # ticket deadlocked (#219). Embed a per-dispatch uuid: a
             # retry of the SAME emitted command still dedups (idempotent),
-            # but every re-dispatch is a fresh record.
+            # but every re-dispatch is a fresh record. Declared-mode
+            # advisory launches pass their pre-minted op id explicitly
+            # so settlement can match it exactly (approved plan).
+            qop = op_id or f"q-{tid}-{d12}-{uuid.uuid4().hex[:8]}"
             return (f"{py} {binp} --codic {root} ticket qualify {tid} "
                     f"--by {name} --outcome qualified|self_sufficient "
                     f"--guidance-file <path-to-plan-file> "
                     f"--source-revision {self._head()} "
                     f"--contract {d12} "
-                    f"--op q-{tid}-{d12}-{uuid.uuid4().hex[:8]}")
+                    f"--op {qop}")
         return ""
 
     # -- resources: acquire, deferred launch, restore, release ------------
@@ -4826,16 +4871,15 @@ sys.exit(0 if ok else 1)
         # proceeds unqualified instead of silently waiting forever.
         if self._admission_paused():
             return []    # #217: the architect launch is new work
-        if self.c.policy.precond_mode == "declared":
-            # #288: qualification is retired methodology in declared
-            # mode - claim, _qual_block and _scope_hold all exempt it
-            # (#275) - so the scheduler must not launch it either.
-            # Otherwise blocked_reservation outcomes whose blockers sit
-            # outside the declared scope requalify (absence of overlap
-            # reads as cleared) and re-launch the architect forever.
-            # Manual `ticket qualify` remains available.
-            return []
-        if self.c.capacity.qualification_enforced:
+        # #288: qualification as a gate is retired methodology in
+        # declared mode - claim, _qual_block and _scope_hold all exempt
+        # it (#275) - so gated qualification must not launch there.
+        # Approved plan: declared mode instead runs the narrow advisory
+        # branch below for policy-opted-in tickets only (one automatic
+        # attempt per ticket/full digest, journal-projected retry via
+        # attempts clear); every other declared ticket launches nothing.
+        advisory_mode = self.c.policy.precond_mode == "declared"
+        if self.c.capacity.qualification_enforced and not advisory_mode:
             for t in self.c.state().tickets.values():
                 if (t.status == "proposed" and not t.leased_to
                         and not planning.skips_qualification(t)
@@ -4857,13 +4901,21 @@ sys.exit(0 if ok else 1)
         head = self._head() if enforced else ""
         cands = []
         for t in state.tickets.values():
-            if t.status != "proposed" or t.held or t.leased_to:
+            if t.status != "proposed" or t.leased_to \
+                    or (t.held and not advisory_mode):
                 continue
             if planning.skips_qualification(t):
                 continue
             if self._stage_guarded("scope", t) or self._scope_blocked(t):
                 continue
             d = contracts.digest(t.contract)
+            if advisory_mode:
+                if t.quarantined \
+                        or t.id not in self.c.policy.advisory_scope_tickets:
+                    continue
+                if self._advisory_eligible(t, d):
+                    cands.append(t)
+                continue
             if not enforced:
                 if t.scoped_digest != d:
                     cands.append(t)
@@ -4889,6 +4941,24 @@ sys.exit(0 if ok else 1)
         agent = f"arch-{_slug(t.id)}"[:32]
         if self.agents.live(agent):
             return []
+        advisory_op = ""
+        advisory_digest = ""
+        if advisory_mode:
+            # Approved plan: re-verify eligibility against FRESH state
+            # at reservation time. A claim or amendment landing since
+            # candidate selection aborts here having journalled
+            # nothing, so no digest is debited for a stale candidate;
+            # fold-time attribution in the worker.start reducer covers
+            # the residual race inside the writer lock.
+            fresh = self.c.state().get(t.id)
+            fd = contracts.digest(fresh.contract) if fresh else ""
+            if (fresh is None or fd != contracts.digest(t.contract)
+                    or fresh.status != "proposed" or fresh.leased_to
+                    or fresh.quarantined
+                    or not self._advisory_eligible(fresh, fd)):
+                return []
+            advisory_digest = fd
+            advisory_op = f"qadv-{t.id}-{fd[:12]}-{uuid.uuid4().hex[:8]}"
         try:
             # The op id must be unique per launch: a re-qualification after
             # a worker_end shares the deterministic session name, and a
@@ -4919,13 +4989,26 @@ sys.exit(0 if ok else 1)
             scope_dir = worktree.checkout_at(self.c.f.repo, scope_tag,
                                              self._head())
             self._write_agent_model(scope_dir, m)
+            if advisory_op:
+                # Approved plan: persist the exact qualify op identity
+                # in the intent BEFORE the prompt can be submitted;
+                # settlement matches it against the ticket.qualified
+                # fold, never timestamps.
+                self.intents.record(
+                    f"scope-{t.id}", kind="scope", ticket=t.id,
+                    session=agent, cmd=[], cwd=str(scope_dir),
+                    env={"model": m, "worker": agent,
+                         "advisory_op_id": advisory_op,
+                         "advisory_digest": advisory_digest},
+                    lease_epoch=t.lease_epoch)
             self.agents.start(agent, fc.agent_kind(cap, m), str(scope_dir),
                               args=agent_worker.native_agent_args(cap, m),
                               label=_tab_label(t, "architect"))
             base_prompt = agent_worker.architect_scope_prompt(
                 t.id, t.projection(), self._laws_text(),
-                scope_cmd=self._submission_command("scope", t, name=agent,
-                                                   epoch=t.lease_epoch),
+                scope_cmd=self._submission_command(
+                    "scope", t, name=agent, epoch=t.lease_epoch,
+                    op_id=advisory_op or None),
                 checkout=str(scope_dir))
             self.agents.prompt(agent, base_prompt
                 + self._context_section(t, base_prompt)
@@ -4950,6 +5033,11 @@ sys.exit(0 if ok else 1)
                                   agent, actor=ARCH)
             except Rejection:
                 pass
+            if advisory_op:
+                try:
+                    self.intents.remove(f"scope-{t.id}")
+                except Exception:  # noqa: BLE001 - cleanup best-effort
+                    pass
             return []
         try:
             if fc.coding_agent(cap, fc.agent_kind(cap, m)).get("submit_enter"):

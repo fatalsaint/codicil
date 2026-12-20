@@ -90,6 +90,11 @@ class Policy:
     # always enforced, in both modes.
     scope_enforce: "bool | None" = None
     scope_protected: list = field(default_factory=list)
+    # Declared-mode advisory architect scoping opt-in (approved plan):
+    # ticket ids the scheduler may auto-advice exactly once per contract
+    # digest. Advisory only: never a claim gate in any mode, and ignored
+    # entirely in v2-compat (enforced qualification governs there).
+    advisory_scope_tickets: tuple = ()
 
     # baseline verb set (policy-authority.md §3). Extending it is a Core
     # release decision; projects select from it, never invent.
@@ -252,6 +257,12 @@ class Policy:
         if scope_enforce is not None and not isinstance(scope_enforce, bool):
             raise PolicyError("[scope] enforce must be a boolean when set")
         scope_protected = [str(x) for x in (sc.get("protected") or [])]
+        adv = raw.get("advisory_scope") or {}
+        adv_tickets = adv.get("tickets") or []
+        if not isinstance(adv_tickets, list) or not all(
+                isinstance(x, str) and x.strip() for x in adv_tickets):
+            raise PolicyError(
+                "[advisory_scope] tickets must be a list of ticket ids")
         grants: dict = {}
         for gk, gv in ((auth.get("grants") or {}).items()):
             if not isinstance(gv, list) or not all(
@@ -290,6 +301,7 @@ class Policy:
             grants=grants,
             scope_enforce=scope_enforce,
             scope_protected=scope_protected,
+            advisory_scope_tickets=tuple(str(x) for x in adv_tickets),
         )
 
     @property

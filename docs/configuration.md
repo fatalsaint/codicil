@@ -418,9 +418,26 @@ no rules a ticket moves `proposed -> active -> done` with no qualification,
 review, approval, integration, or scope requirement. That is the generic
 default; it is not a missing configuration. Qualification is retired
 methodology in declared mode end to end (#288): claim admits without it, the
-dispatch blockers ignore it, the architect scheduler does not launch for it,
-and `claim --next` does not filter on it. Manual `ticket qualify` remains
-available as an advisory record.
+dispatch blockers ignore it, and `claim --next` does not filter on it. Manual
+`ticket qualify` remains available as an advisory record.
+
+Selected tickets may additionally opt into automatic advisory architect
+scoping without restoring any gate:
+
+```toml
+[advisory_scope]
+tickets = ["STATE-1"]
+```
+
+In declared mode the scheduler then runs at most one automatic advisory
+attempt per opted-in ticket and contract digest, held tickets included
+(advice before implementation is a separate explicit `codic hold`, never an
+effect of opting in). Attempt consumption and maintainer retry authorization
+(`codic attempts clear`) are journal-projected per ticket and full digest, so
+the bound survives ticks, restarts, failed launches, and digest round trips;
+a fresh verdict settles the attempt by its exact qualify op id. Outcomes are
+advisory only: claims stay independent of them. In v2-compat the list is
+ignored and enforced qualification governs exactly as before.
 
 To reproduce the V2 pipeline (qualification on claim, independent review and
 approval, a passed scope check, and integration to the target branch) either
