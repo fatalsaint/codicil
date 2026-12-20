@@ -68,7 +68,20 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC18 (current)
+### 5.0 RC19 (current)
+
+Version `3.0.0rc19`, tag `v3.0.0rc19` (annotated), source
+`58927462b65e18dcd4e2b1dc8e8164867277682c`. Carries on top of `v3.0.0rc18`:
+declared-mode opt-in advisory architect scoping ([advisory_scope]
+tickets; one automatic attempt per ticket/full digest, journal-projected
+retry via attempts clear, exact qualify-op settlement, held tickets
+adviseable, claims never gated; v2-compat unchanged). No new event
+types or payload fields.
+Regression 114/114 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc19.md`. No
+open items at this cut.
+
+### 5.1 RC18 (historical)
 
 Version `3.0.0rc18`, tag `v3.0.0rc18` (annotated), source
 `d54ccaa6372668e209304132d936de46a0de115b`. Carries on top of `v3.0.0rc17`:
