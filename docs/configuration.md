@@ -166,7 +166,11 @@ without touching your lease or wait. Re-running `window open --wait`
 reattaches to the same durable place; duplicate waiter processes for
 one lease collapse to that single place. An agent that ended its turn
 while queued is prompted once when it reaches the head and the lane is
-free (#284). The window drain gate excludes holdings of the opener
+free (#284). Verified restoration (`resource.free`) retires any window
+records still listed on the lane and lifts their drains with the
+deferred lifts (#289); until then, other tickets are refused under an
+orphan record, while the orphaned ticket itself may resume its record
+on the same lease through the normal queue. The window drain gate excludes holdings of the opener
 ticket and of tickets queued for that lane (#284): those agents are
 already parked behind their windows, so counting them would deadlock
 the launch behind its own waiters. Non-queued holders still gate

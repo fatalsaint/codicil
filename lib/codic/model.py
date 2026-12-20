@@ -1181,6 +1181,20 @@ def apply(state: State, ev: Event) -> State:
         e["sup"] = None
         e["deadline"] = ""
         e["verify"] = False
+        # #289: verified restoration is the endpoint for any window
+        # records still listed (holders removed by window_fail/_release
+        # or by this free): retire them so a queued ticket cannot
+        # acquire under an orphan record and the orphaned ticket is
+        # not locked out of reopening by its own stale entry. Their
+        # marked drains join the deferred lift below, exactly like a
+        # normally closed window's (#276).
+        if e.get("windows"):
+            e["windows"] = {}
+            pending = list(e.get("window_drains") or [])
+            if pending:
+                e["window_drains"] = []
+                e["drain_lift"] = sorted(
+                    set(list(e.get("drain_lift") or []) + pending))
         # #276: this is the verified-restoration endpoint; lift the drains
         # a closed execution window deferred until the lane is provably clean.
         for dname in list(e.get("drain_lift") or []):
@@ -1247,6 +1261,12 @@ def apply(state: State, ev: Event) -> State:
                 if dname not in cur:
                     cur.append(dname)
             e["window_drains"] = cur
+        # #289: a resumed orphan record (same ticket, holder removed)
+        # is replaced, never duplicated under a second session key.
+        for s2 in [s for s, w in e["windows"].items()
+                   if str(w.get("ticket")) == str(p["ticket"])
+                   and s != p["session"]]:
+            e["windows"].pop(s2, None)
         e["windows"][p["session"]] = {"ticket": str(p["ticket"]),
                                       "epoch": int(p["lease_epoch"]),
                                       "at": at, "closure": list(p["closure"])}

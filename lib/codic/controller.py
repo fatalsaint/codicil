@@ -1241,10 +1241,29 @@ class Controller:
             if not t.session:
                 raise Rejection(f"ticket {tid} has no worker session")
             lane_e = res_mod.entry(state.resource_ledger, resource)
-            if any(w.get("ticket") == str(tid)
-                   for w in lane_e["windows"].values()):
+            # #289: a window record with no live holder is orphaned
+            # (holder removed by release/fail/free paths). The SAME
+            # ticket+session+lease may resume it below (the reducer
+            # re-reserves and overwrites the record); a record whose
+            # holder is live is a genuine duplicate. A DIFFERENT
+            # ticket must never acquire underneath an orphan record:
+            # refuse until resource.free retires it or the owner
+            # closes/resumes it, with the orphan named.
+            mine = [(s2, w2) for s2, w2 in lane_e["windows"].items()
+                    if w2.get("ticket") == str(tid)]
+            if any(s2 in lane_e["holders"] for s2, _w2 in mine):
                 raise Rejection(f"ticket {tid} already holds a window on "
                                 f"{resource}; close it before opening another")
+            orphans = [f"{w2.get('ticket')}@{s2}"
+                       for s2, w2 in lane_e["windows"].items()
+                       if str(w2.get("ticket")) != str(tid)
+                       and s2 not in lane_e["holders"]]
+            if orphans:
+                raise Rejection(
+                    f"window on {resource} refused: orphan window "
+                    f"record(s) {orphans} await reconciliation "
+                    f"(verified restoration or window close); retry "
+                    f"after the lane is reconciled (#289)")
             # #277 queue gate: while waiters are queued only the head may
             # open - poll timing never decides priority.
             queue = list(lane_e.get("window_queue") or [])
