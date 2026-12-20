@@ -95,7 +95,54 @@ class Controller:
 
     # -- read-only ---------------------------------------------------------
     def state(self) -> model.State:
-        return model.replay(self.journal.read())
+        return self._replay_state()
+
+    def _replay_state(self) -> model.State:
+        st = model.replay(self.journal.read())
+        self._reconstruct_window_drains(st)
+        return st
+
+    def _reconstruct_window_drains(self, state: model.State) -> None:
+        """#290: re-mark automatic drains for still-open windows.
+
+        A window.open emitted while its declared providers were
+        already drained records no `drains` payload (controller lists
+        only newly marked ones), so replaying such a journal after
+        the providers were lifted (by the pre-RC17 orphan path) would
+        leave the active window unprotected. Recompute from declared
+        capacity exactly as window_open does at open time: for lane
+        closure resources, drains not in the closure and not already
+        drained are marked auto by the window's ticket and listed in
+        the lane's window_drains. Idempotent per replay; manual
+        drains are never claimed."""
+        for lane, e in list(state.resource_ledger.items()):
+            wins = e.get("windows") or {}
+            if not wins:
+                continue
+            closure = self.capacity.resource_closure([lane])
+            declared: list[str] = []
+            for r in closure:
+                for d in self.capacity.resource_drains(r):
+                    if d not in closure and d not in declared:
+                        declared.append(d)
+            if not declared:
+                continue
+            ticket = str(next(iter(wins.values())).get("ticket") or "")
+            cur = list(e.get("window_drains") or [])
+            changed = False
+            for d in declared:
+                en = res_mod.entry(state.resource_ledger, d)
+                if en.get("drained"):
+                    continue
+                res_mod.mark_drained(
+                    state.resource_ledger, d, by=ticket,
+                    reason=f"window {ticket} on {lane} "
+                           f"(replay reconstruction, #290)")
+                if d not in cur:
+                    cur.append(d)
+                    changed = True
+            if changed:
+                e["window_drains"] = cur
 
     def reload_config(self) -> None:
         """Re-read capacity.toml and policy.toml from disk (live config).
@@ -148,7 +195,7 @@ class Controller:
         if not op_id:
             raise Rejection("every mutation needs an op_id (intent identity)")
         with single_writer(self.f.writer_lock):
-            state = model.replay(self.journal.read())
+            state = self._replay_state()
             if op_id in state.op_results:
                 return Outcome(state.op_results[op_id], True, None)
             payload, result = build(state)

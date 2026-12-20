@@ -155,14 +155,21 @@ def t_free_retires_orphan_and_lifts_drains(tmp):
     assert e["phase"] == "free" and e["holders"] == {}, e
     assert e["windows"] == {}, \
         f"resource.free must retire the orphan window record: {e['windows']}"
-    assert not e.get("window_drains"), e.get("window_drains")
-    assert not c.state().resource_ledger["llm"].get("drained"), \
-        "orphan window drains lift at verified free like deferred lifts"
+    # #290: orphan drains are NOT lifted at free (fail-closed; lifted by
+    # the owner's reopen+close through the normal deferred path).
+    assert e.get("window_drains") == ["llm"], e.get("window_drains")
+    assert c.state().resource_ledger["llm"].get("drained"), \
+        "orphan drains stay drained after free until owner reopen+close"
     # the orphaned ticket itself is still implementing and can reopen
     # through the normal queue path on the same lease
     enqueue(c, "A", ep_a)
     openw(c, "A", ep_a, op="wo-A2")
     assert set(lane(c)["windows"]) == {"w-A"}
+    c.window_close("wc-A", "A", resource="gpu0", worker="w-A",
+                   lease_epoch=ep_a, actor=IMPL)
+    c.resource_free("rfree-2", "gpu0", actor=MAINT)
+    assert not c.state().resource_ledger["llm"].get("drained"), \
+        "reopen+close+free lifts the retained drains"
 
 
 def t_queued_ticket_acquires_clean_after_free(tmp):

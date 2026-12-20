@@ -167,10 +167,16 @@ reattaches to the same durable place; duplicate waiter processes for
 one lease collapse to that single place. An agent that ended its turn
 while queued is prompted once when it reaches the head and the lane is
 free (#284). Verified restoration (`resource.free`) retires any window
-records still listed on the lane and lifts their drains with the
-deferred lifts (#289); until then, other tickets are refused under an
-orphan record, while the orphaned ticket itself may resume its record
-on the same lease through the normal queue. The window drain gate excludes holdings of the opener
+records still listed on the lane (#289) but keeps their marked drains
+drained and listed until the owner's reopen+close lifts them through
+the normal deferred path, or a maintainer resumes the drain target
+(#290). Replay reconstructs automatic drains for any still-open
+window from declared lane drains, so upgrading a journal whose open
+events omitted `drains` (providers already drained at open time)
+never drops drain protection for an active window. Until the lane
+reconciles, other tickets are refused under an orphan record, while
+the orphaned ticket itself may resume its record on the same lease
+through the normal queue. The window drain gate excludes holdings of the opener
 ticket and of tickets queued for that lane (#284): those agents are
 already parked behind their windows, so counting them would deadlock
 the launch behind its own waiters. Non-queued holders still gate
