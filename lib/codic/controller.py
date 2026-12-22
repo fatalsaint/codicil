@@ -19,6 +19,8 @@ lease was expired or requeued presents an old epoch and is refused.
 """
 from __future__ import annotations
 
+import copy
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,7 +33,7 @@ from . import evidence as evstore
 from . import objectives as obj_mod
 from .events import make
 from .fs import now_utc, single_writer
-from .journal import Journal
+from .journal import Journal, JournalError
 from .paths import Codic
 
 UTC = "%Y-%m-%dT%H:%M:%SZ"
@@ -92,15 +94,97 @@ class Controller:
         # The model->family map is Fleet policy (capacity.toml [models]).
         # Without a resolver Core records only the family a caller states.
         self.family_of = None
+        # Incremental replay cache: RAW reducer state (never
+        # reconstruction-modified, never exposed) plus the journal
+        # fingerprint it was built from. state() returns deep copies
+        # with reconstruction projected on the copy; _transact always
+        # replays fully under the lock and invalidates on commit.
+        self._inc_state = None
+        self._inc_seq = 0
+        self._inc_fp = None
 
     # -- read-only ---------------------------------------------------------
     def state(self) -> model.State:
         return self._replay_state()
 
+    def _journal_fingerprint(self):
+        """Identity hint of the current journal view: event-file
+        count, max seq, total bytes, directory mtime (names + stat
+        only, no content reads). Detects appends, removals, gaps
+        below the head, and size-changing edits; same-size in-place
+        tampering is invisible to reads and is caught by the
+        mutation-time full validation in _transact."""
+        d = self.f.events_dir
+        try:
+            dir_mtime = d.stat().st_mtime_ns
+            count = 0
+            max_seq = 0
+            total = 0
+            for p in os.scandir(d):
+                if not p.name.endswith(".json"):
+                    continue
+                stem = p.name[:-5]
+                if not stem.isdigit():
+                    continue
+                count += 1
+                if int(stem) > max_seq:
+                    max_seq = int(stem)
+                total += p.stat().st_size
+        except OSError:
+            return None
+        return (count, max_seq, total, dir_mtime)
+
+    def _invalidate_incremental(self) -> None:
+        self._inc_state = None
+        self._inc_seq = 0
+        self._inc_fp = None
+
     def _replay_state(self) -> model.State:
+        fp = self._journal_fingerprint()
+        if fp is not None and fp == self._inc_fp \
+                and self._inc_state is not None:
+            st = copy.deepcopy(self._inc_state)
+            self._reconstruct_window_drains(st)
+            return st
+        if self._inc_state is not None and fp is not None \
+                and self._inc_fp is not None \
+                and fp[0] >= self._inc_fp[0] and fp[1] >= self._inc_seq \
+                and fp[2] >= self._inc_fp[2]:
+            # Append-only growth (count/max/total never shrink vs the
+            # cached fingerprint): suffix advance is sound. Anything
+            # else (truncation, deletion, replacement) falls through to
+            # full validated replay, which fails closed on gaps/corruption.
+            try:
+                new_events = self.journal.read_since(self._inc_seq)
+            except JournalError:
+                new_events = None
+            if new_events is not None and (
+                    not new_events
+                    or new_events[0].seq == self._inc_seq + 1):
+                cand = copy.deepcopy(self._inc_state)
+                for ev in new_events:
+                    model.apply(cand, ev)
+                self._inc_state = cand
+                self._inc_seq = cand.seq
+                # Stable-identity install: only key the cache by the
+                # fingerprint if it is still current after the read;
+                # an append racing construction leaves fp unset so the
+                # next call advances again instead of serving stale.
+                self._inc_fp = fp if fp == self._journal_fingerprint() \
+                    else None
+                st = copy.deepcopy(cand)
+                self._reconstruct_window_drains(st)
+                return st
+        # Cold / fallback: full validated replay (fail-closed on
+        # gaps/corruption exactly as before).
         st = model.replay(self.journal.read())
-        self._reconstruct_window_drains(st)
-        return st
+        self._inc_state = st
+        self._inc_seq = st.seq
+        self._inc_fp = fp if fp is not None and fp == \
+            self._journal_fingerprint() else None
+        out = copy.deepcopy(st)
+        self._reconstruct_window_drains(out)
+        return out
 
     def _reconstruct_window_drains(self, state: model.State) -> None:
         """#290: re-mark automatic drains for still-open windows.
@@ -155,6 +239,9 @@ class Controller:
         cap = capacity_mod.Capacity.load(self.f.capacity_path)
         pol = policy_mod.Policy.load(self.f.policy_path)
         self.capacity, self.policy = cap, pol
+        # Reconstruction depends on capacity: drop the incremental
+        # cache so the next read replays under the new config.
+        self._invalidate_incremental()
 
     def _priority(self, value) -> tuple[int, str]:
         """Resolve a priority class/integer before the transaction; an unknown
@@ -195,7 +282,10 @@ class Controller:
         if not op_id:
             raise Rejection("every mutation needs an op_id (intent identity)")
         with single_writer(self.f.writer_lock):
-            state = self._replay_state()
+            # Mutation-time authority: always a full validated replay
+            # under the lock, never the incremental read cache.
+            state = model.replay(self.journal.read())
+            self._reconstruct_window_drains(state)
             if op_id in state.op_results:
                 return Outcome(state.op_results[op_id], True, None)
             payload, result = build(state)
@@ -205,6 +295,10 @@ class Controller:
             self.journal.append(ev)
             model.apply(state, ev)
             projections.render(self.f, state, capacity=self.capacity)
+            # Never publish this working state (reconstructed before
+            # apply) as the read cache; invalidate so the next read
+            # rebuilds from the committed journal fold.
+            self._invalidate_incremental()
             return Outcome(result, False, ev.seq)
 
     # -- planning ----------------------------------------------------------
