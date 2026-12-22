@@ -226,12 +226,59 @@ def t_project_completion_notification(tmp):
     assert event["objective"] == "project" and event["commit"]
 
 
+def t_disabled_notification_tail_skips_replays(tmp):
+    # Read-prune increment: with no notification command configured,
+    # _sync_decisions must still compute/sync blockers identically but
+    # perform ZERO notification-only replays after blockers.sync
+    # (enumerate-open-decisions and per-project report reads).
+    import codic.model as model_mod
+    from codic_fleet import runner as runner_mod
+    objectives_text = (
+        '[[objective]]\nid = "project"\ntitle = "P"\nkind = "project"\n'
+        'spec = "SPEC.md"\nacceptance = ["true"]\n')
+    f, c = ctl(tmp, objectives_text)
+    add(c, "1")
+    c.quarantine("q", "1", reason="orphan worker", actor=MAINT)
+    (f.repo / "SPEC.md").write_text("# Spec\n")
+    r = runner(f)
+    assert not r.c.capacity.notification_command
+    orig_replay = model_mod.replay
+    counter = {"n": 0, "at_sync_return": None}
+
+    def counting(events):
+        counter["n"] += 1
+        return orig_replay(events)
+    real_sync = runner_mod.blockers.sync
+
+    def wrapped_sync(controller, decisions, *, actor):
+        out = real_sync(controller, decisions, actor=actor)
+        counter["at_sync_return"] = counter["n"]
+        return out
+    model_mod.replay = counting
+    runner_mod.blockers.sync = wrapped_sync
+    try:
+        opened = r._sync_decisions()
+    finally:
+        model_mod.replay = orig_replay
+        runner_mod.blockers.sync = real_sync
+    assert opened, "blocker decision must still open with notifications disabled"
+    tail = counter["n"] - (counter["at_sync_return"] or 0)
+    assert tail == 0, \
+        f"disabled-notification tail must not replay, tail_replays={tail}"
+    recs = [rec for rec in c.state().decisions.values()
+            if rec.get("status") == "open"]
+    assert recs, "decision must remain open after sync"
+    assert not list((f.state / "notifications").glob("*.json")) \
+        if (f.state / "notifications").exists() else True
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("planner pending is operational, not human", t_planner_pending_is_not_human),
         ("stable id, ack and resolution are journaled", t_stable_id_ack_and_resolution),
         ("notifications dedupe and survive failure", t_notification_once_and_resource_incident),
         ("project completion notifies once", t_project_completion_notification),
+        ("disabled notification tail skips replays", t_disabled_notification_tail_skips_replays),
     ]:
         check(name, fn)
     if FAILURES:

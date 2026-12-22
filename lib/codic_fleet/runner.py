@@ -4783,6 +4783,13 @@ sys.exit(0 if ok else 1)
             laws_list=laws.load(self.c.f.laws_dir),
             objectives_declared=declared)
         opened = blockers.sync(self.c, human, actor=CONT)
+        if not str(self.c.capacity.notification_command or ""):
+            # Read-prune: _notify is a no-op without a configured hook,
+            # so the notification tail below would only enumerate
+            # decisions and rerun project reports (full journal
+            # replays) to deliver nothing. Skip only the tail; blocker
+            # compute and sync above are unchanged.
+            return opened
         # Notify every open decision not yet delivered, not only those opened in
         # this tick: the decision may predate a restart or the notification
         # command. The intent key deduplicates across restarts.
