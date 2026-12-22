@@ -68,7 +68,21 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC19 (current)
+### 5.0 RC20 (current)
+
+Version `3.0.0rc20`, tag `v3.0.0rc20` (annotated), source
+`7a87200ab15f910d9aceb84558cdbbde6e041832`. Carries on top of `v3.0.0rc19`:
+the independently reviewed runner read prune (skip the
+disabled-notification tail in `_sync_decisions`; decisions and enabled
+notification behavior unchanged), plus an incremental replay cache in
+`Controller.state()` (raw state advanced by suffix events, deep-copied
+returns, transact full replay retained). No new event types or payload fields;
+rejected snapshot designs remain preserved on their own branch, not
+carried. Regression 115/115 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc20.md`. No
+open items at this cut.
+
+### 5.1 RC19 (historical)
 
 Version `3.0.0rc19`, tag `v3.0.0rc19` (annotated), source
 `58927462b65e18dcd4e2b1dc8e8164867277682c`. Carries on top of `v3.0.0rc18`:
