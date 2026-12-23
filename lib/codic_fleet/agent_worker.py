@@ -328,6 +328,26 @@ def _build_review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
             "the window will run again only after that repair, exactly once. "
             "Never accept on an assumed outcome you cannot see in the "
             "evidence.\n\n")
+    scope_rule = ""
+    if str(t.get("kind", "")) != "validation":
+        # Maintainer decision: file-list membership alone is never
+        # grounds for rejection. The implementer is expected to touch
+        # what the correct implementation needs (recording expansions
+        # as reservations); mechanics judge protected paths and, under
+        # enforcement, effective scope at finalize/merge. Completeness
+        # against acceptance is the reviewer's judgment.
+        scope_rule = (
+            "# Scope rule\n"
+            "Judge correctness and completeness against the acceptance "
+            "criteria, not against the declared file list alone. Do not "
+            "reject solely because changed files fall outside the "
+            "declared write scope. Changes outside the list get the "
+            "same scrutiny as any other change: reject them on their "
+            "merits when they are unnecessary, incorrect, or unrelated "
+            "to what the ticket is trying to accomplish. Reject when "
+            "the change is incorrect, incomplete against acceptance "
+            "(including missing wiring or callers the accepted "
+            "behavior needs), or violates protected paths.\n\n")
     return (
         f"{_skill('reviewer')}\n\n"
         f"# Review ticket {tid}: {t.get('title', tid)}\n"
@@ -335,6 +355,7 @@ def _build_review_prompt(tid: str, t: dict, commit: str, diff: str, laws: str,
         f"Acceptance: {t.get('acceptance', '')}\n"
         f"Commit under review: {commit}\n\n"
         f"{judge}"
+        f"{scope_rule}"
         f"# Diff\n{diff[:20000]}\n{ev}\n"
         f"# Laws\n{laws}\n\n"
         "Judge against the contract and the diff. End with exactly one line: "
@@ -1024,17 +1045,20 @@ def implement_prompt(tid: str, t: dict, laws: str, attempt_fail_cmd: str = "",
     tail += ("\n\nWhen you have finished, stop and leave the working tree as it "
              "is: the controller commits and submits this clone itself. Do not "
              "push, merge, or write outside this directory.")
-    if scope_cmd and _prompt_policy().scope_enforced:
-        # #275 audit: the reservation dance exists because the declared
-        # list fences. With enforcement off there is nothing to reserve
-        # against; telling the agent to request reservations re-enforces
-        # the retired methodology through guidance.
+    if scope_cmd:
+        # Scope-discovery path (maintainer decision): implementation often
+        # reveals files the ticket author could not know in advance.
+        # Modifying them is allowed; recording the expansion as a
+        # reservation keeps effective scope honest in both modes (under
+        # enforcement it is also what finalize/merge judge against).
         tail += ("\nIf the correct implementation needs files outside the "
-                 "declared write scope, request a write reservation first. It "
-                 "binds to your current lease, keeps this session and worktree "
-                 "alive, and does NOT amend the contract or cost a repair "
-                 "attempt; conflicts name the owning ticket instead of "
-                 "preempting. Run (replacing <path> and <n>):\n" + scope_cmd)
+                 "declared write scope, modify them as needed and request "
+                 "a write reservation to record the expansion in your "
+                 "effective scope. It binds to your current lease, keeps "
+                 "this session and worktree alive, and does NOT amend the "
+                 "contract or cost a repair attempt; conflicts name the "
+                 "owning ticket instead of preempting. Run (replacing "
+                 "<path> and <n>):\n" + scope_cmd)
     if attempt_fail_cmd:
         tail += ("\nIf you cannot complete the ticket, run exactly this command, "
                  "replacing only the reason text, then stop:\n" + attempt_fail_cmd)

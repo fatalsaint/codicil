@@ -196,6 +196,10 @@ def t_impl_prompt_fence_follows_policy(tmp):
 
 
 def t_impl_prompt_reservation_guidance_follows_policy(tmp):
+    # Maintainer decision (scope-discovery path): reservation guidance
+    # is present in BOTH modes. In enforced mode it is gate compliance;
+    # in declared mode it records the expansion in effective scope.
+    # The fence wording itself stays mode-aware (previous test).
     t = {"files": ["product.py"], "title": "x", "question": "q",
          "acceptance": "a"}
     f = rig(tmp, POLICY_V2)
@@ -204,9 +208,25 @@ def t_impl_prompt_reservation_guidance_follows_policy(tmp):
     assert "SCOPECMD" in p, "enforced mode: reserve before writing outside"
     f.policy_path.write_text(POLICY_DECLARED)
     p = agent_worker.implement_prompt("T1", t, "laws", scope_cmd="SCOPECMD")
-    assert "SCOPECMD" not in p, \
-        "declared mode has no fence to reserve against; the reservation " \
-        "ritual is retired methodology"
+    assert "SCOPECMD" in p, \
+        "declared mode: guidance must offer the reservation recording path"
+    assert "modify them as needed" in p
+
+
+def t_review_prompt_scope_rule(tmp):
+    t = {"files": ["product.py"], "title": "x", "question": "q",
+         "acceptance": "a"}
+    f = rig(tmp, POLICY_DECLARED)
+    os.environ["CODIC_ROOT"] = str(f.root)
+    p = agent_worker.review_prompt("T1", t, "abc1234", "diff", "laws")
+    assert "Do not reject solely because changed files fall outside" in p, p[-800:]
+    assert "same scrutiny as any other change" in p
+    assert "unnecessary, incorrect, or unrelated" in p
+    assert "incomplete against acceptance" in p
+    f.policy_path.write_text(POLICY_V2)
+    p = agent_worker.review_prompt("T1", t, "abc1234", "diff", "laws")
+    assert "Do not reject solely because changed files fall outside" in p, \
+        "the scope rule is uniform: mechanics judge scope, the reviewer judges work"
 
 
 def t_architect_prompt_cost_follows_policy(tmp):
@@ -230,6 +250,7 @@ if __name__ == "__main__":
                t_qual_block_v2compat_still_blocks,
                t_impl_prompt_fence_follows_policy,
                t_impl_prompt_reservation_guidance_follows_policy,
+               t_review_prompt_scope_rule,
                t_architect_prompt_cost_follows_policy]:
         check(fn.__name__, fn)
     if FAILURES:
