@@ -68,7 +68,22 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC20 (current)
+### 5.0 RC21 (current)
+
+Version `3.0.0rc21`, tag `v3.0.0rc21` (annotated), source
+`f2a98e3fec9ce085b6d253bb3ec2cf150593208a`. Carries on top of `v3.0.0rc20`:
+scope-discovery prompt alignment (implementers may touch needed files
+outside declared scope in both modes, recording expansions as lease-bound
+reservations; reviewers never reject solely on file-list membership and
+judge out-of-scope changes on their merits). Prompt text only; no new
+event types or payload fields.
+Regression 115/115 at the tagged tree on recorded rerun (one
+load-timing flake in test_validation_sustained on the first run,
+disclosed in the release record); artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc21.md`. No
+open items at this cut.
+
+### 5.1 RC20 (historical)
 
 Version `3.0.0rc20`, tag `v3.0.0rc20` (annotated), source
 `7a87200ab15f910d9aceb84558cdbbde6e041832`. Carries on top of `v3.0.0rc19`:
