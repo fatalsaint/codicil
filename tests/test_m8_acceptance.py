@@ -26,10 +26,10 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
 from codic import objectives as obj_mod  # noqa: E402
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -401,12 +401,16 @@ def t_acceptance_timeout_precedence(tmp):
     plan = json.loads((f.state / "acceptance" / "gate-m1-1-e1.plan.json").read_text())
     assert plan["timeout"] == 7, plan
     # an explicit contract bound wins (the gate ticket the planner would pin)
+    # #273: the digest must be the live one - a gate whose scope digest is
+    # stale is now cancelled before dispatch, so a dummy digest would never
+    # reach the timeout path this test exercises.
     c2 = Controller(f)
+    obj2 = next(o for o in obj_mod.load(f.objectives_path) if o.id == "m1")
     c2.add_ticket("gate-x", "gate-m1-2", title="g", role="integrator",
                   question="Q?", acceptance="A?", files=[], deps=[],
                   actor=MAINT, objective="m1", kind="acceptance",
-                  gate_for="m1", scope_digest="d", commands=["true"],
-                  acceptance_timeout=45)
+                  gate_for="m1", scope_digest=obj_mod.scope_digest(c2.state(), obj2),
+                  commands=["true"], acceptance_timeout=45)
     gate2 = c2.state().get("gate-m1-2")
     assert r._prepare_acceptance(gate2, 1, 1, "s-2")
     plan = json.loads((f.state / "acceptance" / "gate-m1-2-e1.plan.json").read_text())
@@ -489,6 +493,30 @@ def t_successes_do_not_consume_gate_allowance(tmp):
     assert prog()["gate"]["attempts"] == 4  # history still shows every gate
 
 
+def t_empty_objective_is_not_gated(tmp):
+    # A milestone objective with acceptance but no linked tickets has
+    # delivered nothing: gating an empty scope spends the retry budget -
+    # and for device-gated projects, exclusive resources - on a question
+    # no work has earned. ready may be vacuously true; the gate candidate
+    # must still refuse. (Project objectives are unchanged: they may stand
+    # for the whole product or be represented by their deps.)
+    objsrc = """
+[[objective]]
+id = "m1"
+title = "Milestone one"
+kind = "milestone"
+acceptance = ["true"]
+role = "integrator"
+"""
+    f = project(tmp, objsrc)
+    c = Controller(f)
+    obj = next(o for o in obj_mod.load(f.objectives_path) if o.id == "m1")
+    p = prog(f, c, "m1")
+    assert p["total"] == 0 and p["ready"] is True, p
+    assert obj_mod.gate_candidate(c.state(), obj, p) is None, \
+        "an objective with no delivered work must not be gated"
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("done tickets are not milestone acceptance", t_done_tickets_are_not_acceptance),
@@ -501,6 +529,7 @@ if __name__ == "__main__":
         ("successes do not consume gate allowance", t_successes_do_not_consume_gate_allowance),
         ("acceptance timeout precedence contract>capacity>default (#144)", t_acceptance_timeout_precedence),
         ("objective bound reaches the gate contract (#144)", t_objective_bound_reaches_gate_and_evidence),
+        ("empty objective is never gated", t_empty_objective_is_not_gated),
     ]:
         check(name, fn)
     if FAILURES:

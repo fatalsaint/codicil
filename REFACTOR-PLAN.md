@@ -1,10 +1,11 @@
 # Codicil refactor plan: Core/Fleet boundaries and the continuity mission
 
 Status: revised 2026-12-15 after maintainer conditional approval. Phase 1 and
-Phase 2 design deliverables are authorized and delivered under `docs/design/`;
-implementation, destructive changes, and live-state migration are not
-authorized. This plan is the index and sequencing document; the detailed
-designs are the review objects.
+Phase 2 design deliverables are delivered under `docs/design/`; implementation
+of Phases 3-8 is complete on `phase5-policy-lifecycle` (validation green; see
+`docs/validation/PRE-CUTOVER-ACCEPTANCE.md`). Destructive changes and live-state
+migration remain not authorized. This plan is the index and sequencing document;
+the detailed designs are the review objects.
 Supersedes: the 2026-12-14 draft (rejected) and the 2026-12-15 first revision.
 Authority: `docs/adr/0001-core-fleet-boundaries-and-continuity-mission.md`.
 

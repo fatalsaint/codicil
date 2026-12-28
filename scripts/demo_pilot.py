@@ -22,11 +22,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
-from codic import laws, migration, objectives as obj_mod, blockers  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
+from codic import laws, objectives as obj_mod, blockers  # noqa: E402
+from codic_fleet import migration  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "demo"}
 PLANNER = {"role": "planner", "id": "planner"}

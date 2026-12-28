@@ -20,12 +20,13 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic.backend import HerdrBackend  # noqa: E402
+from codic_fleet.backend import HerdrBackend  # noqa: E402
 
 FAILURES: list[str] = []
 
@@ -181,27 +182,25 @@ def t_session_prefix(tmp):
 
 
 def t_native_agent_args(tmp):
-    from codic.agent_worker import native_agent_args
+    from codic_fleet.agent_worker import native_agent_args
 
     class OmpCap:
-        def agent_kind(self, m):
-            return "omp"
-        def coding_agent(self, k):
-            return {"cli_model": True, "model_flag": "--model",
-                    "extra_args": ["--auto-approve"]}
-        def agent_model(self, m):
-            return "opencode-go/deepseek-v4.1-flash"
+        # data-shaped fake: fleet_capacity reads parsed config, not methods
+        models = {"impl": {"agent_model": "opencode-go/deepseek-v4.1-flash",
+                           "agent": "omp"}}
+        coding_agents = {"omp": {"cli_model": True, "model_flag": "--model",
+                                 "extra_args": ["--auto-approve"]}}
+        coding_agent_default = ""
 
     assert native_agent_args(OmpCap(), "impl") == [
         "--model", "opencode-go/deepseek-v4.1-flash", "--auto-approve"]
 
     class OpencodeCap:
-        def agent_kind(self, m):
-            return "opencode"
-        def coding_agent(self, k):
-            return {"model_flag": "--model", "extra_args": ["--auto"]}
-        def agent_model(self, m):
-            return "opencode-go/deepseek-v4.1-flash#low"
+        models = {"impl": {"agent_model": "opencode-go/deepseek-v4.1-flash#low",
+                           "agent": "opencode"}}
+        coding_agents = {"opencode": {"model_flag": "--model",
+                                      "extra_args": ["--auto"]}}
+        coding_agent_default = ""
 
     # #169: extra_args belong to the launcher, not the model flag - the
     # opencode TUI lost its --auto when args were gated on cli_model.
@@ -215,18 +214,18 @@ def t_write_agent_model_config(tmp):
     per-clone config must carry the variant on the agent-scoped entry and
     keep a plain model at top level for headless paths."""
     import json
-    from codic.runner import Runner
+    from codic_fleet.runner import Runner
 
     class Cap:
-        def agent_model(self, m):
-            return {"sol": "openai/gpt-6.1-sol#high",
-                    "luna": "openai/gpt-5.2-luna#max",
-                    "plain": "anthropic/claude-x",
-                    "none": None}[m]
-        def agent_kind(self, m):
-            return "opencode"
-        def coding_agent(self, k):
-            return {"default_agent": "ship"}
+        models = {"sol": {"agent_model": "openai/gpt-6.1-sol#high",
+                          "agent": "opencode"},
+                  "luna": {"agent_model": "openai/gpt-5.2-luna#max",
+                           "agent": "opencode"},
+                  "plain": {"agent_model": "anthropic/claude-x",
+                            "agent": "opencode"},
+                  "none": {"agent_model": None, "agent": "opencode"}}
+        coding_agents = {"opencode": {"default_agent": "ship"}}
+        coding_agent_default = ""
 
     class C:
         capacity = Cap()
@@ -270,7 +269,8 @@ def t_boot_planner_gets_project_pin(tmp):
     # Without the per-project opencode.json the TUI drafted the plan on the
     # operator's global (possibly metered) model with nothing surfacing it.
     import json
-    from codic import cli, harness
+    from codic import cli
+    from codic_fleet import harness, cli as fcli
     from codic.controller import Controller
     from codic.paths import Codic
 
@@ -333,7 +333,7 @@ timeout_secs = 30
     real_h = harness.HerdrAgents
     harness.HerdrAgents = FakeH
     try:
-        cli._plan_native(f, Controller(f), [spec])
+        fcli._plan_native(f, Controller(f), [spec])
     finally:
         harness.HerdrAgents = real_h
     assert starts, "planner pane launched"
@@ -348,15 +348,75 @@ timeout_secs = 30
 
 def t_press_enter(tmp):
     log = fake_herdr(tmp)
-    from codic.harness import HerdrAgents
+    from codic_fleet.harness import HerdrAgents
     h = HerdrAgents(workspace="codic")
     h.press_enter("impl-1")
     cs = calls(log)
     assert ["agent", "send-keys", "impl-1", "Enter"] in cs, cs
 
 
+def t_prompt_oversize_rides_file(tmp):
+    """#271: the herdr CLI receives the prompt as ONE argv string; past
+    MAX_ARG_STRLEN (128 KiB) exec dies with OSError(7) E2BIG and the stage
+    retried identically forever. The adapter's supported transport is a
+    spool file: the full prompt rides the file verbatim (byte-measured,
+    multibyte counts larger), argv carries only a pointer, and the spool
+    is bounded - retire clears the session's file, the sweep reaps stale
+    ones, concurrent sessions never collide."""
+    log = fake_herdr(tmp)
+    from codic_fleet.harness import HerdrAgents, _PROMPT_ARGV_LIMIT
+    spool = tmp / "spool"
+    h = HerdrAgents(workspace="codic", spool_dir=spool)
+    h.prompt("impl-1", "small prompt")
+    sent = [c for c in calls(log) if c[:2] == ["agent", "prompt"]]
+    assert sent and sent[-1][3] == "small prompt", \
+        "small prompts must ride argv unchanged"
+    big = "é" * (_PROMPT_ARGV_LIMIT + 1)   # 2 bytes/char: bytes > chars
+    h.prompt("impl-2", big)
+    sent = [c for c in calls(log) if c[:2] == ["agent", "prompt"]]
+    last = sent[-1]
+    assert len(last[3].encode("utf-8")) < 4096, \
+        f"oversized prompt still rode argv ({len(last[3])} chars)"
+    assert "Read the file" in last[3]
+    path = last[3].split()[3]   # "Read the file <path> in full ..."
+    assert path == str(spool / "impl-2.md"), "spool is per-session"
+    assert Path(path).read_text(encoding="utf-8") == big, \
+        "the file must carry the full prompt verbatim"
+    # re-prompt supersedes the same session's spool (pointer names it)
+    h.prompt("impl-2", "x" * (_PROMPT_ARGV_LIMIT + 1))
+    # retire-time cleanup
+    h.clear_spool("impl-2")
+    assert not Path(path).exists(), "retire must reclaim the session spool"
+    # crash-safety sweep: stale files reaped, fresh ones kept
+    stale = spool / "ghost.md"
+    stale.write_text("x")
+    old = time.time() - 7 * 3600
+    os.utime(stale, (old, old))
+    h.prompt("impl-3", "x" * (_PROMPT_ARGV_LIMIT + 1))
+    assert not stale.exists(), "the sweep must reap stale spools"
+    assert (spool / "impl-3.md").exists(), "fresh spools must survive"
+    # concurrent launches: distinct sessions, distinct spools
+    import threading
+    errs: list = []
+
+    def go(n):
+        try:
+            h.prompt(f"par-{n}", (f"payload-{n}-") * 40000)
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+
+    ts = [threading.Thread(target=go, args=(n,)) for n in (1, 2)]
+    for th in ts:
+        th.start()
+    for th in ts:
+        th.join()
+    assert not errs, errs
+    assert "payload-1-" in (spool / "par-1.md").read_text()
+    assert "payload-2-" in (spool / "par-2.md").read_text()
+
+
 def t_backend_scoping_fails_safe(tmp):
-    from codic.harness import AgentBackend
+    from codic_fleet.harness import AgentBackend
 
     class FakeAgents:
         def __init__(self, ws):
@@ -386,7 +446,7 @@ def t_prompt_submission_contract(tmp):
     files as authority (sampler incidents: relative marker paths resolved
     against the wrong repository root)."""
     import os
-    from codic import agent_worker as aw
+    from codic_fleet import agent_worker as aw
     os.environ["CODIC_ROOT"] = str(tmp / ".codic")
     try:
         t = {"title": "x", "question": "q", "acceptance": "a",
@@ -419,6 +479,7 @@ if __name__ == "__main__":
         ("agent model config carries the variant", t_write_agent_model_config),
         ("boot planner gets project pin (#194)", t_boot_planner_gets_project_pin),
         ("explicit enter after prompt", t_press_enter),
+        ("oversized prompt rides a file (#271)", t_prompt_oversize_rides_file),
         ("prompt submission contract", t_prompt_submission_contract),
     ]:
         check(name, fn)

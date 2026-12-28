@@ -34,10 +34,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic.backend import HerdrBackend  # noqa: E402
+from codic_fleet.backend import HerdrBackend  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 SESSION = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("CODIC_HERDR_SESSION", "codic-demo")
 WORKSPACE = "codic-demo"

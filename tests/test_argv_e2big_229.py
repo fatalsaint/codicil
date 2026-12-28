@@ -25,7 +25,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import agent_worker  # noqa: E402
+from codic_fleet import agent_worker  # noqa: E402
 from codic.capacity import Capacity  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402

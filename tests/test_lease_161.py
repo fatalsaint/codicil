@@ -25,7 +25,7 @@ from codic import blockers  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}

@@ -1,6 +1,6 @@
 # Design: continuity and knowledge model (Phase 1)
 
-Status: design deliverable for architectural review. No implementation.
+Status: design deliverable, implemented on `phase5-policy-lifecycle` (validation green; see `docs/validation/PRE-CUTOVER-ACCEPTANCE.md`).
 Depends on: ADR 0001. Companion documents: `context-reconstruction.md`,
 `policy-authority.md`, `revision-binding.md`, `core-fleet-interface.md`.
 

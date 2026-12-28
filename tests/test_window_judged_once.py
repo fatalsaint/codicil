@@ -30,9 +30,9 @@ sys.path.insert(0, str(REPO / "lib"))
 
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.reconciler import (_clear_window_failures, _note_window_fail,  # noqa: E402
+from codic_fleet.reconciler import (_clear_window_failures, _note_window_fail,  # noqa: E402
                               read_window_fails, WF_CAP)
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -192,7 +192,7 @@ def t_reviewer_accept_closes_the_window(tmp):
 # -- the judge role is in the prompts -------------------------------------------
 
 def t_prompts_frame_the_judge_role(tmp):
-    from codic.agent_worker import _build_review_prompt, _build_approve_prompt
+    from codic_fleet.agent_worker import _build_review_prompt, _build_approve_prompt
     v = {"title": "x", "question": "Q?", "acceptance": "A", "kind": "validation"}
     p = _build_review_prompt("T", v, "c1", "", "", evidence="WINDOW RESULT")
     assert "EXACTLY ONCE" in p and "data, not a verdict" in p

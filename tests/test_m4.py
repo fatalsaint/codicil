@@ -21,9 +21,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
+from codic_fleet import spend as fleet_spend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic import laws, model  # noqa: E402
 from codic.paths import Codic  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -96,7 +98,9 @@ def ctl(tmp, *, policy=None, objectives=None):
         f.policy_path.write_text(policy)
     if objectives is not None:
         f.objectives_path.write_text(objectives)
-    return f, Controller(f)
+    c = fleet_install(Controller(f))
+    fleet_spend.install(c)   # monetary admission lives in Fleet
+    return f, c
 
 
 def add(c, tid, role="implementer", objective=""):

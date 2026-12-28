@@ -25,7 +25,7 @@ from codic.controller import Controller, Rejection  # noqa: E402
 from codic.fs import now_utc  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 from codic.planning import qual_requalify, qualification_block  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}

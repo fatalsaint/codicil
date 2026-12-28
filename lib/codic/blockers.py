@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 
-from . import attloop as attloop_mod
 from . import laws, model, objectives, planning
 from .fs import sha256_bytes
 
@@ -70,9 +69,29 @@ def _planner_pending(state, report) -> tuple[bool, str]:
     return (sig != state.plan_sig), sig
 
 
+def project_acceptance_gap(objectives_declared) -> bool:
+    """#265: milestones are declared but no project objective declares
+    independent acceptance. This is statically knowable at configuration
+    load; waiting until the first ticket completes to surface it (the
+    project_acceptance_missing decision) is six hours too late."""
+    return (any(o.kind == "milestone" for o in objectives_declared)
+            and not any(o.kind == "project" and o.acceptance
+                        for o in objectives_declared))
+
+
 def operational(state, *, capacity, policy, laws_list, objectives_declared) -> list[dict]:
     out: list[dict] = []
     report = objectives.report(state, objectives_declared)
+    if project_acceptance_gap(objectives_declared):
+        out.append(_condition(
+            "objectives_without_project_acceptance", "project", "warning",
+            "milestone objectives are declared but no project objective "
+            "declares independent acceptance against the SPEC; the first "
+            "completed ticket opens the blocking project_acceptance_missing "
+            "decision - declare the project objective now",
+            actions=[{"label": "declare a project objective with SPEC acceptance",
+                      "command": "edit objectives.toml"}],
+            seed="no-project-acceptance"))
     pending, sig = _planner_pending(state, report)
     if pending:
         out.append(_condition(
@@ -87,9 +106,16 @@ def operational(state, *, capacity, policy, laws_list, objectives_declared) -> l
     return [_attach_created(state, d) for d in out]
 
 
+# Extra detector callables installed by Fleet at composition:
+# f(state, *, capacity, policy) -> list of condition dicts. Core carries no
+# monetary or provider-quota semantics, so the monetary "authority" blocker
+# is registered here by codic_fleet (empty registry = Core-only).
+EXTRA: list = []
+
+
 def compute(state, *, capacity, policy, laws_list, objectives_declared,
-            worker_orphans=None, launch_failures=None, merge_infra=None,
-            attempt_loop=None) -> list[dict]:
+            worker_orphans=None, launch_failures=None,
+            merge_infra=None) -> list[dict]:
     """Actionable human decisions only, deduplicated by stable id."""
     out: list[dict] = []
     report = objectives.report(state, objectives_declared)
@@ -141,30 +167,6 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                                    "counter",
                           "command": f"codic launch clear {t.id}"}],
                 seed={"at": lf.get("at", "")}))
-        al = (attempt_loop or {}).get(t.id)
-        if al and int(al.get("count") or 0) >= attloop_mod.LOOP_LIMIT \
-                and t.status == "proposed":
-            # Issue #158: repeated non-substantive attempt failures on an
-            # unchanged contract (protocol loops, correctly-refused
-            # unsatisfiable acceptance) stop being quota burn: dispatch is
-            # paused and the repeated reason becomes a human decision.
-            out.append(_condition(
-                "attempt_loop", f"ticket {t.id}", "high",
-                f"{int(al['count'])} consecutive attempt failures on the "
-                f"same contract; dispatch paused; last reason: "
-                f"{al.get('reason', '')}",
-                tickets=[t.id],
-                evidence={"consecutive": int(al["count"]),
-                          "contract_digest": al.get("digest", ""),
-                          "last_reason": al.get("reason", ""),
-                          "at": al.get("at", "")},
-                actions=[{"label": "amend the contract (a new digest "
-                                   "re-opens attempts)",
-                          "command": f"codic ticket amend {t.id} "
-                                     f"--question \"...\""},
-                         {"label": "or clear the counter to retry unchanged",
-                          "command": f"codic attempts clear {t.id}"}],
-                seed={"at": al.get("at", "")}))
         orph = t.orphaned
         if orph and t.status != "done" and str(orph.get("commit", "")) != t.commit:
             # Issue #161: a lease expired under a live session; the agent
@@ -236,20 +238,12 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                           "command": f"codic amend {t.id} ..."},
                          {"label": "raise the repair law", "command": "codic law apply ..."}],
                 seed={"repairs": t.repairs, "cap": cap}))
-        if capacity.enabled and model.is_ready(state, t):
-            usable = [m for m in capacity.role_models(t.role) if capacity.model_usable(m)]
-            if usable and all(not policy.authorize_spend(capacity.model_cost(m))[0]
-                              for m in usable):
-                out.append(_condition(
-                    "authority", f"ticket {t.id}", "high",
-                    f"role {t.role!r} has only metered/unknown models and no "
-                    f"standing spend authority",
-                    tickets=[t.id],
-                    evidence={"role": t.role, "models": usable,
-                              "costs": {m: capacity.model_cost(m) for m in usable}},
-                    actions=[{"label": "grant spend authority or assign a free model",
-                              "command": "codic policy"}],
-                    seed={"role": t.role, "models": sorted(usable)}))
+    # Fleet-registered detectors (codic_fleet.spend.authority_blocker and
+    # any other execution-policy blocker). Core carries no monetary or
+    # provider-quota vocabulary; the registry is empty in a Core-only
+    # deployment.
+    for extra in EXTRA:
+        out.extend(extra(state, capacity=capacity, policy=policy))
 
     for name in sorted(state.resource_ledger):
         e = state.resource_ledger[name]
@@ -264,6 +258,24 @@ def compute(state, *, capacity, policy, laws_list, objectives_declared,
                           "command": f"codic resource resume {name}"}],
                 seed={"reason": e.get("reason", ""),
                       "deadline": e.get("deadline", "")}))
+        elif e.get("phase") == "draining" and e.get("verify"):
+            # #279: a verify/recover round in flight is not a cleared
+            # condition. Until resource.free verifies the restoration the
+            # resource stays fenced and the human decision stays open;
+            # omitting it here made sync auto-resolve the decision the
+            # moment verification started.
+            out.append(_condition(
+                "resource_quarantine", f"resource {name}", "critical",
+                "restoration under verification; the resource stays "
+                "fenced until restore/health hooks pass",
+                resources=[name],
+                evidence={"phase": e.get("phase"),
+                          "reason": e.get("reason", ""),
+                          "deadline": e.get("deadline", ""),
+                          "sup": e.get("sup") or ""},
+                actions=[{"label": "check the device, then verified resume",
+                          "command": f"codic resource resume {name}"}],
+                seed={"verify": name}))
 
     for p in report:
         if p["gated"] and not p["met"]:

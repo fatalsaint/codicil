@@ -33,7 +33,7 @@ sys.path.insert(0, str(REPO / "lib"))
 from codic.controller import Controller  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -175,7 +175,7 @@ def t_rejected_submit_becomes_attempt_fail_with_text(tmp):
     add(c)
     out = c.claim("cl-A", "A", worker="w-a", actor=IMPL)
     epoch = out.result["lease_epoch"]
-    from codic import worktree
+    from codic_fleet import worktree
     base = git(f.repo, "rev-parse", "main").stdout.strip()
     clone = worktree.ensure(f.repo, "A", epoch, base)
     git(clone, "config", "user.email", "w@e")
@@ -219,7 +219,7 @@ def t_journal_error_keeps_intent_and_retries(tmp):
     add(c)
     out = c.claim("cl-A", "A", worker="w-a", actor=IMPL)
     epoch = out.result["lease_epoch"]
-    from codic import worktree
+    from codic_fleet import worktree
     base = git(f.repo, "rev-parse", "main").stdout.strip()
     clone = worktree.ensure(f.repo, "A", epoch, base)
     git(clone, "config", "user.email", "w@e")
@@ -228,7 +228,7 @@ def t_journal_error_keeps_intent_and_retries(tmp):
     git(clone, "add", "-A")
     git(clone, "commit", "-qm", "work")
     intent_for(r, f, "A", epoch, clone)
-    from codic import agent_worker
+    from codic_fleet import agent_worker
     real_fin = agent_worker.finalize_implement
 
     def flaky(*a, **k):
@@ -255,7 +255,7 @@ def t_refused_fence_keeps_intent(tmp):
     add(c)
     out = c.claim("cl-A", "A", worker="w-a", actor=IMPL)
     epoch = out.result["lease_epoch"]
-    from codic import worktree
+    from codic_fleet import worktree
     base = git(f.repo, "rev-parse", "main").stdout.strip()
     clone = worktree.ensure(f.repo, "A", epoch, base)
     git(clone, "config", "user.email", "w@e")
@@ -282,7 +282,7 @@ def t_worker_end_recorded_on_infra_fail(tmp):
     add(c)
     out = c.claim("cl-A", "A", worker="w-a", actor=IMPL)
     epoch = out.result["lease_epoch"]
-    from codic import worktree
+    from codic_fleet import worktree
     base = git(f.repo, "rev-parse", "main").stdout.strip()
     clone = worktree.ensure(f.repo, "A", epoch, base)
     git(clone, "config", "user.email", "w@e")

@@ -25,9 +25,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import agent_worker, worktree  # noqa: E402
+from codic_fleet import agent_worker, worktree  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
-from codic.merge import GitMergeBackend  # noqa: E402
+from codic_fleet.merge import GitMergeBackend  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
@@ -293,8 +293,8 @@ def t_moved_tip_still_fails_without_evidence(tmp):
 # -- (i) after a reject, dispatch re-runs: divergence gate exempts ----------
 
 def t_divergence_gate_exempts_evidence_only(tmp):
-    from codic.backend import MockBackend
-    from codic.runner import Runner
+    from codic_fleet.backend import MockBackend
+    from codic_fleet.runner import Runner
     f, c = rig(tmp)
     epoch = claim(f, c)
     wt = clone_for(f, epoch)

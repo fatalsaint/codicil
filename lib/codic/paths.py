@@ -103,6 +103,12 @@ class Codic:
     def runner_log_path(self) -> Path:
         return self.state / "runner.log"
 
+    @property
+    def runner_heartbeat_path(self) -> Path:
+        # #283: durable runner liveness record ({pid, at, log}), written
+        # every tick by Runner; read by `codic runner status`.
+        return self.state / "lifecycle" / "runner-heartbeat.json"
+
     # regenerable projections (never authoritative)
     @property
     def tickets_dir(self) -> Path:
@@ -111,6 +117,12 @@ class Codic:
     @property
     def board_path(self) -> Path:
         return self.state / "BOARD.md"
+
+    @property
+    def knowledge_path(self) -> Path:
+        """Curated knowledge projection (Phase 4). Generated, verifiable,
+        never authoritative: the journal is the truth."""
+        return self.state / "knowledge.md"
 
     # control
     @property
@@ -233,6 +245,15 @@ CAPACITY_TEMPLATE = """\
 
 POLICY_TEMPLATE = """\
 # policy.toml -- standing authority + monetary budget (default deny).
+#
+# V3 default lifecycle: generic declared mode. With no [[preconditions.rule]]
+# entries a ticket moves proposed -> active -> done with no qualification,
+# review, approval, integration, or file-scope requirement. Add typed rules to
+# declare exactly the gates this project needs. To reproduce the V2 pipeline
+# (qualification + review + approval + integration gates, strict scope) instead,
+# set mode = "v2-compat"; that profile is compatibility, not the default.
+[preconditions]
+mode = "declared"
 #
 # [authority]
 # spend_classes = ["prepaid"]      # metered classes runnable without asking

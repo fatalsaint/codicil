@@ -1,7 +1,9 @@
 # Design: migration, rollback, and validation strategy
 
-Status: design deliverable for architectural review. No implementation, no
-live-state change authorized.
+Status: design deliverable, implemented on `phase5-policy-lifecycle` (the
+validation program §6 is green; the cutover is rehearsed on a disposable
+fixture, see `docs/validation/MIGRATION-RECORD.md`). No live-state change is
+authorized; production cutover still requires the maintainer decision (§1, §8).
 Depends on: ADR 0001 (I3, I9). Companions: `implementation-phases.md`.
 
 ## 1. Authorization gate for live migration

@@ -9,7 +9,7 @@ projection can never disagree with the journal about what is claimable.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 import re
 
 from . import budgets, contracts, resources
@@ -21,6 +21,14 @@ from .events import Event
 # approved awaiting integration; merging = merge intent persisted, in flight.
 STAGES = ("proposed", "implementing", "review_ready", "approval_ready",
           "merge_ready", "merging", "integration_conflict", "done", "cancelled")
+
+# Generic work states (V3 kernel lifecycle): methodology-agnostic. The
+# stored STAGES are the v2-compat profile's METHODOLOGY view; the kernel
+# state of a ticket is one of these six. Nothing rewrites stored history:
+# work_state() maps any historical stage to the generic state, so old
+# journals map to the generic model by derivation and replay-equivalence
+# is untouched (the fold is unchanged; the state is a view).
+WORK_STATES = ("proposed", "active", "done", "held", "blocked", "cancelled")
 
 # Integration recovery attempts before the fleet stops re-dispatching
 # resolvers and raises a human decision. Implementation attempts and repair
@@ -55,6 +63,12 @@ class Ticket:
     leased_to: str | None = None
     attempts: int = 0
     repairs: int = 0                       # unsuccessful repair cycles (law-bounded)
+    # #158 consecutive attempt-failure chain, DERIVED from the journal
+    # (attempt.fail / attempt.chain_clear folds), never a side file:
+    # {"count": n, "digest": contract_digest, "reason": str, "at": str}.
+    # The bound and the dispatch pause that consume it are Fleet policy
+    # (codic_fleet.attloop); Core only records and folds the facts.
+    fail_chain: dict = field(default_factory=dict)
     objective: str = ""                    # objective this ticket advances (optional)
     contract_rev: int = 1                  # bumped by a maintainer amendment
     contract_history: list = field(default_factory=list)  # {rev, digest, at, by}
@@ -77,6 +91,14 @@ class Ticket:
     qual_override: dict = field(default_factory=dict)  # maintainer override
     qual_bypass: dict = field(default_factory=dict)    # bounded stage-death
                                                        # escape (#181)
+    # Declared-mode advisory scoping accounting (approved plan), DERIVED
+    # from the journal only (worker.start scope / attempt.chain_clear /
+    # ticket.qualified folds), keyed by FULL contract digest and retained
+    # for the ticket's life: {digest: journal_seq}. Consumption survives
+    # restarts and A->B->A digest round trips; absence is fail-closed.
+    advisory_launches: dict = field(default_factory=dict)
+    advisory_retries: dict = field(default_factory=dict)
+    advisory_verdicts: dict = field(default_factory=dict)  # {digest: {op_id, seq}}
     impl_worker: str | None = None
     degraded: dict = field(default_factory=dict)
     scope_fail: dict = field(default_factory=dict)
@@ -105,6 +127,11 @@ class Ticket:
     checkpoints: list = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
+    assess_since: str = ""   # #277: when the ticket entered the assessment
+                             # pipeline (submit/window result); survives
+                             # review->approval->merge stage transitions so
+                             # fairness aging measures total wait, not the
+                             # last stage hop. "" outside the pipeline.
     created_seq: int = 0
 
     def projection(self) -> dict:
@@ -153,8 +180,66 @@ class Ticket:
 
 
 @dataclass
+class KnowledgeEntry:
+    """A curated continuity record (docs/design/knowledge-model.md).
+
+    Six orthogonal axes, deliberately flat: kind, record lifecycle, validation
+    standing, authority/provenance, applicability, relationships. Core records
+    and enforces who may set what; it never judges engineering truth.
+    """
+    id: str
+    kind: str
+    lifecycle: str = "active"          # active | withdrawn | superseded
+    standing: str = "asserted"         # asserted | accepted | disputed | refuted
+    title: str = ""
+    body: str = ""
+    scope: str = "project"             # project | objective:<id> | ticket:<id>
+    conditions: dict = field(default_factory=dict)   # str -> str, literal
+    generalization: str = ""           # mandatory for negative_result
+    links: list = field(default_factory=list)        # [{type, target}]
+    evidence: list = field(default_factory=list)     # content digests
+    # provenance: who says
+    asserted_by: dict = field(default_factory=dict)  # {role, id, op_id, at}
+    validated_by: list = field(default_factory=list)  # [{standing, by, at, evidence}]
+    disputes: list = field(default_factory=list)      # [{by, reason, at, evidence}]
+    # session continuity payloads (session_note / checkpoint kinds)
+    session: str = ""
+    ticket: str = ""
+    lease_epoch: int = 0
+    sha: str = ""
+    artifacts: list = field(default_factory=list)
+    verified: dict = field(default_factory=dict)      # {ok, reason, by, at}
+    created_at: str = ""
+    updated_at: str = ""
+    created_seq: int = 0
+    updated_seq: int = 0
+
+    def projection(self) -> dict:
+        return {"id": self.id, "kind": self.kind, "lifecycle": self.lifecycle,
+                "standing": self.standing, "title": self.title,
+                "body": self.body, "scope": self.scope,
+                "conditions": dict(self.conditions),
+                "generalization": self.generalization,
+                "links": [dict(l) for l in self.links],
+                "evidence": list(self.evidence),
+                "asserted_by": dict(self.asserted_by),
+                "validated_by": [dict(v) for v in self.validated_by],
+                "disputes": [dict(d) for d in self.disputes],
+                "session": self.session, "ticket": self.ticket,
+                "lease_epoch": self.lease_epoch, "sha": self.sha,
+                "artifacts": list(self.artifacts),
+                "verified": dict(self.verified),
+                "created_at": self.created_at, "updated_at": self.updated_at,
+                "created_seq": self.created_seq, "updated_seq": self.updated_seq}
+
+
+@dataclass
 class State:
     tickets: dict = field(default_factory=dict)   # id -> Ticket
+    knowledge: dict = field(default_factory=dict)  # entry id -> KnowledgeEntry
+    facts: dict = field(default_factory=dict)   # fact id -> recorded fact
+    policy_rev: int = 0                         # policy identity in effect
+    revocations: list = field(default_factory=list)  # audited revocation acts
     reservations: dict = field(default_factory=dict)  # session -> slot record
     resource_ledger: dict = field(default_factory=dict)  # resource -> lifecycle
     budgets: dict = field(default_factory=dict)  # cap instance key -> spend ledger
@@ -187,6 +272,47 @@ def is_ready(state: State, t: Ticket) -> bool:
 
 def is_blocked(state: State, t: Ticket) -> bool:
     return t.status == "proposed" and not t.held and not deps_done(state, t)
+
+
+def work_state(state: State, t: Ticket) -> str:
+    """The generic lifecycle state of a ticket, derived from stored facts.
+    Every V2 methodology stage between claim and integration is `active`:
+    review/approval/merge are methodology, not kernel states."""
+    if t.status == "cancelled":
+        return "cancelled"
+    if t.status == "done":
+        return "done"
+    if t.held:
+        return "held"
+    if t.status == "proposed":
+        return "blocked" if is_blocked(state, t) else "proposed"
+    return "active"
+
+
+def stage_view(state: State, t: Ticket, mode: str) -> dict:
+    """Derived stage view for display and continuity. A v2-compat project
+    sees its methodology stage (the stored stage IS the V2 view). A
+    declared project sees the generic state plus a stage derived from
+    recorded facts bound to the CURRENT revision: what the facts say has
+    actually been done for this work, never a stored assumption."""
+    ws = work_state(state, t)
+    if mode != "declared":
+        return {"state": ws, "stage": t.status}
+    stage = ws
+    if ws == "active":
+        stage = "implementing" if not t.commit else "submitted"
+        for f in state.facts.values():
+            if f.get("type") != "verdict" or f.get("decision") != "accept":
+                continue
+            b = f.get("bound") or {}
+            if b.get("commit") != (t.commit or "") or \
+                    b.get("contract_digest") != t.contract_digest:
+                continue          # stale-bound facts never move the view
+            if f.get("kind") == "review":
+                stage = "reviewed"
+            elif f.get("kind") == "approval":
+                stage = "approved"
+    return {"state": ws, "stage": stage}
 
 
 def effective_scope(t: Ticket) -> list[str]:
@@ -345,30 +471,50 @@ def _release(state: "State", t: "Ticket", *, restored: bool = False) -> None:
     if getattr(t, "cap_locks", None):
         budgets.release(state.budgets, t.cap_locks)
         t.cap_locks = {}
+    _drop_window_queue(state, t.id)
+    t.assess_since = ""   # #277: leaving an assignment leaves the pipeline
+
+
+def _drop_window_queue(state: "State", tid) -> None:
+    """#277: a ticket whose lease ended (released, failed, expired,
+    requeued, submitted) can no longer wait for a window: its durable
+    queue places die with the lease generation that requested them."""
+    for e in state.resource_ledger.values():
+        q = e.get("window_queue") or []
+        if q:
+            e["window_queue"] = [x for x in q
+                                 if str(x.get("ticket")) != str(tid)]
 
 
 def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
            deps, priority, priority_class, by: str, at: str,
-           profile=None) -> None:
+           profile=None, procedural=False) -> None:
     """Apply a contract amendment. Only a contract or dependency change
     invalidates bound verdicts and fences active work; a priority-only change
     is prospective and non-preemptive. A profile change is prospective too:
     it replaces the declared profile for future stages and clears any
-    escalation override, never fencing active work by itself."""
+    escalation override, never fencing active work by itself.
+
+    #269: a procedural amendment is one the controller verified leaves the
+    SUBSTANTIVE core (acceptance, scope, role, kind, gate definition,
+    resource requirements, deps) byte-identical - a clarification of
+    guidance only. It updates the contract text and revision without
+    invalidating verdicts, without fencing the active lease, and with the
+    digest-keyed qualification re-bound to the new digest."""
     old_digest = t.contract_digest
     old_deps = list(t.deps)
     # #210: resources and the device obligation are NOT in the digest
     # (identity stays question/acceptance/files/role), so an amendment
     # that only declares a device re-hashed to the same digest and
     # invalidated nothing: the ticket kept its lane-less lease and the
-    # operator's `--resource gpu0` was a silent no-op. A change in the
+    # operator's `--resource <lane>` was a silent no-op. A change in the
     # execution requirements fences and requeues exactly like a content
     # change - the next claim reserves the lane.
     old_res = sorted(str(r) for r in (t.contract.get("resources") or []))
     old_dev = bool(t.contract.get("requires_device"))
     old_eo = bool(t.contract.get("evidence_only"))
-    invalidate = digest != old_digest or (
-        deps is not None and list(deps) != old_deps)
+    invalidate = (digest != old_digest
+                  or (deps is not None and list(deps) != old_deps)) and not procedural
     t.contract = contract
     t.contract_digest = digest
     t.contract_rev = int(rev)
@@ -382,7 +528,18 @@ def _amend(state: "State", t: "Ticket", contract: dict, digest: str, rev: int,
         t.profile = str(profile)
         t.profile_active = ""
     t.contract_history.append({"rev": int(rev), "digest": digest, "at": at, "by": by})
-    req_exec = (
+    if procedural and digest != old_digest:
+        # #269: the qualification (and any maintainer override or recorded
+        # bypass) was written against the old digest but judges the same
+        # substance, so it re-binds instead of dying. Evidence integrity is
+        # untouched: verdicts bound to COMMITS (reviews, rejected-commit
+        # pointers) are verdict state, not qualification state, and a
+        # procedural amend never clears or re-binds them.
+        for attr in ("qualification", "qual_override", "qual_bypass"):
+            rec = getattr(t, attr, None)
+            if isinstance(rec, dict) and rec.get("digest") == old_digest:
+                rec["digest"] = digest
+    req_exec = not procedural and (
         sorted(str(r) for r in (contract.get("resources") or [])) != old_res
         or bool(contract.get("requires_device")) != old_dev
         # #242: the verification-only obligation is an execution requirement
@@ -448,6 +605,8 @@ def apply(state: State, ev: Event) -> State:
         if t.cap_locks:
             budgets.reserve(state.budgets, t.cap_locks, t.id)
         for name in p.get("drains", []) or []:
+            if (state.resource_ledger.get(name) or {}).get("drained"):
+                continue    # #276: never claim a drain already in force
             resources.mark_drained(state.resource_ledger, name,
                                    by=str(t.id), reason=p.get("drain_reason")
                                    or f"window {t.id}")
@@ -478,16 +637,34 @@ def apply(state: State, ev: Event) -> State:
         if t.status == "implementing" and t.lease_epoch == int(p["lease_epoch"]):
             t.checkpoints.append({"at": at, "worker": p["worker"], "note": p["note"]})
             t.updated_at = at
+            # Phase 5 checkpoint unification: the knowledge layer is the
+            # single authoritative recoverable work state. A V2
+            # ticket.checkpoint folds into it here, so recovery reads one
+            # place (context bundles) and there are no competing sources.
+            e = KnowledgeEntry(id=f"ckpt-{ev.seq:010d}", kind="checkpoint",
+                               title="checkpoint", body=str(p["note"]),
+                               scope=f"ticket:{ev.ticket}",
+                               session=str(p["worker"]),
+                               ticket=str(ev.ticket),
+                               lease_epoch=int(p["lease_epoch"]),
+                               asserted_by={"role": "implementer",
+                                            "id": str(p["worker"]),
+                                            "op_id": ev.op_id, "at": at})
+            e.created_at = e.updated_at = at
+            e.created_seq = e.updated_seq = ev.seq
+            state.knowledge[e.id] = e
     elif ev.type == "ticket.quarantine":
         t = state.tickets[str(ev.ticket)]
         t.quarantined = True
         t.held = True
         t.leased_to = None
+        _drop_window_queue(state, t.id)   # #277: fenced attempts cannot wait
         t.findings.append({"quarantine": p["reason"], "at": at})
         t.updated_at = at
     elif ev.type == "ticket.submit":
         t = state.tickets[str(ev.ticket)]
         t.status = "review_ready"
+        t.fail_chain = {}   # a productive attempt ends any #158 chain
         t.commit = p["commit"]
         t.evidence = p["evidence"]
         t.impl_worker = p["worker"]
@@ -496,6 +673,7 @@ def apply(state: State, ev: Event) -> State:
         t.model = t.provider = None
         t.resources = []
         _release(state, t)
+        t.assess_since = at   # #277: assessment pipeline entry
         t.updated_at = at
     elif ev.type == "ticket.scoped":
         t = state.tickets[str(ev.ticket)]
@@ -521,6 +699,12 @@ def apply(state: State, ev: Event) -> State:
                 str(d) for d in p["blocked_by"]
                 if str(d) and str(d) != t.id))
         t.scoped_digest = str(p["contract_digest"])   # display compat
+        # Declared-mode advisory settlement identity (approved plan):
+        # the exact qualify op that produced this verdict, per digest.
+        # Settlement matches this op id, never timestamps.
+        t.advisory_verdicts = {
+            **(t.advisory_verdicts or {}),
+            str(p["contract_digest"]): {"op_id": ev.op_id, "seq": ev.seq}}
         if p.get("guidance"):
             t.guidance = str(p["guidance"])
         t.scope_fail = {}
@@ -647,10 +831,12 @@ def apply(state: State, ev: Event) -> State:
         t.status = "done"
         t.merge_commit = p["merge_commit"]
         t.merge_evidence = None
+        t.assess_since = ""   # #277: pipeline exit
         t.updated_at = at
     elif ev.type == "ticket.merge_fail":
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
+        t.assess_since = ""   # #277: pipeline exit (rework)
         t.repairs += 1
         t.merge_evidence = p.get("evidence") or None
         t.merge_verification = {}
@@ -733,6 +919,7 @@ def apply(state: State, ev: Event) -> State:
         # freshly to the resolution commit.
         status = str(p.get("review_status") or "review_ready")
         t.status = status
+        t.assess_since = at   # #277: re-enters the assessment pipeline
         if status == "review_ready":
             t.review = {}          # the resolved tree earns a fresh verdict
         # approval_ready (mechanical carry): t.review stays as the accepted
@@ -787,7 +974,8 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         _amend(state, t, p["contract"], p["contract_digest"], int(p["contract_rev"]),
                p.get("deps"), p.get("priority"), p.get("priority_class"),
-               p.get("by", ""), at, p.get("profile"))
+               p.get("by", ""), at, p.get("profile"),
+               procedural=bool(p.get("procedural")))
     elif ev.type == "ticket.priority":
         t = state.tickets[str(ev.ticket)]
         t.priority = int(p["priority"])
@@ -803,11 +991,31 @@ def apply(state: State, ev: Event) -> State:
         t = state.tickets[str(ev.ticket)]
         t.status = "cancelled"
         t.leased_to = None
+        t.assess_since = ""
+        _drop_window_queue(state, t.id)   # #277
         t.updated_at = at
+    elif ev.type == "attempt.chain_clear":
+        # maintainer re-arm: retry the unchanged contract (#158 "attempts
+        # clear"). The chain restarts at the next failure.
+        t = state.tickets[str(ev.ticket)]
+        t.fail_chain = {}
+        # Declared-mode advisory retry authorization (approved plan):
+        # positive, durable, per current full digest as of this fold.
+        t.advisory_retries = {**(t.advisory_retries or {}),
+                              t.contract_digest: ev.seq}
     elif ev.type == "attempt.fail":
         t = state.tickets[str(ev.ticket)]
         t.status = "proposed"
         t.repairs += 1
+        # #158/#169: chain every attempt failure per contract digest,
+        # derived from the journal itself. A productive submission or a
+        # maintainer clear resets the chain; an amendment changes the digest
+        # and the next bump restarts at 1.
+        prev = t.fail_chain or {}
+        count = (int(prev.get("count") or 0) + 1
+                 if prev.get("digest") == t.contract_digest else 1)
+        t.fail_chain = {"count": count, "digest": t.contract_digest,
+                        "reason": str(p.get("reason", ""))[:400], "at": at}
         # #169: this counter also bounds attempts (max_attempts law), so
         # infrastructure losses must increment it. What must NOT follow is
         # the rework narrative in the implementer prompt: the prompt now
@@ -849,6 +1057,17 @@ def apply(state: State, ev: Event) -> State:
             "role": p["role"], "model": p.get("model"), "provider": p.get("provider"),
             "resources": list(p.get("resources", [])), "ticket": str(ev.ticket),
             "kind": p["kind"], "restore": dict(p.get("resource_restore", {}))}
+        # Declared-mode advisory accounting (approved plan): a scope
+        # launch consumes the automatic attempt for the ticket's digest
+        # as of this fold. Attribution by fold-time digest means a
+        # claim/amend racing the reservation can never debit the
+        # candidate digest the scheduler selected.
+        if p.get("kind") == "scope":
+            _wt = state.tickets.get(str(ev.ticket))
+            if _wt is not None:
+                _wt.advisory_launches = {
+                    **(_wt.advisory_launches or {}),
+                    _wt.contract_digest: ev.seq}
         resources.reserve(state.resource_ledger, p.get("resources", []),
                           p["session"], str(ev.ticket))
     elif ev.type == "worker.end":
@@ -881,6 +1100,7 @@ def apply(state: State, ev: Event) -> State:
             resources.undrain(state.resource_ledger, name, by=str(t.id))
         _release(state, t, restored=True)
         t.resources = []
+        t.assess_since = at   # #277: assessment pipeline entry
         t.updated_at = at
     elif ev.type == "ticket.window_fail":
         t = state.tickets[str(ev.ticket)]
@@ -908,6 +1128,7 @@ def apply(state: State, ev: Event) -> State:
         else:
             _release(state, t, restored=False)
         t.resources = []
+        t.assess_since = at   # #277: assessment pipeline entry
         t.updated_at = at
     elif ev.type == "ticket.scope_grant":
         t = state.tickets[str(ev.ticket)]
@@ -989,6 +1210,28 @@ def apply(state: State, ev: Event) -> State:
         e["sup"] = None
         e["deadline"] = ""
         e["verify"] = False
+        # #289: verified restoration is the endpoint for any window
+        # records still listed (holders removed by window_fail/_release
+        # or by this free): retire the RECORDS so a queued ticket
+        # cannot acquire under an orphan and the orphaned ticket is
+        # not locked out of reopening by its own stale entry.
+        # #290: their marked drains are NOT lifted here. Pre-RC17
+        # journals emitted later window.open events with drains
+        # omitted precisely because these providers were still drained
+        # in live state; lifting at free would make RC17+ replay drop
+        # drain protection for a still-active window. Drains stay
+        # drained and listed (fail-closed) until the owner's
+        # reopen+close moves them through the normal deferred lift,
+        # a maintainer resumes the drain target, or replay
+        # reconstruction below re-marks them for an active window.
+        if e.get("windows"):
+            e["windows"] = {}
+        # #276: this is the verified-restoration endpoint; lift the drains
+        # a closed execution window deferred until the lane is provably clean.
+        for dname in list(e.get("drain_lift") or []):
+            if (state.resource_ledger.get(dname) or {}).get("drain_auto"):
+                resources.undrain(state.resource_ledger, dname, by=None)
+        e["drain_lift"] = []
         if p.get("resume"):
             e["drained"] = False
             e["drain_by"] = ""
@@ -1006,6 +1249,11 @@ def apply(state: State, ev: Event) -> State:
         e["sup"] = p["session"]
         e["deadline"] = p["deadline"]
         e["verify"] = True
+        # #279: a recovery attempt is a new round (#210), exactly like
+        # acquire/restore. Without the bump the reconciler's quarantine
+        # op id (scoped by gen) deduped the second failed round against
+        # the first and the resource wedged in draining forever.
+        e["gen"] = int(e.get("gen", 0)) + 1
     elif ev.type == "resource.verify":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["phase"] = resources.DRAINING
@@ -1013,6 +1261,97 @@ def apply(state: State, ev: Event) -> State:
         e["deadline"] = p["deadline"]
         e["reason"] = ""
         e["verify"] = True
+        e["gen"] = int(e.get("gen", 0)) + 1   # #279, see resource.recover
+    elif ev.type == "window.open":
+        # #267/#268: execution-scoped acquisition. The reservation reuses the
+        # ordinary holder machinery (capacity, fencing, hooks all apply); the
+        # windows map additionally binds the hold to one lease generation so
+        # a stale attempt can be identified and fenced.
+        for name in p["closure"]:
+            resources.entry(state.resource_ledger, name)
+        resources.reserve(state.resource_ledger, p["closure"],
+                          p["session"], p["ticket"])
+        e = resources.entry(state.resource_ledger, p["resource"])
+        # #276: suspend the lane's declared drain targets in the same event,
+        # exactly as a claim-time window does. Only drains that are not
+        # already in force are marked and recorded on the lane, so a
+        # pre-existing manual drain is never claimed or lifted by this
+        # window; the lane keeps the list until its last window releases.
+        marked: list[str] = []
+        for dname in p.get("drains") or []:
+            en = resources.entry(state.resource_ledger, str(dname))
+            if en.get("drained"):
+                continue
+            resources.mark_drained(state.resource_ledger, str(dname),
+                                   by=str(p["ticket"]),
+                                   reason=f"window {p['ticket']} on {p['resource']}")
+            marked.append(str(dname))
+        if marked:
+            cur = list(e.get("window_drains") or [])
+            for dname in marked:
+                if dname not in cur:
+                    cur.append(dname)
+            e["window_drains"] = cur
+        # #289: a resumed orphan record (same ticket, holder removed)
+        # is replaced, never duplicated under a second session key.
+        for s2 in [s for s, w in e["windows"].items()
+                   if str(w.get("ticket")) == str(p["ticket"])
+                   and s != p["session"]]:
+            e["windows"].pop(s2, None)
+        e["windows"][p["session"]] = {"ticket": str(p["ticket"]),
+                                      "epoch": int(p["lease_epoch"]),
+                                      "at": at, "closure": list(p["closure"])}
+        # #277: opening consumes the opener's durable queue place (the
+        # controller only admits the queue head; replay stays exact).
+        e["window_queue"] = [q for q in (e.get("window_queue") or [])
+                             if q.get("session") != p["session"]]
+    elif ev.type == "window.enqueue":
+        # #277: durable FIFO waiter place, bound to one lease generation.
+        e = resources.entry(state.resource_ledger, p["resource"])
+        q = list(e.get("window_queue") or [])
+        if not any(x.get("session") == p["session"] for x in q):
+            q.append({"ticket": str(p["ticket"]), "session": p["session"],
+                      "epoch": int(p["lease_epoch"]), "at": at})
+        e["window_queue"] = q
+    elif ev.type == "window.dequeue":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e["window_queue"] = [q for q in (e.get("window_queue") or [])
+                             if q.get("session") != p["session"]]
+    elif ev.type == "window.close":
+        e = resources.entry(state.resource_ledger, p["resource"])
+        e.get("windows", {}).pop(p["session"], None)
+        # #277: the fairness gate measures the provider-recovery gap from
+        # the last close on this lane.
+        e["window_closed_at"] = at
+        for name in p.get("closure", [p["resource"]]):
+            en = resources.entry(state.resource_ledger, name)
+            en["holders"].pop(p["session"], None)
+            if not en["holders"] and en["phase"] != resources.QUARANTINED:
+                if p.get("restore"):
+                    en["phase"] = resources.DRAINING
+                    en["sup"] = None
+                    en["deadline"] = ""
+                else:
+                    en["phase"] = resources.FREE
+                    en["sup"] = None
+                    en["deadline"] = ""
+        # #276: a lane's window drains belong to its last closing window.
+        # Lift them immediately when the lane needs no restoration; when it
+        # does, keep them fenced and lift only at verified resource.free
+        # (never on ledger close alone).
+        if not e.get("windows"):
+            pending = list(e.get("window_drains") or [])
+            if pending:
+                e["window_drains"] = []
+                if p.get("restore"):
+                    e["drain_lift"] = sorted(
+                        set(list(e.get("drain_lift") or []) + pending))
+                else:
+                    for dname in pending:
+                        if (state.resource_ledger.get(dname) or {}).get(
+                                "drain_auto"):
+                            resources.undrain(state.resource_ledger, dname,
+                                              by=None)
     elif ev.type == "resource.drain":
         e = resources.entry(state.resource_ledger, p["resource"])
         e["drained"] = True
@@ -1020,6 +1359,12 @@ def apply(state: State, ev: Event) -> State:
             e["drain_by"] = p["by"]
             e["drain_auto"] = bool(p.get("auto"))
             e["drain_reason"] = p.get("reason", "")
+        else:
+            # manual maintainer drain: own it explicitly so an automatic
+            # window drain can never mistake or lift it (#276)
+            e["drain_by"] = ""
+            e["drain_auto"] = False
+            e["drain_reason"] = str(p.get("reason", "") or "")
     elif ev.type == "resource.resume":
         e = resources.entry(state.resource_ledger, p["resource"])
         # Clearing admission suspension is safe; clearing an unsafe phase is
@@ -1080,6 +1425,116 @@ def apply(state: State, ev: Event) -> State:
                    m.get("priority_class"), m.get("by", ""), at, m.get("profile"))
     elif ev.type == "plan.trigger":
         state.plan_sig = p["sig"]
+    elif ev.type == "knowledge.add":
+        fields_ = {k: v for k, v in p["entry"].items()
+                   if k in {f.name for f in fields(KnowledgeEntry)}}
+        e = KnowledgeEntry(**fields_)
+        e.created_at = e.created_at or at
+        e.updated_at = e.updated_at or at
+        e.created_seq = ev.seq
+        e.updated_seq = ev.seq
+        state.knowledge[e.id] = e
+    elif ev.type == "knowledge.validate":
+        e = state.knowledge[str(p["entry_id"])]
+        e.standing = str(p["standing"])
+        e.validated_by.append({"standing": str(p["standing"]),
+                               "by": str(p.get("by", "")), "at": at,
+                               "evidence": str(p.get("evidence", ""))})
+        e.updated_at, e.updated_seq = at, ev.seq
+    elif ev.type == "knowledge.dispute":
+        e = state.knowledge[str(p["entry_id"])]
+        e.standing = "disputed"
+        e.disputes.append({"by": str(p.get("by", "")),
+                           "reason": str(p.get("reason", "")), "at": at,
+                           "evidence": str(p.get("evidence", ""))})
+        e.updated_at, e.updated_seq = at, ev.seq
+    elif ev.type == "knowledge.withdraw":
+        e = state.knowledge[str(p["entry_id"])]
+        e.lifecycle = "withdrawn"
+        e.updated_at, e.updated_seq = at, ev.seq
+        # a retracted correction re-activates the entry it superseded: the
+        # chain stays linear per entry (knowledge-model §7.1), so an entry
+        # with no remaining active superseder is current again
+        for other in state.knowledge.values():
+            if other.lifecycle != "superseded":
+                continue
+            if not any(x.lifecycle == "active" and any(
+                    l.get("type") == "supersedes" and l.get("target") == other.id
+                    for l in x.links)
+                    for x in state.knowledge.values()):
+                other.lifecycle = "active"
+                other.updated_at, other.updated_seq = at, ev.seq
+    elif ev.type == "knowledge.supersede":
+        old = state.knowledge[str(p["old_id"])]
+        new = state.knowledge[str(p["new_id"])]
+        old.lifecycle = "superseded"
+        old.updated_at, old.updated_seq = at, ev.seq
+        new.links.append({"type": "supersedes", "target": old.id})
+        new.updated_at, new.updated_seq = at, ev.seq
+    elif ev.type == "knowledge.link":
+        e = state.knowledge[str(p["entry_id"])]
+        e.links.append({"type": str(p["link_type"]), "target": str(p["target"])})
+        e.updated_at, e.updated_seq = at, ev.seq
+    elif ev.type == "note.add":
+        e = KnowledgeEntry(id=str(p["id"]), kind="session_note",
+                           title="session note", body=str(p["text"]),
+                           scope=(f"ticket:{p['ticket']}" if p.get("ticket")
+                                  else f"session:{p['session']}"),
+                           session=str(p["session"]),
+                           ticket=str(p.get("ticket", "")),
+                           lease_epoch=int(p.get("lease_epoch") or 0),
+                           asserted_by={"role": ev.actor.get("role", ""),
+                                        "id": str(ev.actor.get("id", "")),
+                                        "op_id": ev.op_id, "at": at})
+        e.created_at = e.updated_at = at
+        e.created_seq = e.updated_seq = ev.seq
+        state.knowledge[e.id] = e
+    elif ev.type == "checkpoint.record":
+        e = KnowledgeEntry(id=str(p["id"]), kind="checkpoint",
+                           title="checkpoint", body=str(p["wip"]),
+                           scope=(f"ticket:{p['ticket']}" if p.get("ticket")
+                                  else f"session:{p['session']}"),
+                           session=str(p["session"]),
+                           ticket=str(p.get("ticket", "")),
+                           lease_epoch=int(p.get("lease_epoch") or 0),
+                           sha=str(p.get("sha", "")),
+                           artifacts=list(p.get("artifacts") or []),
+                           asserted_by={"role": ev.actor.get("role", ""),
+                                        "id": str(ev.actor.get("id", "")),
+                                        "op_id": ev.op_id, "at": at})
+        e.created_at = e.updated_at = at
+        e.created_seq = e.updated_seq = ev.seq
+        state.knowledge[e.id] = e
+    elif ev.type == "checkpoint.verify":
+        e = state.knowledge[str(p["checkpoint_id"])]
+        e.verified = {"ok": bool(p["ok"]), "reason": str(p.get("reason", "")),
+                      "by": str(p.get("by", "")), "at": at}
+        e.updated_at, e.updated_seq = at, ev.seq
+    elif ev.type == "policy.apply":
+        state.policy_rev = int(p["new_rev"])
+    elif ev.type == "policy.revoke":
+        state.revocations.append({"scope": str(p["scope"]),
+                                  "reason": str(p["reason"]),
+                                  "by": str(p.get("by", "")), "at": at,
+                                  "seq": ev.seq,
+                                  "rev": int(p.get("rev") or state.policy_rev)})
+    elif ev.type == "work.complete":
+        t = state.tickets[str(ev.ticket)]
+        t.status = "done"
+        t.assess_since = ""
+        t.updated_at, t.updated_seq = at, ev.seq
+    elif ev.type in ("verdict.fact", "integration.fact", "scope_check.fact",
+                     "attestation.fact", "check.fact", "target.fact",
+                     "override.record"):
+        short = {"verdict.fact": "verdict", "integration.fact": "integration",
+                 "scope_check.fact": "scope_check", "target.fact": "target",
+                 "attestation.fact": "attestation", "check.fact": "check",
+                 "override.record": "override"}[ev.type]
+        fid = f"{short}-{ev.seq:010d}"
+        fact = {"type": short, "ticket": str(ev.ticket or ""), "at": at,
+                "seq": ev.seq}
+        fact.update(p)
+        state.facts[fid] = fact
     else:  # events.from_dict already rejects unknown types; belt and braces
         raise ValueError(f"reducer: unhandled event type {ev.type}")
     state.op_results[ev.op_id] = ev.result

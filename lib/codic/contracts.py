@@ -39,6 +39,37 @@ def digest(contract: dict) -> str:
     return sha256_bytes(canonical(contract).encode())
 
 
+# #269: the substantive core - everything the qualification judges (the
+# digest projection minus the question text) plus the execution
+# requirements. A procedural amendment (evidence pointers, timing
+# discipline: guidance that changes no obligation) must leave this
+# projection byte-identical; anything touching acceptance, scope, role,
+# kind, gate definition, or resources is substantive and takes the
+# invalidation path. Normalizations (missing == empty/false) keep old
+# journals and freshly built contracts comparable.
+def core_canonical(contract: dict) -> str:
+    proj: dict = {}
+    for k in ("acceptance", "files", "role"):
+        v = contract.get(k)
+        proj[k] = sorted(v) if isinstance(v, list) else v
+    proj["resources"] = sorted(str(x) for x in (contract.get("resources") or []))
+    proj["requires_device"] = bool(contract.get("requires_device"))
+    proj["evidence_only"] = bool(contract.get("evidence_only"))
+    proj["kind"] = str(contract.get("kind") or "")
+    proj["workload"] = str(contract.get("workload") or "")
+    proj["workload_timeout"] = int(contract.get("workload_timeout") or 0)
+    if str(contract.get("kind", "")) == "acceptance":
+        for k in GATE_KEYS:
+            v = contract.get(k)
+            proj[k] = (list(v) if k == "commands" and isinstance(v, list)
+                       else (sorted(v) if isinstance(v, list) else v))
+    return json.dumps(proj, sort_keys=True, separators=(",", ":"))
+
+
+def core_digest(contract: dict) -> str:
+    return sha256_bytes(core_canonical(contract).encode())
+
+
 def store(root_contracts: Path, ticket_id: str, contract: dict) -> str:
     """Persist the contract body; return its digest.
 

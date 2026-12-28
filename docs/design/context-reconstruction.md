@@ -1,6 +1,6 @@
 # Design: context reconstruction and budget specification (Phase 1)
 
-Status: design deliverable for architectural review. No implementation.
+Status: design deliverable, implemented on `phase5-policy-lifecycle` (validation green; see `docs/validation/PRE-CUTOVER-ACCEPTANCE.md`).
 Depends on: `knowledge-model.md`, `policy-authority.md`.
 
 ## 1. Purpose
@@ -68,6 +68,13 @@ never the wall clock, matching reducer determinism.
 - Default budgets per view come from project policy (`[context]` section);
   `--budget N` overrides per call.
 - Items are emitted in class priority order until the budget is exhausted.
+- The budgets size model context, not the launch mechanism. A single OS argv
+  string caps at 128 KiB (Linux `MAX_ARG_STRLEN`), and budgets are token
+  estimates with no relation to it. The launch paths therefore never pass an
+  oversized prompt as one argv string: past a 96 KiB headroom the prompt rides
+  a file the agent reads and the command line carries only a pointer (the
+  headless worker path since #229, the pane path since #271). Budgets do not
+  need to stay under the argv limit.
 
 ## 6. Incomplete-context contract
 

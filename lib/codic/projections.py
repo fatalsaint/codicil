@@ -82,6 +82,32 @@ def render(f: Codic, state: model.State, capacity: Capacity | None = None) -> No
         if p.name not in live:
             p.unlink()
     atomic_write(f.board_path, _board(state, cap, memo))
+    atomic_write(f.knowledge_path, _knowledge(state))
+
+
+KNOWLEDGE_HEADER = """# Codicil knowledge (generated; do not edit)
+
+Active curated entries. Superseded, withdrawn, and refuted history lives in
+the journal: `codic knowledge history <id>`.
+"""
+
+
+def _knowledge(state: model.State) -> str:
+    from . import knowledge as knowledge_mod
+    out = [KNOWLEDGE_HEADER, f"seq: {state.seq}", ""]
+    active = [e for e in state.knowledge.values() if e.lifecycle == "active"]
+    if not active:
+        out.append("(no knowledge entries)")
+        return "\n".join(out) + "\n"
+    by_scope: dict = {}
+    for e in active:
+        by_scope.setdefault(e.scope, []).append(e)
+    for scope in sorted(by_scope):
+        out.append(f"## {scope}")
+        for e in knowledge_mod.order_desc(by_scope[scope]):
+            out.append(f"- {e.id} [{e.kind}/{e.standing}] {e.title}")
+        out.append("")
+    return "\n".join(out)
 
 
 def _board(state: model.State, cap: Capacity, memo: dict[str, int]) -> str:

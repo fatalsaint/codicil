@@ -19,20 +19,21 @@ lease was expired or requeued presents an old epoch and is refused.
 """
 from __future__ import annotations
 
+import copy
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import capacity as capacity_mod
-from . import budgets, contracts, costing, eligibility, laws, model, planning, policy as policy_mod, projections
+from . import (budgets, contracts, eligibility, knowledge, laws, model, preconditions,
+               planning, policy as policy_mod, projections)
 from . import resources as res_mod
-from . import attloop
 from . import evidence as evstore
 from . import objectives as obj_mod
-from .capacity import usage_from
 from .events import make
 from .fs import now_utc, single_writer
-from .journal import Journal
+from .journal import Journal, JournalError
 from .paths import Codic
 
 UTC = "%Y-%m-%dT%H:%M:%SZ"
@@ -73,10 +74,159 @@ class Controller:
                 "lease_ttl_secs") or 3600)
         self.lease_ttl = lease_ttl_secs
         self.policy = policy_mod.Policy.load(f.policy_path)
+        # Monetary admission is Fleet policy (codic_fleet.spend), not Core.
+        # Fleet installs a hook; a Core-only controller leaves it None and
+        # claims carry no monetary reservations (declared-mode behavior).
+        self.spend_admission = None
+        # Execution admission (model selection, provider resolution, resource
+        # and concurrency admission, family, window drains) is Fleet policy
+        # (codic_fleet.exec_admission), not Core. Fleet installs a hook; a
+        # Core-only controller leaves it None and claims with the caller's
+        # model and resources and no capacity admission (declared mode).
+        self.exec_admission = None
+        # Slot admission for non-claim workers (reviewer/approver profile
+        # eligibility, concurrency, provider attribution) is Fleet policy.
+        self.slot_admission = None
+        # Stage policy for verdict/approve (execution-profile eligibility and
+        # model-family independence) is Fleet policy; Core keeps only the
+        # identity self-certification refusals (an authority rule).
+        self.stage_policy = None
+        # The model->family map is Fleet policy (capacity.toml [models]).
+        # Without a resolver Core records only the family a caller states.
+        self.family_of = None
+        # Incremental replay cache: RAW reducer state (never
+        # reconstruction-modified, never exposed) plus the journal
+        # fingerprint it was built from. state() returns deep copies
+        # with reconstruction projected on the copy; _transact always
+        # replays fully under the lock and invalidates on commit.
+        self._inc_state = None
+        self._inc_seq = 0
+        self._inc_fp = None
 
     # -- read-only ---------------------------------------------------------
     def state(self) -> model.State:
-        return model.replay(self.journal.read())
+        return self._replay_state()
+
+    def _journal_fingerprint(self):
+        """Identity hint of the current journal view: event-file
+        count, max seq, total bytes, directory mtime (names + stat
+        only, no content reads). Detects appends, removals, gaps
+        below the head, and size-changing edits; same-size in-place
+        tampering is invisible to reads and is caught by the
+        mutation-time full validation in _transact."""
+        d = self.f.events_dir
+        try:
+            dir_mtime = d.stat().st_mtime_ns
+            count = 0
+            max_seq = 0
+            total = 0
+            for p in os.scandir(d):
+                if not p.name.endswith(".json"):
+                    continue
+                stem = p.name[:-5]
+                if not stem.isdigit():
+                    continue
+                count += 1
+                if int(stem) > max_seq:
+                    max_seq = int(stem)
+                total += p.stat().st_size
+        except OSError:
+            return None
+        return (count, max_seq, total, dir_mtime)
+
+    def _invalidate_incremental(self) -> None:
+        self._inc_state = None
+        self._inc_seq = 0
+        self._inc_fp = None
+
+    def _replay_state(self) -> model.State:
+        fp = self._journal_fingerprint()
+        if fp is not None and fp == self._inc_fp \
+                and self._inc_state is not None:
+            st = copy.deepcopy(self._inc_state)
+            self._reconstruct_window_drains(st)
+            return st
+        if self._inc_state is not None and fp is not None \
+                and self._inc_fp is not None \
+                and fp[0] >= self._inc_fp[0] and fp[1] >= self._inc_seq \
+                and fp[2] >= self._inc_fp[2]:
+            # Append-only growth (count/max/total never shrink vs the
+            # cached fingerprint): suffix advance is sound. Anything
+            # else (truncation, deletion, replacement) falls through to
+            # full validated replay, which fails closed on gaps/corruption.
+            try:
+                new_events = self.journal.read_since(self._inc_seq)
+            except JournalError:
+                new_events = None
+            if new_events is not None and (
+                    not new_events
+                    or new_events[0].seq == self._inc_seq + 1):
+                cand = copy.deepcopy(self._inc_state)
+                for ev in new_events:
+                    model.apply(cand, ev)
+                self._inc_state = cand
+                self._inc_seq = cand.seq
+                # Stable-identity install: only key the cache by the
+                # fingerprint if it is still current after the read;
+                # an append racing construction leaves fp unset so the
+                # next call advances again instead of serving stale.
+                self._inc_fp = fp if fp == self._journal_fingerprint() \
+                    else None
+                st = copy.deepcopy(cand)
+                self._reconstruct_window_drains(st)
+                return st
+        # Cold / fallback: full validated replay (fail-closed on
+        # gaps/corruption exactly as before).
+        st = model.replay(self.journal.read())
+        self._inc_state = st
+        self._inc_seq = st.seq
+        self._inc_fp = fp if fp is not None and fp == \
+            self._journal_fingerprint() else None
+        out = copy.deepcopy(st)
+        self._reconstruct_window_drains(out)
+        return out
+
+    def _reconstruct_window_drains(self, state: model.State) -> None:
+        """#290: re-mark automatic drains for still-open windows.
+
+        A window.open emitted while its declared providers were
+        already drained records no `drains` payload (controller lists
+        only newly marked ones), so replaying such a journal after
+        the providers were lifted (by the pre-RC17 orphan path) would
+        leave the active window unprotected. Recompute from declared
+        capacity exactly as window_open does at open time: for lane
+        closure resources, drains not in the closure and not already
+        drained are marked auto by the window's ticket and listed in
+        the lane's window_drains. Idempotent per replay; manual
+        drains are never claimed."""
+        for lane, e in list(state.resource_ledger.items()):
+            wins = e.get("windows") or {}
+            if not wins:
+                continue
+            closure = self.capacity.resource_closure([lane])
+            declared: list[str] = []
+            for r in closure:
+                for d in self.capacity.resource_drains(r):
+                    if d not in closure and d not in declared:
+                        declared.append(d)
+            if not declared:
+                continue
+            ticket = str(next(iter(wins.values())).get("ticket") or "")
+            cur = list(e.get("window_drains") or [])
+            changed = False
+            for d in declared:
+                en = res_mod.entry(state.resource_ledger, d)
+                if en.get("drained"):
+                    continue
+                res_mod.mark_drained(
+                    state.resource_ledger, d, by=ticket,
+                    reason=f"window {ticket} on {lane} "
+                           f"(replay reconstruction, #290)")
+                if d not in cur:
+                    cur.append(d)
+                    changed = True
+            if changed:
+                e["window_drains"] = cur
 
     def reload_config(self) -> None:
         """Re-read capacity.toml and policy.toml from disk (live config).
@@ -89,6 +239,9 @@ class Controller:
         cap = capacity_mod.Capacity.load(self.f.capacity_path)
         pol = policy_mod.Policy.load(self.f.policy_path)
         self.capacity, self.policy = cap, pol
+        # Reconstruction depends on capacity: drop the incremental
+        # cache so the next read replays under the new config.
+        self._invalidate_incremental()
 
     def _priority(self, value) -> tuple[int, str]:
         """Resolve a priority class/integer before the transaction; an unknown
@@ -129,7 +282,10 @@ class Controller:
         if not op_id:
             raise Rejection("every mutation needs an op_id (intent identity)")
         with single_writer(self.f.writer_lock):
+            # Mutation-time authority: always a full validated replay
+            # under the lock, never the incremental read cache.
             state = model.replay(self.journal.read())
+            self._reconstruct_window_drains(state)
             if op_id in state.op_results:
                 return Outcome(state.op_results[op_id], True, None)
             payload, result = build(state)
@@ -139,6 +295,10 @@ class Controller:
             self.journal.append(ev)
             model.apply(state, ev)
             projections.render(self.f, state, capacity=self.capacity)
+            # Never publish this working state (reconstructed before
+            # apply) as the read cache; invalidate so the next read
+            # rebuilds from the committed journal fold.
+            self._invalidate_incremental()
             return Outcome(result, False, ev.seq)
 
     # -- planning ----------------------------------------------------------
@@ -233,6 +393,15 @@ class Controller:
                 raise Rejection(f"ticket {tid} blocked on {', '.join(map(str, missing))}")
             if t.status != "proposed":
                 raise Rejection(f"ticket {tid} is {t.status}, not claimable")
+            declared = self.policy.precond_mode == "declared"
+            if declared:
+                # Declared mode: the evaluator is the only methodology gate.
+                ok, refusals = preconditions.evaluate(
+                    state, t, "claim", self.policy.precond_rules)
+                if not ok:
+                    raise Rejection(
+                        f"ticket {tid} cannot claim (policy rev "
+                        f"{state.policy_rev}): " + "; ".join(refusals))
             # #259: atomic, deterministic claim-time scope arbitration.
             # DECLARED scope (this ticket's contract files) is not yet a
             # reservation - it becomes one here, at claim. But a scope
@@ -247,7 +416,7 @@ class Controller:
             # automatically when the holder completes (qual_requalify).
             conflict = planning.reservation_conflict(
                 state, model.effective_scope(t), exclude=tid, active_only=True)
-            if conflict:
+            if conflict and not declared:
                 oid, pairs = conflict
                 detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])
                 raise Rejection(
@@ -261,7 +430,7 @@ class Controller:
             # disabled the requirement. The runner additionally checks
             # source-revision freshness before dispatch.
             if self.capacity.qualification_enforced and \
-                    not planning.skips_qualification(t):
+                    not planning.skips_qualification(t) and not declared:
                 # gate-m0-1 (#240, issue #239): mechanical gate kinds are
                 # exempt everywhere else - ticket_qualify REFUSES to qualify
                 # them ("mechanical, not qualified"), ticket_scope refuses
@@ -286,154 +455,43 @@ class Controller:
             kind = str(t.contract.get("kind", ""))
             is_acceptance = kind == "acceptance"
             is_window = kind in ("validation", "acceptance")
-            provider = None
-            explicit = list(resources or [])
-            ticket_res = [str(r) for r in (t.contract.get("resources", []) or [])]
-            if explicit:
-                # A manual claim names its exact resources (low-level protocol).
-                res = explicit + [r for r in ticket_res if r not in explicit]
+            # Execution admission — model selection, provider resolution,
+            # resource-closure admission, concurrency admission, family
+            # attribution and window drain resolution — is Fleet policy:
+            # codic_fleet.exec_admission installs it as `exec_admission`.
+            # Core carries no model, provider, family or quota semantics; a
+            # Core-only controller (no hook) claims with the caller's model
+            # and resources and performs no capacity admission (the
+            # declared-mode behavior).
+            if self.exec_admission is not None:
+                adm = self.exec_admission(state, t, model_id, resources,
+                                          is_window, is_acceptance) or {}
+                sel_model = adm.get("model")
+                provider = adm.get("provider")
+                res = list(adm.get("resources", []))
+                family = str(adm.get("family", ""))
+                drains = [str(d) for d in adm.get("drains", [])]
+                charge_role = str(adm.get("charge_role", t.role))
+                resource_restore = dict(adm.get("resource_restore", {}))
             else:
-                # Normal scheduling: role defaults plus the ticket's additions.
-                res = list(self.capacity.role_resources(t.role))
-                for r in ticket_res:
-                    if r not in res:
-                        res.append(r)
-            if bool(t.contract.get("requires_device")):
-                # #210: the contract-level device obligation resolves to
-                # the fleet's configured lane, so the exclusive resource
-                # serializes the attempt, the hooks wrap it and the ledger
-                # tells the truth while a pane holds the device.
-                dev = self.capacity.device_resource
-                if dev and dev not in res:
-                    res.append(dev)
-            sel_model = model_id
-            usage = usage_from(state) if self.capacity.enabled else None
-            if self.capacity.enabled and (not is_window or is_acceptance):
-                # The ticket's execution profile bounds eligibility: an
-                # explicitly named model outside the profile is refused, and
-                # selection prefers within the profile and never reaches a
-                # model outside it. If no profile-eligible model is usable
-                # the claim holds; work waits rather than silently
-                # downgrading to an incapable model.
-                restricted = eligibility.profile_models(self.capacity, t, t.role)
-                prof_name = model.effective_profile(
-                    t, self.capacity.profile_default)
-                if sel_model is None:
-                    sel_model = self.capacity.select_model(
-                        t.role, usage, ledger=state.resource_ledger,
-                        restrict=restricted)
-                    if sel_model is None:
-                        if restricted is not None:
-                            raise Rejection(
-                                f"no eligible model with capacity for role "
-                                f"{t.role!r} under execution profile "
-                                f"{prof_name!r} (profile allows "
-                                f"{restricted or 'nothing'}; limits, provider "
-                                f"or spend refuse the rest)")
-                        raise Rejection(f"no eligible model with capacity for role "
-                                        f"{t.role!r} (limits, provider or spend)")
-                elif restricted is not None and sel_model not in restricted:
-                    raise Rejection(
-                        f"model {sel_model!r} is not eligible for ticket {tid} "
-                        f"under execution profile {prof_name!r} (eligible: "
-                        f"{restricted or 'none'}); refusing rather than "
-                        f"silently switching capability class")
-                provider = self.capacity.provider_of(sel_model)
-                # A model's provider may depend on a managed service; hold it
-                # for the worker's lifetime so a window can drain it.
-                for r in self.capacity.model_resources(sel_model):
-                    if r not in res:
-                        res.append(r)
-            if res:
-                # reserve the resource dependency closure atomically with the
-                # lease; a resource that is drained, fenced or full refuses.
-                res = self.capacity.resource_closure(res)
-                ok, why = res_mod.admit(self.capacity, state.resource_ledger, res)
-                if not ok:
-                    raise Rejection(f"resource: {why}")
-            if self.capacity.enabled and (not is_window or is_acceptance):
-                # #173: concurrency is charged by the stage being executed
-                # (a claim is always the implement stage), while eligibility
-                # above stays keyed on the ticket's role.
-                ok, why = self.capacity.admit(capacity_mod.stage_charge(t.role),
-                                              sel_model, res, usage)
-                if not ok:
-                    raise Rejection(f"capacity: {why}")
-            # authority laws are enforced mechanically, separate from policy:
-            # a spending_class authority law caps which cost classes may run.
-            if sel_model:
-                auth = laws.authority_spend_classes(laws.load(self.f.laws_dir))
-                cost = self.capacity.model_cost(sel_model)
-                if auth is not None and cost != "free" and cost not in auth:
-                    raise Rejection(f"authority law: cost class {cost!r} not permitted "
-                                    f"(allowed {sorted(auth)})")
-            # monetary authority + budget, separate from concurrency and quota:
-            # a metered model needs standing spend authority and budget headroom.
-            if self.capacity.enabled and sel_model and self.capacity.is_metered(sel_model):
-                ok, why = self.policy.authorize_spend(self.capacity.model_cost(sel_model))
-                if not ok:
-                    raise Rejection(f"authority: {why}")
-                ok, why = self.policy.budget_allows(True, self._metered_claims(state))
-                if not ok:
-                    raise Rejection(f"budget: {why}")
-            # spend caps: bounded monetary/token ceilings. A metered claim
-            # matches the caps scoped to its ticket/profile/model; the claim
-            # reserves its estimated cost against the window instance and is
-            # refused when the cap is exhausted or the estimate exceeds the
-            # remaining budget. Unknown/unreadable cost fails closed unless
-            # the cap explicitly allows it. A cap never authorizes a model
-            # for a ticket it does not name.
-            if self.capacity.enabled and sel_model and self.capacity.is_metered(sel_model):
-                prof = model.effective_profile(t, self.capacity.profile_default)
-                matching = self.policy.caps_for(ticket=str(tid), profile=prof,
-                                                model=sel_model)
-                if self.policy.require_cap and not matching:
-                    raise Rejection(
-                        f"budget: metered model {sel_model!r} needs an open spend "
-                        f"cap; no [budget.caps.*] matches ticket {tid} "
-                        f"profile {prof!r} (default-deny)")
-                est = float(self.capacity.models.get(sel_model, {}).get("est_usd", 0) or 0)
-                today = now_utc()[:10]
-                for cname, cc in sorted(matching.items()):
-                    ckey = budgets.instance_key(cname, cc["window"], str(tid),
-                                                t.lease_epoch + 1, today)
-                    ce = state.budgets.get(ckey) or {}
-                    if ce.get("exhausted"):
-                        raise Rejection(
-                            f"budget: cap {cname!r} exhausted at "
-                            f"{ce.get('spent_usd', 0)} USD / "
-                            f"{ce.get('spent_tokens', 0)} tokens ({ckey})")
-                    if cc["limit_usd"] and est > 0:
-                        remaining = cc["limit_usd"] - ce.get("spent_usd", 0.0) \
-                            - ce.get("reserved_usd", 0.0)
-                        if est > remaining + 1e-9:
-                            raise Rejection(
-                                f"budget: estimated cost {est} USD for "
-                                f"{sel_model} exceeds the remaining {round(remaining, 6)} "
-                                f"USD of cap {cname!r}")
-                    if not cc["allow_unknown"] and not costing.cost_reportable(
-                            self.capacity, sel_model):
-                        raise Rejection(
-                            f"budget: cap {cname!r} requires readable cost; no "
-                            f"cost reader for agent kind "
-                            f"{self.capacity.agent_kind(sel_model)!r} (set "
-                            f"allow_unknown only for trusted free-tier keys)")
-                    cap_locks[cname] = {"key": ckey, "est": est,
-                                        "window": cc["window"],
-                                        "limit_usd": cc["limit_usd"],
-                                        "limit_tokens": cc["limit_tokens"],
-                                        "on_exhaustion": cc["on_exhaustion"]}
-            drains: list[str] = []
-            if is_window:
-                for r in res:
-                    if not self.capacity.resource_needs_restore(r):
-                        raise Rejection(
-                            f"window resource {r!r} needs restore/health hooks; "
-                            f"refusing an unverifiable external window")
-                    for d in self.capacity.resource_drains(r):
-                        if d not in drains and d not in res:
-                            drains.append(d)
-            family = self.capacity.family(sel_model) if (self.capacity.enabled and sel_model) else ""
+                sel_model = model_id
+                provider = None
+                res = [str(r) for r in (resources or [])]
+                for r in (t.contract.get("resources", []) or []):
+                    if str(r) not in res:
+                        res.append(str(r))
+                family = ""
+                drains: list[str] = []
+                charge_role = t.role
+                resource_restore = {}
+            # Monetary authority, budget headroom, spend caps, and the
+            # authority-law cost-class restriction are execution admission:
+            # Fleet provides them via spend_admission (codic_fleet.spend).
+            # Core carries no monetary vocabulary; a Core-only project (no
+            # hook) claims with no monetary reservations.
+            if self.spend_admission is not None and sel_model:
+                cap_locks = self.spend_admission(state, t, sel_model,
+                                                   declared) or {}
             epoch = t.lease_epoch + 1
             deadline = _fmt(_parse(now_utc()) + timedelta(seconds=self.lease_ttl))
             payload = {"worker": worker, "lease_epoch": epoch,
@@ -442,15 +500,14 @@ class Controller:
                        "provider": provider, "resources": res, "session": session,
                        "family": family,
                        "kind": "window" if is_window else "implement",
-                       "charge_role": (capacity_mod.stage_charge(t.role)
-                                       if self.capacity.enabled else t.role),
+                       "charge_role": charge_role,
                        "cap_locks": cap_locks,
                        "drains": drains,
                        "drain_reason": (f"window {tid}" if is_window else ""),
                        "workload": (str(t.contract.get("workload", "")) if is_window else ""),
                        "workload_timeout": int(t.contract.get("workload_timeout", 0) or 0),
-                       "resource_restore": {r: self.capacity.resource_needs_restore(r)
-                                            for r in res}}
+                       "resource_restore": resource_restore,
+                        "policy_rev": state.policy_rev}
             result = {"ticket": str(tid), "lease_epoch": epoch,
                       "pinned_contract": t.contract_digest, "pinned_law": state.law_rev,
                       "lease_deadline": deadline, "model": sel_model, "provider": provider,
@@ -458,12 +515,47 @@ class Controller:
                       "kind": payload["kind"], "drains": drains,
                       "workload": payload["workload"],
                       "workload_timeout": payload["workload_timeout"]}
+            if declared and conflict:
+                # Amendment B: overlap is coordination metadata, not a
+                # dependency or a refusal, in declared mode.
+                oid, pairs = conflict
+                detail = ", ".join(f"{r!r} ~ {h!r}" for r, h in pairs[:4])
+                result["coordination"] = (
+                    f"write scope overlaps ticket {oid} ({detail}); overlap "
+                    "is coordination metadata, not a technical dependency")
             return payload, result
         return self._transact(op_id, "ticket.claim", str(tid), actor, build)
 
     def submit(self, op_id, tid, *, worker, lease_epoch, commit, evidence, actor) -> Outcome:
         def build(state: model.State):
             t = self._fence(state, tid, worker, lease_epoch)
+            # #267: an open execution-scoped window means the ticket's own
+            # workload is still running. Submitting past it would release the
+            # assignment under a live workload (release-hook race) and send a
+            # reviewer to judge evidence that is still being written.
+            open_wins = res_mod.ticket_open_window(state.resource_ledger, tid)
+            if open_wins:
+                raise Rejection(
+                    f"{tid} has an open resource window on "
+                    f"{', '.join(open_wins)}: finish the workload and close "
+                    "it (`codic window close <ticket> --resource ...`) "
+                    "before submitting")
+            # #281: a pending durable window wait on THIS lease means the
+            # required workload has not run yet. Submitting would release
+            # the lease and silently drop the queue place, sending the
+            # ticket to review without the evidence it is waiting to
+            # produce. The exits are acquiring the window or explicitly
+            # cancelling the wait.
+            waits = [(rname, q) for rname, q in
+                     res_mod.ticket_window_wait(state.resource_ledger, tid)
+                     if q.get("session") == t.session
+                     and int(q.get("epoch", -1)) == int(lease_epoch)]
+            if waits:
+                raise Rejection(
+                    f"{tid} has a pending resource-window wait on "
+                    f"{waits[0][0]}: the required workload has not run "
+                    "yet; acquire the window or cancel the wait "
+                    "(`codic window cancel`) before submitting")
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract")
             # A rejected revision cannot be re-reviewed: the verdict op id is
@@ -495,11 +587,7 @@ class Controller:
                        "contract_digest": t.pinned_contract}
             return payload, {"ticket": str(tid), "status": "review_ready",
                              "commit": commit, "evidence_digest": digest}
-        out = self._transact(op_id, "ticket.submit", str(tid), actor, build)
-        if not out.deduped:
-            # a productive attempt ends any #158 chain on this ticket
-            attloop.clear(self.f, str(tid))
-        return out
+        return self._transact(op_id, "ticket.submit", str(tid), actor, build)
 
     def ticket_scope(self, op_id, tid, *, by, guidance=None, contract=None,
                      actor) -> Outcome:
@@ -764,21 +852,20 @@ class Controller:
             if "escalation" in payload:
                 result["profile_escalated"] = payload["escalation"]
             return payload, result
-        out = self._transact(op_id, "attempt.fail", str(tid), actor, build)
-        if not out.deduped:
-            # #158/#169: chain every attempt failure per contract digest.
-            # The original bound counted only non-substantive failures, but
-            # the interactive no-work outcome ("agent produced no changes")
-            # is recorded substantive by finalize - a ticket whose launch
-            # path is broken then failed the same empty attempt forever:
-            # escalation caps after one hop and stops protecting anything.
-            # A productive submission clears the chain, so ordinary
-            # reject-repair cycles are unaffected.
-            t = self.state().get(str(tid))
-            if t is not None:
-                attloop.bump(self.f, str(tid), contracts.digest(t.contract),
-                             str(reason), now_utc())
-        return out
+        return self._transact(op_id, "attempt.fail", str(tid), actor, build)
+
+    def attempts_clear(self, op_id, tid, *, actor) -> Outcome:
+        """Maintainer re-arm (#158): restart the consecutive attempt-failure
+        chain so dispatch may retry the UNCHANGED contract. The chain is a
+        journal-derived fact, so the re-arm is one too: a durable
+        attempt.chain_clear event, visible to every later replay."""
+        def build(state: model.State):
+            t = state.get(tid)
+            if t is None:
+                raise Rejection(f"no ticket {tid}")
+            return {}, {"ticket": str(tid), "cleared": True}
+        return self._transact(op_id, "attempt.chain_clear", str(tid), actor,
+                              build)
 
     # -- dynamic write-scope reservations (SPEC 6, issue #138) -------------
     def scope_request(self, op_id, tid, *, worker, lease_epoch, add=None,
@@ -863,6 +950,39 @@ class Controller:
                     {"ticket": str(tid), "lease_deadline": deadline})
         return self._transact(op_id, "ticket.heartbeat", str(tid), actor, build)
 
+    def escalate(self, op_id, tid, *, worker, lease_epoch, reason, actor) -> Outcome:
+        """#283: a lease holder reports suspected infrastructure failure
+        (for example a dead runner) WITHOUT failing its attempt. Opens a
+        visible infrastructure decision (notified to the configured hook
+        by the runner's decision sync, resolved by a maintainer via
+        `codic decide <id>`); the lease, assignment, and any durable
+        window wait are untouched. Only the current lease holder may
+        escalate its ticket."""
+        did = f"worker-escalation:{tid}"
+        def build(state: model.State):
+            self._fence(state, tid, worker, lease_epoch)
+            rec = state.decisions.get(did)
+            if rec is not None and rec.get("status") == "open":
+                raise Rejection(
+                    f"decision {did} is already open (escalation in "
+                    "progress); the lease and any window wait stay intact "
+                    "while Operations responds")
+            gen = int(rec.get("generation", 0)) + 1 if rec is not None else 1
+            payload = {
+                "id": did, "kind": "infrastructure", "severity": "high",
+                "subject": f"worker {worker} escalates ticket {tid}",
+                "reason": str(reason or "suspected infrastructure failure"),
+                "tickets": [str(tid)], "resources": [], "evidence": {},
+                "actions": [{"label": "check runner liveness",
+                             "command": "codic runner status"},
+                            {"label": "restart the runner if it is down; "
+                                      "the worker keeps its lease and "
+                                      "window wait by heartbeating",
+                             "command": "codic run"}],
+                "blocker": False, "generation": gen}
+            return payload, {"decision": did, "escalated": True}
+        return self._transact(op_id, "decision.open", None, actor, build)
+
     def lease_reclaim(self, op_id, tid, *, worker, lease_epoch, session,
                       actor) -> Outcome:
         """#227: re-attach the CURRENT attempt's lease onto a zombie lease -
@@ -944,25 +1064,19 @@ class Controller:
                                 "no new worker reservations")
             if session in state.reservations:
                 raise Rejection(f"session {session!r} already holds a slot")
-            # The ticket's execution profile also bounds non-claim workers
-            # (reviewers/approvers): a launch on an ineligible model is
-            # refused before any spend happens.
             t = state.tickets.get(str(ticket))
-            if t is not None:
-                self._check_profile_stage(t, role, model,
-                                          eligibility.stage_for_role(role) or role)
             res = list(resources or [])
-            provider = None
             if res:
                 res = self.capacity.resource_closure(res)
                 ok, why = res_mod.admit(self.capacity, state.resource_ledger, res)
                 if not ok:
                     raise Rejection(f"resource: {why}")
-            if self.capacity.enabled:
-                ok, why = self.capacity.admit(role, model, res, usage_from(state))
-                if not ok:
-                    raise Rejection(f"capacity: {why}")
-                provider = self.capacity.provider_of(model) if model else None
+            # Execution-profile eligibility, slot concurrency and provider
+            # attribution are Fleet policy (slot_admission). A Core-only
+            # controller reserves the slot with no capacity admission.
+            provider = None
+            if self.slot_admission is not None:
+                provider = self.slot_admission(state, t, role, model, res)
             payload = {"session": session, "role": role, "kind": kind,
                        "ticket": str(ticket), "model": model, "provider": provider,
                        "resources": res,
@@ -1240,6 +1354,248 @@ class Controller:
                     {"resource": resource, "phase": "draining", "session": session})
         return self._transact(op_id, "resource.verify", resource, actor, build)
 
+    # -- execution-scoped resource windows (#267/#268) --------------------
+
+    def window_open(self, op_id, tid, *, resource, worker, lease_epoch,
+                    actor) -> Outcome:
+        """Acquire a resource for one bounded workload inside an active
+        assignment (#267/#268). The lease fence authenticates the caller:
+        only the worker holding the ticket's CURRENT lease generation can
+        open a window for it, so a stale or fenced attempt cannot acquire.
+        Admission is the ordinary ledger check - drained, fenced, or full
+        resources refuse with the holder named; no maintainer step is
+        involved. The reservation is the same durable holder machinery the
+        claim-time model uses, so hooks, capacity, and reconciliation all
+        apply unchanged. #276: the lane's declared `drains` are suspended
+        in the same event (excluding the window's own closure and any
+        drain that already exists, so a pre-existing manual drain is never
+        claimed by the window) - claim-time windows do the same, and
+        model selection/admission then refuses new dependency-dependent
+        work while the window owns the lane. #277: acquisition is FIFO by
+        durable queue place (only the head may open while a queue exists),
+        and after a close the lane observes a bounded provider-recovery
+        gap while assessment work displaced by the last window is pending,
+        so back-to-back windows cannot starve it; dependent holders
+        already running keep the gap alive by reserving the resource."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if not t.session:
+                raise Rejection(f"ticket {tid} has no worker session")
+            lane_e = res_mod.entry(state.resource_ledger, resource)
+            # #289: a window record with no live holder is orphaned
+            # (holder removed by release/fail/free paths). The SAME
+            # ticket+session+lease may resume it below (the reducer
+            # re-reserves and overwrites the record); a record whose
+            # holder is live is a genuine duplicate. A DIFFERENT
+            # ticket must never acquire underneath an orphan record:
+            # refuse until resource.free retires it or the owner
+            # closes/resumes it, with the orphan named.
+            mine = [(s2, w2) for s2, w2 in lane_e["windows"].items()
+                    if w2.get("ticket") == str(tid)]
+            if any(s2 in lane_e["holders"] for s2, _w2 in mine):
+                raise Rejection(f"ticket {tid} already holds a window on "
+                                f"{resource}; close it before opening another")
+            orphans = [f"{w2.get('ticket')}@{s2}"
+                       for s2, w2 in lane_e["windows"].items()
+                       if str(w2.get("ticket")) != str(tid)
+                       and s2 not in lane_e["holders"]]
+            if orphans:
+                raise Rejection(
+                    f"window on {resource} refused: orphan window "
+                    f"record(s) {orphans} await reconciliation "
+                    f"(verified restoration or window close); retry "
+                    f"after the lane is reconciled (#289)")
+            # #277 queue gate: while waiters are queued only the head may
+            # open - poll timing never decides priority.
+            queue = list(lane_e.get("window_queue") or [])
+            if queue:
+                head = queue[0]
+                if not (str(head.get("ticket")) == str(tid)
+                        and head.get("session") == t.session
+                        and int(head.get("epoch", -1)) == int(lease_epoch)):
+                    pos = next((i + 1 for i, x in enumerate(queue)
+                                if str(x.get("ticket")) == str(tid)
+                                and x.get("session") == t.session),
+                               len(queue) + 1)
+                    raise Rejection(
+                        f"window on {resource} refused: queued #{pos} "
+                        f"behind ticket {head.get('ticket')} (durable FIFO, "
+                        f"#277); enqueue with 'codic window open --wait' "
+                        f"to take a place")
+            closure = self.capacity.resource_closure([resource])
+            ok, why = res_mod.admit(self.capacity, state.resource_ledger,
+                                    closure)
+            if not ok:
+                raise Rejection(f"window on {resource} refused: {why}")
+            drains: list[str] = []
+            for r in closure:
+                for d in self.capacity.resource_drains(r):
+                    if d not in drains and d not in closure \
+                            and not (state.resource_ledger.get(d) or {}).get(
+                                "drained"):
+                        drains.append(d)
+            # #277 fairness gate: assessment work that was already waiting
+            # while the previous window held this lane drained gets a
+            # bounded recovery gap before the next window. The gap is
+            # measured from the last close; tickets with an alternative
+            # route, tickets needing the lane itself, and held/quarantined
+            # tickets never count (lane_displaced). At the cap the lane
+            # proceeds: device work cannot starve either.
+            fair = self.capacity.resource_window_fairness_secs(resource)
+            if fair > 0 and drains and lane_e.get("window_closed_at"):
+                try:
+                    closed_at = _parse(str(lane_e["window_closed_at"]))
+                except (ValueError, TypeError):
+                    closed_at = None
+                if closed_at is not None:
+                    aged = []
+                    for bt in res_mod.lane_displaced(
+                            state, self.capacity, resource, drains,
+                            exclude_ticket=tid):
+                        # #277: pipeline-entry time (survives stage hops);
+                        # acceptance gates never enter it, their updated_at
+                        # is the fallback.
+                        ready_raw = str(getattr(bt, "assess_since", "")
+                                        or bt.updated_at or "")
+                        try:
+                            ready_at = _parse(ready_raw)
+                        except (ValueError, TypeError):
+                            continue
+                        if ready_at <= closed_at:
+                            aged.append(bt)
+                    if aged:
+                        resume_at = closed_at + timedelta(seconds=fair)
+                        if _parse(now_utc()) < resume_at:
+                            oldest = min(
+                                aged,
+                                key=lambda x: str(getattr(x, "assess_since", "")
+                                                  or x.updated_at or ""))
+                            since = str(getattr(oldest, "assess_since", "")
+                                        or oldest.updated_at or "")
+                            raise Rejection(
+                                f"window on {resource} refused: fairness "
+                                f"recovery - ticket {oldest.id} has waited "
+                                f"since {since} for drained "
+                                f"provider(s) {drains}; provider gap until "
+                                f"{_fmt(resume_at)} (#277)")
+            payload = {"ticket": str(tid), "resource": resource,
+                       "session": t.session, "lease_epoch": int(lease_epoch),
+                       "closure": closure}
+            # #276: omit when empty so a journal written by a fleet that
+            # uses no lane drains stays replay-compatible with RC5.
+            if drains:
+                payload["drains"] = drains
+            result = {"ticket": str(tid), "resource": resource,
+                      "closure": closure}
+            if drains:
+                result["drains"] = drains
+            return payload, result
+        return self._transact(op_id, "window.open", str(tid), actor, build)
+
+    def window_close(self, op_id, tid, *, resource, actor,
+                     lease_epoch=None, worker=None) -> Outcome:
+        """Release a window held by this ticket. With `lease_epoch` the call
+        is an agent call: only the live lease generation may close its own
+        window, so a fenced attempt cannot act on the lane. Without it the
+        call is reconciliation: the reconciler force-closes windows whose
+        owning session is gone or whose lease was superseded. Restoration
+        follows the ordinary release path: a resource that needs restoration
+        enters draining and frees only after verified restore + health."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            mine = [(s, w) for s, w in e["windows"].items()
+                    if w.get("ticket") == str(tid)]
+            if not mine:
+                raise Rejection(f"ticket {tid} has no open window on "
+                                f"{resource}")
+            if lease_epoch is not None:
+                t = self._need(state, tid)
+                if (t.status != "implementing"
+                        or t.lease_epoch != int(lease_epoch)):
+                    raise Rejection(
+                        f"stale lease: presented epoch {lease_epoch}, current "
+                        f"is {t.lease_epoch}; a superseded attempt cannot "
+                        "close a window")
+                if worker is not None and t.leased_to != worker:
+                    raise Rejection(
+                        f"ticket {tid} is leased to {t.leased_to!r}, not "
+                        f"{worker!r}; only the lease holder may close its "
+                        "window")
+                mine = [(s, w) for s, w in mine
+                        if w["epoch"] == int(lease_epoch)]
+                if not mine:
+                    raise Rejection(
+                        f"ticket {tid} has no window on {resource} for lease "
+                        f"epoch {lease_epoch}")
+            session, w = mine[0]
+            restore = self.capacity.resource_needs_restore(resource)
+            return ({"ticket": str(tid), "resource": resource,
+                     "session": session, "restore": bool(restore),
+                     "closure": list(w.get("closure", [resource]))},
+                    {"ticket": str(tid), "resource": resource,
+                     "restoring": bool(restore)})
+        return self._transact(op_id, "window.close", str(tid), actor, build)
+
+    def window_enqueue(self, op_id, tid, *, resource, worker, lease_epoch,
+                       actor) -> Outcome:
+        """#277: take a durable FIFO place in the lane's window queue. The
+        lease fence binds the place to this attempt: only the current
+        holder may queue, and the place dies with the lease (reducer purge
+        on release, reconciler sweep on abandonment). Acquisition order is
+        journal order, never poll timing."""
+        def build(state: model.State):
+            t = self._fence(state, tid, worker, lease_epoch)
+            if not t.session:
+                raise Rejection(f"ticket {tid} has no worker session")
+            e = res_mod.entry(state.resource_ledger, resource)
+            if any(w.get("ticket") == str(tid)
+                   for w in e["windows"].values()):
+                raise Rejection(f"ticket {tid} already holds a window on "
+                                f"{resource}")
+            q = list(e.get("window_queue") or [])
+            for i, x in enumerate(q):
+                if x.get("ticket") == str(tid) \
+                        and x.get("session") == t.session:
+                    raise Rejection(
+                        f"ticket {tid} is already queued #{i + 1} for "
+                        f"window on {resource}")
+            return ({"ticket": str(tid), "resource": resource,
+                     "session": t.session,
+                     "lease_epoch": int(lease_epoch)},
+                    {"ticket": str(tid), "resource": resource,
+                     "position": len(q) + 1})
+        return self._transact(op_id, "window.enqueue", str(tid), actor, build)
+
+    def window_dequeue(self, op_id, tid, *, resource, actor,
+                       lease_epoch=None, worker=None, reason="") -> Outcome:
+        """#277: surrender a queue place. With `lease_epoch` the call is the
+        lease holder cancelling its own wait (fenced like window_close);
+        without it the call is reconciliation dropping an abandoned place
+        (lease superseded, session changed, ticket no longer implementing)."""
+        def build(state: model.State):
+            e = res_mod.entry(state.resource_ledger, resource)
+            q = list(e.get("window_queue") or [])
+            mine = [x for x in q if x.get("ticket") == str(tid)]
+            if not mine:
+                raise Rejection(f"ticket {tid} has no queued window wait on "
+                                f"{resource}")
+            if lease_epoch is not None:
+                t = self._fence(state, tid, worker, lease_epoch)
+                mine = [x for x in mine if x.get("session") == t.session
+                        and int(x.get("epoch", -1)) == int(lease_epoch)]
+                if not mine:
+                    raise Rejection(
+                        f"ticket {tid} has no queued window wait on "
+                        f"{resource} for lease epoch {lease_epoch}")
+            x = mine[0]
+            return ({"ticket": str(tid), "resource": resource,
+                     "session": x["session"],
+                     "lease_epoch": int(x.get("epoch", 0)),
+                     "reason": str(reason or "")},
+                    {"ticket": str(tid), "resource": resource,
+                     "session": x["session"]})
+        return self._transact(op_id, "window.dequeue", str(tid), actor, build)
+
     def resource_resume(self, op_id, resource, *, actor) -> Outcome:
         """Lift an admission suspension. A quarantined resource cannot be
         resumed directly: it must pass verified restoration first."""
@@ -1280,20 +1636,14 @@ class Controller:
         return self._transact(op_id, "resource.drain", None, actor, build)
 
     # -- verification / integration ---------------------------------------
-    def _check_independence(self, role, actor_model, actor_family, actor_identity,
-                            t: model.Ticket) -> None:
-        """Mechanical independence policy, in precedence order:
-
-        1. Self-review / self-approval is ALWAYS refused, regardless of config:
-           an agent may never review or approve its own implementation, and an
-           approver may never approve its own review. Identity is the agent
-           name, distinct from the model and the session.
-        2. An explicit maintainer pairing decides next. A prohibited pairing is
-           refused; a permitted pairing authorizes the review WITHOUT requiring
-           inferred model ancestry (no family check).
-        3. Otherwise, if strict model-family separation is configured, the
-           actor's family must differ from each party it must be independent
-           of; this fails closed when the actor's family is unknown.
+    def _check_self_certification(self, role, actor_identity,
+                                  t: model.Ticket) -> None:
+        """Core's authority floor: self-review / self-approval is ALWAYS
+        refused, regardless of configuration. An agent may never review or
+        approve its own implementation, and an approver may never approve its
+        own review. Identity is the agent name, distinct from the model and
+        the session. Model-family and pairing independence is execution
+        policy and runs in Fleet (codic_fleet.exec_admission.stage_policy).
         """
         if actor_identity:
             if t.impl_worker and actor_identity == t.impl_worker:
@@ -1310,71 +1660,14 @@ class Controller:
                 raise Rejection(f"{role} independence violated: the integration "
                                 f"resolver cannot {role} its own resolution "
                                 f"(agent {actor_identity!r})")
-        if not self.capacity.enabled:
-            return
-        if str(t.contract.get("kind", "")) == "validation":
-            # A window has no implementer model to separate from; identity
-            # independence above still applies.
-            return
-        indep = self.capacity.independent_of(role)
-        if not indep:
-            return
-        targets = []
-        if "implementer" in indep:
-            targets.append(("implementer", t.impl_model, t.impl_family))
-            # #243 (maintainer ruling): a SUBSTANTIVE integration delta makes
-            # the DELTA author a party too. Pairing against only the original
-            # implementer let the resolver's own family bless the resolver's
-            # own delta (fleet T17: d5fca7 reviewed and approved by the same
-            # model that authored the resolution).
-            integ = t.integration or {}
-            # #243: the delta author is a party for ANY recorded delta -
-            # mechanical too. Mechanical carry keeps the prior verdict (no
-            # re-review), but the ruling's incident was an APPROVAL from the
-            # delta author's family: self-blessing is refused either way.
-            if (self.policy.pairing_covers_deltas and integ.get("resolved")
-                    and integ.get("delta_family")):
-                targets.append(("delta author",
-                                integ.get("delta_model"),
-                                integ.get("delta_family")))
-        if "reviewer" in indep and t.review:
-            targets.append(("reviewer", t.review.get("model"), t.review.get("family")))
-        for tname, t_model, t_family in targets:
-            decision = self.capacity.pairing(actor_model, t_model)
-            if decision == "prohibited":
-                raise Rejection(f"{role} independence violated: pairing against "
-                                f"{tname} model {t_model!r} is prohibited")
-            if decision == "permitted":
-                continue   # explicit authorization: no ancestry inference required
-            if self.capacity.strict_family_separation:
-                if not actor_family:
-                    raise Rejection(f"cannot verify {role} independence: "
-                                    f"actor model family unknown")
-                if t_family and actor_family == t_family:
-                    raise Rejection(f"{role} independence violated: strict family "
-                                    f"separation, {actor_family!r} matches {tname}")
-
     def _resolve_family(self, model_id, family) -> str:
+        """The family a verdict/delta records: what the caller stated, else
+        what Fleet's family map resolves (self.family_of), else nothing."""
         if family:
             return family
-        if self.capacity.enabled and model_id:
-            return self.capacity.family(model_id)
+        if self.family_of is not None and model_id:
+            return str(self.family_of(model_id) or "")
         return ""
-
-    def _check_profile_stage(self, t, role: str, model_id, action: str) -> None:
-        """Mechanical execution-profile enforcement for a lifecycle stage.
-        An unspecified model (legacy or low-level manual path) is left to the
-        stage's own eligibility rules; a model outside the ticket's profile
-        is refused — never substituted."""
-        if not model_id:
-            return
-        restricted = eligibility.profile_models(self.capacity, t, role)
-        if restricted is not None and model_id not in restricted:
-            raise Rejection(
-                f"model {model_id!r} is not eligible to {action} {t.id} under "
-                f"execution profile "
-                f"{model.effective_profile(t, self.capacity.profile_default)!r} "
-                f"(eligible: {restricted or 'none'})")
 
     def verdict(self, op_id, tid, *, reviewer, decision, findings, review_of, actor,
                 model_id=None, family=None) -> Outcome:
@@ -1390,8 +1683,9 @@ class Controller:
             if t.pinned_contract is None:
                 raise Rejection(f"ticket {tid} has no pinned contract to bind")
             fam = self._resolve_family(model_id, family)
-            self._check_profile_stage(t, "reviewer", model_id, "review")
-            self._check_independence("reviewer", model_id, fam, reviewer, t)
+            self._check_self_certification("reviewer", reviewer, t)
+            if self.stage_policy is not None:
+                fam = self.stage_policy("reviewer", model_id, fam, t, "review") or fam
             payload = {"reviewer": reviewer, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
                        "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
@@ -1454,8 +1748,9 @@ class Controller:
             if t.review.get("contract") != t.pinned_contract:
                 raise Rejection("contract changed since review; verdict invalidated")
             fam = self._resolve_family(model_id, family)
-            self._check_profile_stage(t, "approver", model_id, "approve")
-            self._check_independence("approver", model_id, fam, approver, t)
+            self._check_self_certification("approver", approver, t)
+            if self.stage_policy is not None:
+                fam = self.stage_policy("approver", model_id, fam, t, "approve") or fam
             payload = {"approver": approver, "decision": decision,
                        "findings": list(findings or []), "review_of": review_of,
                        "contract_digest": t.pinned_contract, "evidence_digest": t.evidence,
@@ -1665,12 +1960,7 @@ class Controller:
                                 "object id")
             digest = evstore.store(self.f.evidence_dir,
                                    str(evidence or "integration resolution"))
-            delta_fam = ""
-            if model and self.capacity.enabled:
-                try:
-                    delta_fam = str(self.capacity.family(str(model)) or "")
-                except Exception:  # noqa: BLE001 - unknown model: no family
-                    delta_fam = ""
+            delta_fam = self._resolve_family(str(model), "") if model else ""
             payload = {"integrator": str(integrator), "commit": sha,
                        "evidence": digest, "model": str(model or ""),
                        "delta_family": delta_fam,
@@ -1779,7 +2069,7 @@ class Controller:
                      resources=None, kind=None, workload=None,
                      workload_timeout=None, profile=None,
                      replace_files=False, requires_device=None,
-                     evidence_only=None) -> Outcome:
+                     evidence_only=None, procedural=False) -> Outcome:
         """Amend a ticket contract. A maintainer may always amend; any other
         actor needs standing in-scope amendment authority (policy.toml), else
         the amendment is refused as an out-of-authority decision. The new
@@ -1874,18 +2164,48 @@ class Controller:
                 self._check_plan_acyclic(state, {str(tid): dep_ids + [
                     str(b) for b in (t.qualification or {}).get("blockers") or []]})
             digest = contracts.store(self.f.contracts_dir, str(tid), contract)
+            # #269: a procedural amendment carries the same authority rules as
+            # any other, but it is a promise that the SUBSTANCE is unchanged:
+            # acceptance, scope, role, kind, gate definition, resource
+            # requirements, and dependencies must be byte-identical. The
+            # reducer honours the promise by keeping the active lease and
+            # re-binding the digest-keyed qualification, so a clarification
+            # (evidence pointers, timing discipline) no longer burns a
+            # re-scope cycle or fences an in-flight worker. Anything that
+            # moves the substance must take the invalidation path.
+            if procedural:
+                old_core = contracts.core_digest(t.contract)
+                new_core = contracts.core_digest(contract)
+                if old_core != new_core:
+                    raise Rejection(
+                        f"procedural amendment refused for {tid}: it changes "
+                        "acceptance, scope, role, kind, gate definition, or "
+                        "resource requirements; amend without --procedural "
+                        "to invalidate and re-scope")
+                if deps is not None and [str(d) for d in deps] != \
+                        [str(d) for d in t.deps]:
+                    raise Rejection(
+                        f"procedural amendment refused for {tid}: dependencies "
+                        "are substantive; amend without --procedural")
             payload = {"contract": contract, "contract_digest": digest,
                        "contract_rev": t.contract_rev + 1, "by": actor.get("id", ""),
                        "deps": dep_ids,
                        "priority": priority_value,
                        "priority_class": priority_class,
                        "profile": profile_name}
+            # journal-compatibility (#242 precedent): an optional payload key
+            # is written only when set, so journals from before the feature
+            # - and journals that never use it - replay on older readers.
+            if procedural:
+                payload["procedural"] = True
             return payload, {"ticket": str(tid), "contract_rev": t.contract_rev + 1,
                              "contract_digest": digest,
+                             "procedural": bool(procedural),
                              "priority": t.priority if priority_value is None else priority_value,
                              "priority_class": t.priority_class if priority_class is None else priority_class,
                              "profile": t.profile if profile_name is None else profile_name,
-                             "verdict_invalidated": bool(t.review) or t.status != "proposed"}
+                             "verdict_invalidated": (not procedural)
+                             and (bool(t.review) or t.status != "proposed")}
         return self._transact(op_id, "ticket.amend", str(tid), actor, build)
 
     def set_priority(self, op_id, tid, *, priority, actor) -> Outcome:
@@ -2187,15 +2507,6 @@ class Controller:
             raise Rejection(f"ticket {tid} is leased to {t.leased_to!r}, not {worker!r}")
         return t
 
-    def _metered_claims(self, state: model.State) -> int:
-        """Conservatively reserved metered spend: active claims on metered
-        models. Derived from the journal, so a restart recomputes it exactly."""
-        if not self.capacity.enabled:
-            return 0
-        return sum(1 for t in state.tickets.values()
-                   if t.status == "implementing" and t.model
-                   and self.capacity.is_metered(t.model))
-
     def _check_plan_acyclic(self, state: model.State, new_deps: dict) -> None:
         """DFS over existing tickets plus the proposed tickets' deps; refuse a
         proposal that introduces a dependency cycle (including among new ones).
@@ -2221,3 +2532,366 @@ class Controller:
             stack.discard(n)
         for n in graph:
             visit(n)
+
+    # -- Phase 4: knowledge and continuity (docs/design/knowledge-model.md) --
+    # Additive verbs only: none of these touch ticket lifecycle semantics.
+
+    def _knowledge_role_granted(self, roles: list, actor: dict, what: str):
+        if str(actor.get("role", "")) not in roles:
+            raise Rejection(
+                f"{what} requires a role in {sorted(roles)} "
+                f"(policy [knowledge]); actor role is {actor.get('role')!r}")
+
+    def knowledge_add(self, op_id, entry, *, actor) -> Outcome:
+        try:
+            entry = knowledge.validate_entry(entry)
+        except knowledge.KnowledgeError as e:
+            raise Rejection(str(e))
+
+        def build(state: model.State):
+            if str(entry["id"]) in state.knowledge:
+                raise Rejection(f"knowledge entry {entry['id']} already exists")
+            for link in entry.get("links") or []:
+                tgt = state.knowledge.get(str(link["target"]))
+                if tgt is None:
+                    raise Rejection(f"link target {link['target']!r} does not exist")
+                if link["type"] == "answers" and tgt.kind != "question":
+                    raise Rejection(
+                        f"answers link target {tgt.id} is a {tgt.kind}, "
+                        "not a question")
+            e = dict(entry)
+            e["asserted_by"] = {"role": str(actor.get("role", "")),
+                                "id": str(actor.get("id", "")),
+                                "op_id": op_id}
+            return ({"entry": e},
+                    {"entry": str(entry["id"]), "kind": entry["kind"],
+                     "standing": "asserted", "scope": entry.get("scope", "project")})
+        return self._transact(op_id, "knowledge.add", None, actor, build)
+
+    def knowledge_validate(self, op_id, entry_id, *, standing, evidence="",
+                           actor) -> Outcome:
+        self._knowledge_role_granted(self.policy.knowledge_validate_roles,
+                                     actor, "setting standing")
+        if standing not in ("accepted", "refuted"):
+            raise Rejection("knowledge validate sets accepted or refuted; "
+                            "disputes go through knowledge dispute")
+
+        def build(state: model.State):
+            e = state.knowledge.get(str(entry_id))
+            if e is None:
+                raise Rejection(f"no knowledge entry {entry_id!r}")
+            if e.lifecycle != "active":
+                raise Rejection(f"{entry_id} is {e.lifecycle}; standings move "
+                                "only on active entries")
+            try:
+                knowledge.validate_standing_change(e.standing, standing)
+            except knowledge.KnowledgeError as ex:
+                raise Rejection(str(ex))
+            return ({"entry_id": str(entry_id), "standing": standing,
+                     "by": str(actor.get("id", "")),
+                     "evidence": str(evidence or "")},
+                    {"entry": str(entry_id), "standing": standing})
+        return self._transact(op_id, "knowledge.validate", None, actor, build)
+
+    def knowledge_dispute(self, op_id, entry_id, *, reason, evidence="",
+                          actor) -> Outcome:
+        if not str(reason).strip():
+            raise Rejection("a dispute needs a reason")
+
+        def build(state: model.State):
+            e = state.knowledge.get(str(entry_id))
+            if e is None:
+                raise Rejection(f"no knowledge entry {entry_id!r}")
+            if e.lifecycle != "active":
+                raise Rejection(f"{entry_id} is {e.lifecycle}; nothing to dispute")
+            try:
+                knowledge.validate_standing_change(e.standing, "disputed")
+            except knowledge.KnowledgeError as ex:
+                raise Rejection(str(ex))
+            return ({"entry_id": str(entry_id), "reason": str(reason),
+                     "by": str(actor.get("id", "")),
+                     "evidence": str(evidence or "")},
+                    {"entry": str(entry_id), "standing": "disputed"})
+        return self._transact(op_id, "knowledge.dispute", None, actor, build)
+
+    def knowledge_withdraw(self, op_id, entry_id, *, reason, actor) -> Outcome:
+        if not str(reason).strip():
+            raise Rejection("a withdrawal needs a reason")
+
+        def build(state: model.State):
+            e = state.knowledge.get(str(entry_id))
+            if e is None:
+                raise Rejection(f"no knowledge entry {entry_id!r}")
+            if e.lifecycle != "active":
+                raise Rejection(f"{entry_id} is already {e.lifecycle}")
+            author = str((e.asserted_by or {}).get("id", ""))
+            if str(actor.get("id", "")) != author and \
+                    str(actor.get("role", "")) != "maintainer":
+                raise Rejection(
+                    f"only the author ({author!r}) or a maintainer may "
+                    f"withdraw {entry_id}")
+            return ({"entry_id": str(entry_id), "reason": str(reason),
+                     "by": str(actor.get("id", ""))},
+                    {"entry": str(entry_id), "lifecycle": "withdrawn"})
+        return self._transact(op_id, "knowledge.withdraw", None, actor, build)
+
+    def knowledge_supersede(self, op_id, new_id, old_id, *, reason,
+                            actor) -> Outcome:
+        if not str(reason).strip():
+            raise Rejection("a supersession needs a reason")
+        self._knowledge_role_granted(self.policy.knowledge_supersede_roles,
+                                     actor, "supersession")
+
+        def build(state: model.State):
+            try:
+                knowledge.supersession_check(state, str(new_id), str(old_id))
+            except knowledge.KnowledgeError as ex:
+                raise Rejection(str(ex))
+            return ({"new_id": str(new_id), "old_id": str(old_id),
+                     "reason": str(reason), "by": str(actor.get("id", ""))},
+                    {"superseded": str(old_id), "by": str(new_id)})
+        return self._transact(op_id, "knowledge.supersede", None, actor, build)
+
+    def knowledge_link(self, op_id, entry_id, *, link_type, target,
+                       actor) -> Outcome:
+        def build(state: model.State):
+            e = state.knowledge.get(str(entry_id))
+            if e is None:
+                raise Rejection(f"no knowledge entry {entry_id!r}")
+            if e.lifecycle != "active":
+                raise Rejection(f"{entry_id} is {e.lifecycle}; link active entries")
+            tgt = state.knowledge.get(str(target))
+            if tgt is None:
+                raise Rejection(f"link target {target!r} does not exist")
+            if str(entry_id) == str(target):
+                raise Rejection("an entry cannot link to itself")
+            try:
+                knowledge.check_link({"type": link_type, "target": target})
+            except knowledge.KnowledgeError as ex:
+                raise Rejection(str(ex))
+            if link_type == "answers" and tgt.kind != "question":
+                raise Rejection(
+                    f"answers link target {tgt.id} is a {tgt.kind}, not a question")
+            if any(l.get("type") == link_type and l.get("target") == str(target)
+                   for l in e.links):
+                raise Rejection(f"{entry_id} already links {link_type} -> {target}")
+            return ({"entry_id": str(entry_id), "link_type": str(link_type),
+                     "target": str(target), "by": str(actor.get("id", ""))},
+                    {"entry": str(entry_id), "link": f"{link_type}:{target}"})
+        return self._transact(op_id, "knowledge.link", None, actor, build)
+
+    # -- session continuity: notes and checkpoints --------------------------
+
+    @staticmethod
+    def _cont_id(prefix: str, op_id: str) -> str:
+        import re as _re
+        return f"{prefix}-{_re.sub(r'[^0-9a-zA-Z]', '', str(op_id))[:12]}"
+
+    def _continuity_fence(self, state, ticket, worker, lease_epoch):
+        if ticket is None:
+            return None
+        if worker is None or lease_epoch is None:
+            raise Rejection("ticket-bound notes and checkpoints must carry "
+                            "--worker and --epoch (fencing)")
+        return self._fence(state, ticket, str(worker), int(lease_epoch))
+
+    def note_add(self, op_id, *, session, text, ticket=None, worker=None,
+                 lease_epoch=None, actor) -> Outcome:
+        if not str(text).strip():
+            raise Rejection("a session note needs text")
+        if len(text) > 65536:
+            raise Rejection("session note text exceeds 64 KiB; split it or "
+                            "attach evidence and reference the digest")
+        nid = self._cont_id("note", op_id)
+
+        def build(state: model.State):
+            self._continuity_fence(state, ticket, worker, lease_epoch)
+            return ({"id": nid, "session": str(session), "text": str(text),
+                     "ticket": str(ticket) if ticket else None,
+                     "lease_epoch": int(lease_epoch) if lease_epoch is not None
+                     else None},
+                    {"note": nid, "session": str(session),
+                     "ticket": str(ticket) if ticket else ""})
+        return self._transact(op_id, "note.add", None, actor, build)
+
+    def checkpoint_record(self, op_id, *, session, wip, sha="", artifacts=None,
+                          ticket=None, worker=None, lease_epoch=None,
+                          actor) -> Outcome:
+        if not str(wip).strip():
+            raise Rejection("a checkpoint needs a wip description")
+        if len(wip) > 65536:
+            raise Rejection("checkpoint wip exceeds 64 KiB; attach evidence "
+                            "and reference the digest")
+        cid = self._cont_id("ckpt", op_id)
+
+        def build(state: model.State):
+            self._continuity_fence(state, ticket, worker, lease_epoch)
+            return ({"id": cid, "session": str(session), "wip": str(wip),
+                     "sha": str(sha or ""),
+                     "artifacts": [str(a) for a in (artifacts or [])],
+                     "ticket": str(ticket) if ticket else None,
+                     "lease_epoch": int(lease_epoch) if lease_epoch is not None
+                     else None},
+                    {"checkpoint": cid, "session": str(session),
+                     "ticket": str(ticket) if ticket else ""})
+        return self._transact(op_id, "checkpoint.record", None, actor, build)
+
+    def checkpoint_verify(self, op_id, checkpoint_id, *, ok, reason="",
+                          actor) -> Outcome:
+        def build(state: model.State):
+            e = state.knowledge.get(str(checkpoint_id))
+            if e is None or e.kind != "checkpoint":
+                raise Rejection(f"no checkpoint {checkpoint_id!r}")
+            return ({"checkpoint_id": str(checkpoint_id), "ok": bool(ok),
+                     "reason": str(reason or ""),
+                     "by": str(actor.get("id", ""))},
+                    {"checkpoint": str(checkpoint_id),
+                     "verified": bool(ok)})
+        return self._transact(op_id, "checkpoint.verify", None, actor, build)
+
+    # -- Phase 5: policy identity, authority, recorded facts ---------------
+    # docs/design/policy-authority.md. Declared-mode transitions are gated by
+    # the precondition evaluator; v2-compat mode keeps the V2 code paths.
+
+    def _bound(self, t) -> dict:
+        return {"contract_digest": t.contract_digest,
+                "commit": t.commit or "", "evidence": t.evidence or ""}
+
+    def _require(self, actor, verb, kind=None):
+        ok, _via = self.policy.authorize(actor, verb, kind)
+        if not ok:
+            raise Rejection(
+                f"{verb} refused for actor {actor.get('id')!r} "
+                f"({actor.get('role')}): no grant (default deny)")
+
+    def policy_apply(self, op_id, *, digest, reason, actor) -> Outcome:
+        self._require(actor, "policy.apply")
+        if not str(digest).strip() or not str(reason).strip():
+            raise Rejection("policy apply needs the new digest and a reason")
+
+        def build(state: model.State):
+            old = state.policy_rev
+            return ({"old_rev": old, "new_rev": old + 1, "digest": str(digest),
+                     "reason": str(reason), "by": str(actor.get("id", ""))},
+                    {"policy_rev": old + 1, "digest": str(digest)})
+        return self._transact(op_id, "policy.apply", None, actor, build)
+
+    def policy_revoke(self, op_id, *, scope, reason, actor) -> Outcome:
+        self._require(actor, "policy.revoke")
+        if not str(scope).strip() or not str(reason).strip():
+            raise Rejection("policy revoke needs a scope and a reason")
+
+        def build(state: model.State):
+            return ({"scope": str(scope), "reason": str(reason),
+                     "by": str(actor.get("id", "")),
+                     "rev": state.policy_rev},
+                    {"revoked": str(scope), "policy_rev": state.policy_rev})
+        return self._transact(op_id, "policy.revoke", None, actor, build)
+
+    def _fact(self, op_id, tid, etype, payload, actor, *, lease_check=True):
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if lease_check and t.leased_to and \
+                    str(actor.get("id", "")) == str(t.leased_to):
+                raise Rejection(
+                    f"an actor may not record {etype} on ticket {tid} whose "
+                    "current lease they hold (self-certification)")
+            payload["bound"] = self._bound(t)
+            return (payload, {"ticket": str(tid), **{
+                k: v for k, v in payload.items() if k != "bound"}})
+        return self._transact(op_id, etype, str(tid), actor, build)
+
+    def verdict_record(self, op_id, tid, *, kind, decision, findings="",
+                       evidence="", actor) -> Outcome:
+        self._require(actor, "verdict.record", kind)
+        if decision not in ("accept", "reject"):
+            raise Rejection("verdict decision must be accept or reject")
+        return self._fact(op_id, tid, "verdict.fact",
+                          {"kind": str(kind), "decision": decision,
+                           "by": str(actor.get("id", "")),
+                           "findings": str(findings or ""),
+                           "evidence": str(evidence or "")}, actor)
+
+    def integration_record(self, op_id, tid, *, target, commit,
+                           target_commit="", actor) -> Outcome:
+        self._require(actor, "integration.record")
+
+        def build(state: model.State):
+            t = self._need(state, tid)
+            return ({"target": str(target), "commit": str(commit),
+                     "target_commit": str(target_commit or ""),
+                     "by": str(actor.get("id", "")),
+                     "bound": self._bound(t)},
+                    {"ticket": str(tid), "target": str(target)})
+        return self._transact(op_id, "integration.fact", str(tid), actor, build)
+
+    def target_record(self, op_id, tid, *, name, commit, actor) -> Outcome:
+        """Record the current integration-target commit (revision-binding
+        design §3): Core never touches git, so target freshness is a
+        recorded fact the evaluator can demand. The newest target fact for
+        a branch names what is current; integration facts bound to anything
+        else are stale-bound and stop counting."""
+        self._require(actor, "integration.record")
+        return self._fact(op_id, tid, "target.fact",
+                          {"name": str(name), "commit": str(commit),
+                           "by": str(actor.get("id", ""))},
+                          actor, lease_check=False)
+
+    def scope_check_record(self, op_id, tid, *, ok, paths=None, actor) -> Outcome:
+        self._require(actor, "scope_check.record")
+        return self._fact(op_id, tid, "scope_check.fact",
+                          {"result": "pass" if ok else "fail",
+                           "by": str(actor.get("id", "")),
+                           "paths": [str(p) for p in (paths or [])]},
+                          actor, lease_check=False)
+
+    def attestation_record(self, op_id, tid, *, attestation_kind, subject,
+                           actor) -> Outcome:
+        self._require(actor, "attestation.record")
+        return self._fact(op_id, tid, "attestation.fact",
+                          {"attestation_kind": str(attestation_kind),
+                           "subject": str(subject),
+                           "by": str(actor.get("id", ""))},
+                          actor, lease_check=False)
+
+    def check_record(self, op_id, tid, *, name, ok, actor) -> Outcome:
+        self._require(actor, "check.record")
+        return self._fact(op_id, tid, "check.fact",
+                          {"name": str(name),
+                           "result": "pass" if ok else "fail",
+                           "by": str(actor.get("id", ""))},
+                          actor, lease_check=False)
+
+    def override_record(self, op_id, tid, *, precondition, reason,
+                        actor) -> Outcome:
+        self._require(actor, "override.record")
+        if not str(precondition).strip() or not str(reason).strip():
+            raise Rejection("an override must name the precondition it "
+                            "bypasses and carry a reason")
+        return self._fact(op_id, tid, "override.record",
+                          {"precondition": str(precondition),
+                           "reason": str(reason),
+                           "by": str(actor.get("id", ""))},
+                          actor, lease_check=False)
+
+    def work_complete(self, op_id, tid, *, actor) -> Outcome:
+        """Declared-mode generic completion: the evaluator decides. With no
+        declared done-preconditions, completion needs no verdict,
+        qualification, or integration fact (policy-authority §4)."""
+        if self.policy.precond_mode != "declared":
+            raise Rejection("generic completion is available in declared "
+                            "policy mode; v2-compat mode keeps the V2 flow")
+
+        def build(state: model.State):
+            t = self._need(state, tid)
+            if t.status in ("done", "cancelled"):
+                raise Rejection(f"ticket {tid} is {t.status}")
+            ok, refusals = preconditions.evaluate(
+                state, t, "done", self.policy.precond_rules)
+            if not ok:
+                raise Rejection(
+                    f"ticket {tid} cannot complete (policy rev "
+                    f"{state.policy_rev}): " + "; ".join(refusals))
+            return ({"by": str(actor.get("id", "")), "bound": self._bound(t)},
+                    {"ticket": str(tid), "status": "done"})
+        return self._transact(op_id, "work.complete", str(tid), actor, build)

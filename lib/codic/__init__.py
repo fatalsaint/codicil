@@ -1,2 +1,2 @@
-"""Codicil V2 — deterministic, restart-safe fleet control plane."""
-__version__ = "2.0.0-m0"
+"""Codicil — deterministic, restart-safe control plane for a fleet of coding agents."""
+__version__ = "3.0.0"

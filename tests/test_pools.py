@@ -23,6 +23,8 @@ sys.path.insert(0, str(REPO / "lib"))
 from codic.capacity import Capacity, usage_from  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
+from codic_fleet import fleet_capacity as fc  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -120,7 +122,7 @@ def cfg(**kw):
 # -- concurrency limits ----------------------------------------------------
 def t_global_limit(tmp):
     f = new_codic(tmp, cfg(glob=2))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     for i in ("1", "2", "3", "4"):
         add(c, i)
     ok = 0
@@ -136,7 +138,7 @@ def t_global_limit(tmp):
 def t_model_limit(tmp):
     # m-fast concurrency 1: two tickets spread across m-fast then m-strong
     f = new_codic(tmp, cfg(fast_limit=1))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1"); add(c, "2")
     a = claim(c, "1"); b = claim(c, "2")
     assert a.result["model"] == "m-fast", a.result
@@ -148,7 +150,7 @@ def t_model_limit(tmp):
 def t_provider_shared_limit(tmp):
     # only m-strong eligible; acct1 shared limit 1 -> second claim rejected
     f = new_codic(tmp, cfg(impl_models='["m-strong"]', acct_limit=1))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1"); add(c, "2")
     claim(c, "1")
     try:
@@ -163,7 +165,7 @@ def t_reserved_capacity(tmp):
     # Implementers can use their 2 reserved + shared(0) = 2; a 3rd implementer
     # is blocked because the reviewer's reserved slot is not consumable.
     f = new_codic(tmp, cfg(glob=3, impl_reserved=2, rev_reserved=1, impl_limit=8))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     for i in ("1", "2", "3"):
         add(c, i)
     ok = 0
@@ -178,7 +180,7 @@ def t_reserved_capacity(tmp):
 # -- eligibility, provider state, spend ------------------------------------
 def t_eligibility_order(tmp):
     f = new_codic(tmp, cfg())
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     out = claim(c, "1")
     assert out.result["model"] == "m-fast", out.result   # first eligible wins
@@ -186,7 +188,7 @@ def t_eligibility_order(tmp):
 
 def t_no_unauthorized_paid(tmp):
     f = new_codic(tmp, cfg(impl_models='["m-strong"]', strong_paid="true", acct_spend="false"))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     try:
         claim(c, "1"); raise AssertionError("must not escalate to unauthorized paid model")
@@ -197,7 +199,7 @@ def t_no_unauthorized_paid(tmp):
 
 def t_provider_unavailable(tmp):
     f = new_codic(tmp, cfg(impl_models='["m-fast"]', local_avail="false"))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     try:
         claim(c, "1"); raise AssertionError("unavailable provider must block its model")
@@ -208,7 +210,7 @@ def t_provider_unavailable(tmp):
 
 def t_quota_exhausted(tmp):
     f = new_codic(tmp, cfg(impl_models='["m-fast"]', local_quota="exhausted"))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     try:
         claim(c, "1"); raise AssertionError("exhausted quota must block its model")
@@ -219,7 +221,7 @@ def t_quota_exhausted(tmp):
 def t_quota_unknown_is_not_blocked(tmp):
     # unknown quota is not a fabricated limit: work still proceeds
     f = new_codic(tmp, cfg(impl_models='["m-fast"]', local_quota="unknown"))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     assert claim(c, "1").result["model"] == "m-fast"
 
@@ -227,7 +229,7 @@ def t_quota_unknown_is_not_blocked(tmp):
 # -- resources -------------------------------------------------------------
 def t_resource_exclusive(tmp):
     f = new_codic(tmp, cfg(impl_resources='["gpu0"]'))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1"); add(c, "2")
     claim(c, "1")
     try:
@@ -238,7 +240,7 @@ def t_resource_exclusive(tmp):
 
 def t_resource_released_on_completion(tmp):
     f = new_codic(tmp, cfg(impl_resources='["gpu0"]'))
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     cl = claim(c, "1")
     assert usage_from(c.state()).resources.get("gpu0") == 1
@@ -253,7 +255,7 @@ def t_resource_released_on_completion(tmp):
 # -- ledger lifecycle / restart --------------------------------------------
 def t_slot_held_then_released(tmp):
     f = new_codic(tmp, cfg())
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1")
     cl = claim(c, "1")
     assert usage_from(c.state()).global_used == 1
@@ -264,11 +266,11 @@ def t_slot_held_then_released(tmp):
 
 def t_restart_recomputes_usage(tmp):
     f = new_codic(tmp, cfg())
-    c = Controller(f)
+    c = fleet_install(Controller(f))
     add(c, "1"); add(c, "2")
     claim(c, "1"); claim(c, "2")
     # a fresh controller (restart) derives the same usage from the journal
-    c2 = Controller(f)
+    c2 = fleet_install(Controller(f))
     assert usage_from(c2.state()).global_used == 2
     # and the limit still holds after restart
     add(c2, "3")
@@ -283,10 +285,10 @@ def t_restart_recomputes_usage(tmp):
 def t_failed_launch_no_leak(tmp):
     # a claim reserves a slot; if the worker never runs and the lease expires,
     # reconciliation releases it (no permanent capacity leak).
-    from codic.backend import NoneBackend
-    from codic.reconciler import reconcile
+    from codic_fleet.backend import NoneBackend
+    from codic_fleet.reconciler import reconcile
     f = new_codic(tmp, cfg(glob=1))
-    c = Controller(f, lease_ttl_secs=1)
+    c = fleet_install(Controller(f, lease_ttl_secs=1))
     add(c, "1"); add(c, "2")
     claim(c, "1")
     assert usage_from(c.state()).global_used == 1
@@ -307,10 +309,10 @@ def t_independence_selection(tmp):
     cap = Capacity.load(f.capacity_path)
     u = usage_from(State())
     # implementer used family "fast"; reviewer must pick a different family
-    m = cap.select_model("reviewer", u, differ_families={"fast"})
+    m = fc.select_model(cap, "reviewer", u, differ_families={"fast"})
     assert m == "m-strong", m
     # with no family constraint, reviewer prefers its first eligible model
-    assert cap.select_model("reviewer", u) == "m-strong"
+    assert fc.select_model(cap, "reviewer", u) == "m-strong"
 
 
 def _future(secs):

@@ -1,12 +1,15 @@
 # ADR 0001: Codicil mission, Core/Fleet boundaries, and enforcement split
 
 Status: conditionally approved 2026-12-15; revised same day to incorporate the
-review requirements. Phase 1 and Phase 2 design authorized; implementation and
-live-state migration not authorized.
+review requirements. Implementation is complete on `phase5-policy-lifecycle`
+(validation green; see `docs/validation/PRE-CUTOVER-ACCEPTANCE.md`). Live-state
+migration remains not authorized; production cutover needs a separate
+maintainer decision.
 Date: 2026-12-15.
 Deciders: maintainer (decision), architect analysis (proposal).
 Related: `codicil-v2/SPEC.md` (historical), `REFACTOR-PLAN.md` (execution plan),
-`docs/design/` (this ADR's detailed design deliverables), `AUDIT.md` (historical).
+`docs/design/` (this ADR's detailed design deliverables),
+`docs/history/AUDIT-v2.md` (historical).
 
 ## Context
 

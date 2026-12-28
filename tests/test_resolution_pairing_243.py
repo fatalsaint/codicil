@@ -23,9 +23,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import agent_worker, worktree  # noqa: E402
+from codic_fleet import agent_worker, worktree  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
 from codic.paths import Codic  # noqa: E402
+from codic_fleet import install as fleet_install  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -117,7 +118,7 @@ def rig(tmp, *, pairing=""):
     (f.repo / "same.txt").write_text("BASE\n")
     git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "add", "-A")
     git(f.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "base")
-    return f, Controller(f)
+    return f, fleet_install(Controller(f))
 
 
 def add_approved(c, tid, commit, files):
@@ -272,8 +273,8 @@ def t_mechanical_delta_carries_verdict(tmp):
         assert "delta author" in str(e), e
     # the runner's authoritative approve template must carry the SAME
     # binding the carve-out demands, or the approver is in a refusal loop
-    from codic.backend import MockBackend
-    from codic.runner import Runner
+    from codic_fleet.backend import MockBackend
+    from codic_fleet.runner import Runner
     r = Runner(c, MockBackend(f.sessions_dir), cwd=str(f.root),
                max_workers=2, bin_path=BIN)
     cmd = r._submission_command("approve", c.state().get("T24"),
@@ -298,8 +299,8 @@ def t_mechanical_delta_carries_verdict(tmp):
 # -- (d) dispatch-time exclusion + prompt provenance -------------------------
 
 def t_dispatch_and_prompt(tmp):
-    from codic.backend import MockBackend
-    from codic.runner import Runner, _differ_families
+    from codic_fleet.backend import MockBackend
+    from codic_fleet.runner import Runner, _differ_families
     f, c = rig(tmp, pairing=POLICY_ON)
     impl, _ = to_conflict(f, c)
     rec, res = resolve(f, tmp / "rec", impl)
@@ -312,7 +313,7 @@ def t_dispatch_and_prompt(tmp):
     assert "sol" in excl, excl   # no sol reviewer may be dispatched
     # knob off: same state, no delta party
     f.policy_path.write_text(POLICY_OFF)
-    c2 = Controller(f)
+    c2 = fleet_install(Controller(f))
     r2 = Runner(c2, MockBackend(f.sessions_dir), cwd=str(f.root),
                 max_workers=2, bin_path=BIN)
     t2 = c2.state().get("T24")
@@ -324,7 +325,7 @@ def t_dispatch_and_prompt(tmp):
     f.capacity_path.write_text(CAP.replace(
         "[harness]",
         "[policy]\nstrict_family_separation = false\n[harness]"))
-    c3 = Controller(f)
+    c3 = fleet_install(Controller(f))
     r3 = Runner(c3, MockBackend(f.sessions_dir), cwd=str(f.root),
                 max_workers=2, bin_path=BIN)
     t3 = c3.state().get("T24")

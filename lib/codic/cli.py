@@ -18,19 +18,37 @@ import json
 import os
 import shutil
 import signal
-import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
 
-from . import (__version__, attloop, contracts, eligibility, handoff, laws,
+from . import (__version__, contracts, eligibility, laws,
                model, projections, resources as res_mod)
-from .controller import Controller, Outcome, Rejection
+from .controller import Controller, Outcome, Rejection, _parse
+from .fs import now_utc
 from .journal import Journal, JournalError
 from .paths import Codic
 
 MAINT = {"role": "maintainer", "id": "cli"}
+
+# Composition hook registry: Fleet installs its admission hooks here (at CLI
+# composition time) so every Controller the CLI builds carries Fleet policy
+# — monetary admission (codic_fleet.spend) and execution admission
+# (codic_fleet.exec_admission). Core never imports Fleet; an empty registry
+# means a Core-only deployment, where claims carry no capacity or monetary
+# admission (declared-mode behavior).
+CONTROLLER_HOOKS: list = []
+
+
+def _controller(f, **kw) -> Controller:
+    """Build a Controller and apply the composition hooks. The single place
+    the CLI obtains a Controller, so Fleet policy can never be bypassed by
+    an operator verb in a Fleet deployment."""
+    c = Controller(f, **kw)
+    for hook in CONTROLLER_HOOKS:
+        hook(c)
+    return c
 
 
 def _codic(args) -> Codic:
@@ -60,7 +78,7 @@ def cmd_init(f: Codic, a) -> int:
 
 
 def cmd_ticket_add(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.add_ticket(_op(a), a.id, title=a.title, role=a.role,
                               question=a.question, acceptance=a.accept,
                               files=a.file or [], deps=a.blocked_by or [],
@@ -78,7 +96,7 @@ def cmd_ticket_add(f: Codic, a) -> int:
 
 
 def cmd_ticket_scope(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     g = getattr(a, "guidance", "") or ""
     if getattr(a, "guidance_file", ""):
         g = Path(a.guidance_file).read_text(errors="replace")
@@ -89,7 +107,7 @@ def cmd_ticket_scope(f: Codic, a) -> int:
 
 
 def cmd_ticket_qualify(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     g = getattr(a, "guidance", "") or ""
     if getattr(a, "guidance_file", ""):
         g = Path(a.guidance_file).read_text(errors="replace")
@@ -105,13 +123,13 @@ def cmd_ticket_qualify(f: Codic, a) -> int:
 
 
 def cmd_ticket_qual_override(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.qual_override(_op(a), a.id, by=a.by, reason=a.reason,
                                  actor=MAINT))
 
 
 def cmd_ticket_amend(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     if getattr(a, "clear_producer", False):
         if any(v not in (None, [], "") for v in (
                 a.question, a.accept, a.file, a.blocked_by, a.resource,
@@ -121,7 +139,8 @@ def cmd_ticket_amend(f: Codic, a) -> int:
                 getattr(a, "workload_timeout", None),
                 getattr(a, "amend_file", ""), getattr(a, "priority", None),
                 getattr(a, "profile", None))) or \
-                getattr(a, "replace_files", False) is True:
+                getattr(a, "replace_files", False) is True or \
+                getattr(a, "procedural", False) is True:
             print("ticket amend: --clear-producer cannot be combined with "
                   "contract edits; run them as separate ops", file=sys.stderr)
             return 2
@@ -149,20 +168,21 @@ def cmd_ticket_amend(f: Codic, a) -> int:
                                 requires_device=getattr(a, "requires_device",
                                                         None),
                                 evidence_only=getattr(a, "evidence_only",
-                                                      None)))
+                                                      None),
+                                procedural=getattr(a, "procedural", False)))
 
 
 def cmd_ticket_profile(f: Codic, a) -> int:
-    return _emit(Controller(f).set_profile(_op(a), a.id, profile=a.profile,
+    return _emit(_controller(f).set_profile(_op(a), a.id, profile=a.profile,
                                            actor=MAINT))
 
 
 def cmd_ticket_priority(f: Codic, a) -> int:
-    return _emit(Controller(f).set_priority(_op(a), a.id, priority=a.priority, actor=MAINT))
+    return _emit(_controller(f).set_priority(_op(a), a.id, priority=a.priority, actor=MAINT))
 
 
 def cmd_ticket_show(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     state = c.state()
     t = state.get(a.id)
     if t is None:
@@ -188,7 +208,7 @@ def cmd_ticket_move(f: Codic, a) -> int:
 
 
 def cmd_claim(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     tid = a.id
     if tid is None or a.next:
         ready = _ready_ids(c)
@@ -215,7 +235,7 @@ def _payload_text(inline: str, path: str) -> str | None:
 
 
 def cmd_submit(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     evidence = _payload_text(a.evidence, getattr(a, "evidence_file", ""))
     if evidence is None:
         print(f"submit: cannot read --evidence-file {a.evidence_file}",
@@ -226,45 +246,11 @@ def cmd_submit(f: Codic, a) -> int:
                           actor={"role": a.role, "id": a.worker}))
 
 
-def cmd_evidence(f: Codic, a) -> int:
-    """#256: run one gate command HERE (the implementer's worktree) and
-    record its result - exit code, output, and the tree bytes it ran
-    against - for the next finalize to ingest into the submission
-    evidence. Ticket and epoch default to the worker session's
-    CODIC_TICKET/CODIC_EPOCH, so an implementer needs no ledger identity
-    beyond its own environment."""
-    from . import attachments
-    tid = a.id or os.environ.get("CODIC_TICKET", "")
-    epoch = (a.epoch if a.epoch is not None
-             else os.environ.get("CODIC_EPOCH", ""))
-    if not tid or not str(epoch).isdigit():
-        print("evidence attach: no ticket/epoch context - pass <id> --epoch N "
-              "or run inside a worker session", file=sys.stderr)
-        return 2
-    cwd = Path.cwd()
-    t0 = time.time()
-    try:
-        cp = subprocess.run(["bash", "-lc", a.cmd], cwd=str(cwd),
-                            capture_output=True, text=True, timeout=a.timeout)
-        code = cp.returncode
-        out = (cp.stdout or "") + ("" if not (cp.stderr or "") else
-                                   ("\n" if cp.stdout else "") + (cp.stderr or ""))
-    except subprocess.TimeoutExpired:
-        code, out = 124, f"<attachment: timed out after {a.timeout}s>"
-    head, clean = attachments.head_state(cwd)
-    rec = attachments.record(f, tid, int(epoch), cmd=a.cmd, exit_code=code,
-                             output=out, head=head, clean=clean,
-                             tree=attachments.tree_sha(cwd),
-                             duration=time.time() - t0)
-    print(json.dumps({"ok": True, "record": rec.name, "ticket": str(tid),
-                      "epoch": int(epoch), "exit": code, "bytes": len(out),
-                      "bound": "decided-at-collect"}, sort_keys=True))
-    return 0 if code == 0 else 1
 
 
 def cmd_scope(f: Codic, a) -> int:
     from . import model, planning
-    c = Controller(f)
+    c = _controller(f)
     if a.action == "show":
         t = c.state().get(a.id)
         if t is None:
@@ -317,71 +303,45 @@ def cmd_scope(f: Codic, a) -> int:
 
 
 def cmd_attempt_fail(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.attempt_fail(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
                                 reason=a.reason, actor={"role": a.role, "id": a.worker},
                                 substantive=getattr(a, "substantive", False)))
 
 
 def cmd_heartbeat(f: Codic, a) -> int:
-    c = Controller(f, lease_ttl_secs=a.lease_ttl)
+    c = _controller(f, lease_ttl_secs=a.lease_ttl)
     return _emit(c.heartbeat(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
                              actor={"role": a.role, "id": a.worker}))
 
 
+def cmd_escalate(f: Codic, a) -> int:
+    """#283: non-failing infrastructure escalation by the lease holder.
+    Opens a visible decision for Operations; lease and window wait are
+    untouched. See Controller.escalate."""
+    c = _controller(f)
+    try:
+        out = c.escalate(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
+                         reason=a.reason,
+                         actor={"role": a.role, "id": a.worker})
+    except Rejection as e:
+        print(json.dumps({"ok": False, "reason": str(e)}, sort_keys=True))
+        return 1
+    return _emit(out)
+
+
 def cmd_checkpoint(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     return _emit(c.checkpoint(_op(a), a.id, worker=a.worker, lease_epoch=a.epoch,
                               note=a.note, actor={"role": a.role, "id": a.worker}))
 
 
 def cmd_quarantine(f: Codic, a) -> int:
-    return _emit(Controller(f).quarantine(_op(a), a.id, reason=a.reason, actor=MAINT))
+    return _emit(_controller(f).quarantine(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
-def cmd_reconcile(f: Codic, a) -> int:
-    from . import backend as backend_mod
-    from .reconciler import reconcile
-    c = Controller(f, lease_ttl_secs=a.lease_ttl)
-    report = reconcile(c, backend_mod.get_backend(a.backend, f), now=a.now or None)
-    print(json.dumps(report, sort_keys=True))
-    return 0
 
 
-def cmd_run(f: Codic, a) -> int:
-    from . import backend as backend_mod
-    from .merge import GitMergeBackend, MockMergeBackend
-    from .runner import Runner
-    c = Controller(f, lease_ttl_secs=a.lease_ttl)
-    backend_name = a.backend or str(c.capacity.harness.get("backend", ""))
-    if backend_name not in ("mock", "herdr", "none"):
-        print("run: no backend configured; pass --backend or set [harness].backend",
-              file=sys.stderr)
-        return 2
-    if backend_name == "herdr":
-        if not c.capacity.real_agent_ready():
-            print("run: [harness].backend=herdr but no real coding agent is configured "
-                  "(every model needs agent_model and a [coding_agents.<kind>].launch); "
-                  "refusing to fall back to mock", file=sys.stderr)
-            return 2
-        be = backend_mod.get_backend("herdr", f)
-        if getattr(be, "name", "") != "herdr":
-            print("run: herdr is not available in PATH", file=sys.stderr)
-            return 2
-        from .harness import AgentBackend
-        hc = c.capacity.harness
-        be = AgentBackend(session=str(hc.get("herdr_session", "")),
-                          workspace=str(hc.get("workspace", "codic")),
-                          start_timeout_secs=int(
-                              hc.get("start_timeout_secs", 60) or 60))
-        merge = GitMergeBackend(f.repo)
-    else:
-        be = backend_mod.get_backend(backend_name, f)
-        merge = MockMergeBackend(f.sessions_dir / "refs")
-    r = Runner(c, be, control=a.control, cwd=a.cwd or str(f.repo),
-               max_workers=a.max_workers, merge_backend=merge)
-    r.run(interval=a.interval, max_ticks=a.max_ticks)
-    return 0
 
 
 def _exec_mode() -> str:
@@ -394,41 +354,10 @@ def _agent_env(f: Codic) -> None:
     os.environ.setdefault("CODIC_BIN", shutil.which("codic") or str(Path(sys.argv[0]).resolve()))
 
 
-def cmd_worker(f: Codic, a) -> int:
-    mode = _exec_mode()
-    if mode == "real":
-        from .agent_worker import run_worker
-        return run_worker()
-    if mode == "mock":
-        from .mock_worker import run_worker
-        return run_worker()
-    print("worker: CODIC_EXECUTION is unset; workers are launched by `codic run`/`codic boot`",
-          file=sys.stderr)
-    return 2
 
 
-def cmd_reviewer(f: Codic, a) -> int:
-    mode = _exec_mode()
-    if mode == "real":
-        from .agent_worker import run_reviewer
-        return run_reviewer()
-    if mode == "mock":
-        from .mock_worker import run_reviewer
-        return run_reviewer()
-    print("reviewer: CODIC_EXECUTION is unset", file=sys.stderr)
-    return 2
 
 
-def cmd_approver(f: Codic, a) -> int:
-    mode = _exec_mode()
-    if mode == "real":
-        from .agent_worker import run_approver
-        return run_approver()
-    if mode == "mock":
-        from .mock_worker import run_approver
-        return run_approver()
-    print("approver: CODIC_EXECUTION is unset", file=sys.stderr)
-    return 2
 
 
 def _findings(a) -> tuple[list[str], str]:
@@ -445,7 +374,7 @@ def _findings(a) -> tuple[list[str], str]:
 
 
 def cmd_verdict(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     findings, bad = _findings(a)
     if bad:
         print(f"verdict: cannot read {bad}", file=sys.stderr)
@@ -459,7 +388,7 @@ def cmd_verdict(f: Codic, a) -> int:
 def cmd_accept(f: Codic, a) -> int:
     """Close a milestone/project acceptance gate. Corrective proposals are
     applied through the normal proposal/authority path after a rejection."""
-    c = Controller(f)
+    c = _controller(f)
     actor = {"role": a.role, "id": a.actor_id or a.worker}
     try:
         evidence = (Path(a.evidence_file).read_text(errors="replace")
@@ -470,7 +399,12 @@ def cmd_accept(f: Codic, a) -> int:
                               decision=a.decision, reason=a.reason,
                               evidence=evidence, commit=a.commit, actor=actor)
     corrective = None
-    if a.decision == "reject" and getattr(a, "corrective_file", ""):
+    # #273: corrective planning follows a SUBSTANTIVE rejection only. When
+    # the controller overrode the decision as stale (objective scope moved),
+    # the assessment was administratively invalidated - its corrective
+    # proposals are evidence about a product that no longer exists.
+    if (a.decision == "reject" and getattr(a, "corrective_file", "")
+            and not out.result.get("stale")):
         try:
             data = json.loads(Path(a.corrective_file).read_text())
             prop = c.propose(_op(a) + "-corrective",
@@ -488,7 +422,7 @@ def cmd_accept(f: Codic, a) -> int:
 
 
 def cmd_approve(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     findings, bad = _findings(a)
     if bad:
         print(f"approve: cannot read {bad}", file=sys.stderr)
@@ -500,211 +434,62 @@ def cmd_approve(f: Codic, a) -> int:
 
 
 def cmd_requeue(f: Codic, a) -> int:
-    return _emit(Controller(f).requeue(_op(a), a.id, reason=a.reason, actor=MAINT))
+    return _emit(_controller(f).requeue(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
 def cmd_hold(f: Codic, a) -> int:
-    return _emit(Controller(f).hold(_op(a), a.id, reason=a.reason, actor=MAINT))
+    return _emit(_controller(f).hold(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
-def cmd_resolve(f: Codic, a) -> int:
-    """Integration recovery surface (issue #142): show state, claim the
-    resolver role, submit a resolution for focused re-review, or escalate a
-    non-mechanical conflict back to implementation."""
-    from . import worktree
-    c = Controller(f)
-    integrator = str(a.integrator or "").strip()
-    actor = {"role": "integrator", "id": integrator or "integrator"}
-    if a.action == "show":
-        t = c.state().get(a.id)
-        if t is None:
-            print(json.dumps({"ok": False, "error": f"no ticket {a.id}"}))
-            return 2
-        print(json.dumps({"integration": dict(t.integration), "ok": True,
-                          "status": t.status, "ticket": a.id}, sort_keys=True))
-        return 0
-    if a.action == "claim":
-        if not integrator:
-            print(json.dumps({"ok": False, "error": "--integrator is required"}))
-            return 2
-        return _emit(c.recover_claim(_op(a), a.id, integrator=integrator,
-                                     actor=actor))
-    if a.action == "escalate":
-        if not integrator:
-            print(json.dumps({"ok": False, "error": "--integrator is required"}))
-            return 2
-        return _emit(c.resolve_escalate(_op(a), a.id, integrator=integrator,
-                                        reason=a.reason, actor=actor))
-    # submit: validate the mechanical rules before the transition. The agent
-    # commits in its recovery worktree, so collect the objects from CWD.
-    if not integrator:
-        print(json.dumps({"ok": False, "error": "--integrator is required"}))
-        return 2
-    t = c.state().get(a.id)
-    integ = dict((t.integration or {}) if t else {})
-    sha = str(a.commit or "").strip()
-    cwd = Path.cwd()
-    workdir = cwd if (cwd / ".git").exists() else None
-    if workdir is not None:
-        worktree.fetch_into(f.repo, cwd, sha)
-    base = str(integ.get("recover_base") or integ.get("base") or "")
-    if not base:
-        base = subprocess.run(
-            ["git", "-C", str(f.repo), "rev-parse",
-             c.capacity.integration_branch],
-            capture_output=True, text=True).stdout.strip()
-    problems = worktree.validate_resolution(f.repo, workdir, sha,
-                                            str(integ.get("impl_commit") or ""),
-                                            base,
-                                            list(integ.get("conflict_paths") or []))
-    if problems:
-        print(json.dumps({"errors": problems, "ok": False}, sort_keys=True))
-        return 2
-    evidence = _payload_text(a.evidence, getattr(a, "evidence_file", ""))
-    if evidence is None:
-        print(f"resolve: cannot read --evidence-file {a.evidence_file}",
-              file=sys.stderr)
-        return 2
-    # #243: the mechanical/substantive call is computed HERE, from git, not
-    # trusted from the caller: the comparison runs against the
-    # already-reviewed implementation inside the validated objects.
-    impl_c = str(integ.get("impl_commit") or "")
-    try:
-        substantive = not (impl_c and
-                           worktree.delta_is_mechanical(f.repo, impl_c, sha,
-                                                        target=base))
-    except Exception:  # noqa: BLE001 - conservative
-        substantive = True
-    return _emit(c.resolve_submit(_op(a), a.id, integrator=integrator,
-                                  commit=sha, evidence=evidence,
-                                  model=getattr(a, "model", ""),
-                                  substantive=substantive,
-                                  actor=actor))
 
 
-def cmd_launch(f: Codic, a) -> int:
-    """`codic launch clear <id>`: after repairing the environment, re-enable
-    claims for a ticket whose consecutive launch failures paused them
-    (#140). A successful launch also clears the counter on its own."""
-    from . import fs
-    from .runner import read_launch_failures
-    notes = read_launch_failures(f)
-    cleared = a.id in notes
-    if cleared:
-        del notes[a.id]
-        d = f.state / "lifecycle"
-        d.mkdir(parents=True, exist_ok=True)
-        fs.atomic_write(d / "launch.json", json.dumps(notes, sort_keys=True))
-    print(json.dumps({"cleared": cleared, "ok": True, "ticket": a.id},
-                     sort_keys=True))
-    return 0
 
 
-def cmd_attempts(f: Codic, a) -> int:
-    """`codic attempts clear <id>`: re-enable dispatch for a ticket paused
-    by consecutive non-substantive attempt failures (#158). Amending the
-    contract already re-opens attempts (a new digest restarts the chain);
-    use this when retrying the unchanged contract is now reasonable. Also
-    re-arms architect scoping paused by repeated launch failures (#169)."""
-    from .runner import clear_scope_retries
-    cleared = attloop.clear(f, a.id)
-    scoped = clear_scope_retries(f, a.id)
-    print(json.dumps({"cleared": cleared or scoped, "ok": True, "ticket": a.id},
-                     sort_keys=True))
-    return 0
 
 
 def cmd_resume(f: Codic, a) -> int:
     # `codic resume` (no id) resumes the fleet; `codic resume <id>` the ticket.
     if not getattr(a, "id", None):
-        return _emit(Controller(f).fleet_control(_op(a), admission="running", actor=MAINT))
-    return _emit(Controller(f).resume(_op(a), a.id, actor=MAINT))
+        return _emit(_controller(f).fleet_control(_op(a), admission="running", actor=MAINT))
+    return _emit(_controller(f).resume(_op(a), a.id, actor=MAINT))
 
 
 def cmd_cancel(f: Codic, a) -> int:
-    return _emit(Controller(f).cancel(_op(a), a.id, reason=a.reason, actor=MAINT))
+    return _emit(_controller(f).cancel(_op(a), a.id, reason=a.reason, actor=MAINT))
 
 
 def cmd_fleet(f: Codic, a) -> int:
-    return _emit(Controller(f).fleet_control(_op(a), admission=a.action, actor=MAINT))
+    return _emit(_controller(f).fleet_control(_op(a), admission=a.action, actor=MAINT))
 
 
 def _ready_ids(c: Controller) -> list[str]:
     from . import eligibility, planning
     ready = eligibility.claimable(c.state())
-    if c.capacity.qualification_enforced:
+    if c.capacity.qualification_enforced \
+            and c.policy.precond_mode != "declared":
         # #179: `claim --next` must not pick a ticket the claim gate will
         # refuse; the unqualified stay visible on the board, off the queue.
         # #240: mechanical gate kinds ARE queue-ready - claim admits them
         # without qualification (ticket_qualify refuses to issue one).
+        # #288: declared mode retires the gate at claim too, so the
+        # ready queue must not filter on it either.
         ready = [t for t in ready if planning.skips_qualification(t)
                  or not planning.qualification_block(t)]
     return [t.id for t in ready]
 
 
 def cmd_board(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     state = c.state()
     projections.render(f, state, capacity=c.capacity)
     print(f.board_path.read_text())
     return 0
 
 
-def cmd_status(f: Codic, a) -> int:
-    c = Controller(f)
-    state = c.state()
-    counts: dict[str, int] = {}
-    for t in state.tickets.values():
-        key = "ready" if model.is_ready(state, t) else (
-            "blocked" if model.is_blocked(state, t) else t.status)
-        counts[key] = counts.get(key, 0) + 1
-    memo = eligibility.effective_priorities(state)
-    ordered = eligibility.priority_order(state, state.tickets.values(), memo)
-    from .runner import read_launch_failures, read_orphans
-    orph = read_orphans(f)
-    lfail = read_launch_failures(f)
-    alnotes = attloop.read(f)
-    tickets = [
-        {"id": t.id, "status": t.status,
-         "orphaned": (t.status == "implementing"
-                      and f"{t.id}|e{t.lease_epoch}" in orph),
-         "launch_blocked": (int((lfail.get(t.id) or {}).get("count") or 0)
-                            >= model.LAUNCH_LIMIT),
-         "attempt_loop": int((alnotes.get(t.id) or {}).get("count") or 0)
-                         or None,
-         "orphaned_commit": dict(t.orphaned) or None,
-         "integration": (dict(t.integration) if t.integration else None),
-         "reservations": list(t.res_paths),
-         "declared": t.priority,
-         "declared_class": (t.priority_class
-                            or c.capacity.priority_class_name(t.priority)),
-         "effective": memo.get(t.id, t.priority),
-         "effective_class": c.capacity.priority_class_name(
-             memo.get(t.id, t.priority)),
-         "profile": t.profile or c.capacity.profile_default,
-         "profile_effective": model.effective_profile(
-             t, c.capacity.profile_default),
-         "model_degraded": dict(t.degraded) or None,
-         "scope_fail": dict(t.scope_fail) or None,
-         "escalations": t.escalations}
-        for t in ordered
-    ]
-    print(json.dumps({
-        "admission": state.admission, "law_rev": state.law_rev,
-        "seq": state.seq, "counts": counts,
-        "priorities": {"default": c.capacity.priority_default,
-                       "classes": c.capacity.priority_classes,
-                       "tickets": tickets},
-        "profiles": {"default": c.capacity.profile_default,
-                     "configured": {n: {s: v for s, v in p.items() if v}
-                                    for n, p in c.capacity.profiles.items()},
-                     "max_escalations": c.capacity.max_escalations},
-    }, sort_keys=True))
-    return 0
 
 
 def cmd_resources(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     state = c.state()
     cap = c.capacity
     out: dict[str, dict] = {}
@@ -723,197 +508,155 @@ def cmd_resources(f: Codic, a) -> int:
             "sup": e.get("sup"),
             "deadline": e.get("deadline", ""),
             "reason": e.get("reason", ""),
+            "windows": e.get("windows", {}),
         }
     print(json.dumps(out, sort_keys=True))
     return 0
 
 
+# -- execution-scoped resource windows (#267/#268) --------------------------
+
+
+def cmd_window(f: Codic, a) -> int:
+    """Execution-scoped acquisition: an agent takes a resource for one
+    bounded workload instead of for the whole assignment. The lease fence
+    authenticates every call; waiting for a busy resource is a bounded
+    blocking poll, never a busy loop."""
+    import time as _time
+    c = _controller(f)
+    if a.action == "status":
+        state = c.state()
+        wins = []
+        for name, e in sorted(state.resource_ledger.items()):
+            for sess, w in (e.get("windows") or {}).items():
+                if a.ticket and w.get("ticket") != a.ticket:
+                    continue
+                wins.append({"resource": name, "ticket": w.get("ticket"),
+                             "session": sess, "epoch": w.get("epoch"),
+                             "opened_at": w.get("at", "")})
+            queue = [{"ticket": x.get("ticket"), "session": x.get("session"),
+                      "epoch": x.get("epoch"), "queued_at": x.get("at", ""),
+                      "position": i + 1}
+                     for i, x in enumerate(e.get("window_queue") or [])
+                     if not a.ticket or x.get("ticket") == a.ticket]
+            if queue:
+                wins.append({"resource": name, "queue": queue,
+                             "last_close": e.get("window_closed_at", "")})
+        print(json.dumps({"windows": wins}, sort_keys=True))
+        return 0
+    if a.action == "cancel":
+        try:
+            out = c.window_dequeue(_op(a), a.ticket, resource=a.resource,
+                                   lease_epoch=a.epoch, worker=a.worker,
+                                   actor={"role": a.role, "id": a.worker})
+        except Rejection as e:
+            print(json.dumps({"ok": False, "reason": str(e)}, sort_keys=True))
+            return 1
+        return _emit(out)
+    if a.action == "open":
+        op = _op(a)
+        deadline = _time.monotonic() + max(0, a.wait)
+        if a.wait > 0:
+            # #277: waiting takes a durable FIFO place BEFORE polling, so
+            # acquisition order is journal order - an aggressive poller
+            # cannot jump the queue, and the place survives restarts.
+            try:
+                c.window_enqueue(op + "-wait", a.ticket,
+                                 resource=a.resource, worker=a.worker,
+                                 lease_epoch=a.epoch,
+                                 actor={"role": a.role, "id": a.worker})
+            except Rejection as e:
+                msg = str(e)
+                if "already holds a window" in msg:
+                    pass        # already acquired: fall through to open
+                elif "already queued" in msg:
+                    pass        # place retained from an earlier attempt
+                else:
+                    print(json.dumps({"ok": False, "reason": msg},
+                                     sort_keys=True))
+                    return 1
+        while True:
+            try:
+                out = c.window_open(op, a.ticket, resource=a.resource,
+                                    worker=a.worker, lease_epoch=a.epoch,
+                                    actor={"role": a.role, "id": a.worker})
+                print(json.dumps({"ok": True, "op": "committed",
+                                  "seq": out.seq, **out.result},
+                                 sort_keys=True), flush=True)
+                break
+            except Rejection as e:
+                msg = str(e)
+                if "already holds a window" in msg:
+                    # an agent re-running open after a crash resumes the
+                    # wait on its existing window instead of failing
+                    break
+                if "refused:" in msg and _time.monotonic() < deadline:
+                    _time.sleep(a.interval)     # busy: bounded poll, not a spin
+                    continue
+                print(json.dumps({"ok": False, "reason": msg},
+                                 sort_keys=True))
+                return 1
+        # the reservation is durable; the runner now brings the lane up
+        # (pre-exec hooks). Wait for ready so the workload starts on a
+        # prepared device, not alongside a still-running hook.
+        if a.wait == 0:
+            e = c.state().resource_ledger.get(a.resource, {})
+            print(json.dumps({"ok": True, "resource": a.resource,
+                              "phase": e.get("phase", "")}, sort_keys=True))
+            return 0
+        while True:
+            e = c.state().resource_ledger.get(a.resource, {})
+            phase = e.get("phase", "")
+            if phase == "ready":
+                print(json.dumps({"ok": True, "resource": a.resource,
+                                  "phase": "ready"}, sort_keys=True))
+                return 0
+            if phase in ("quarantined", "draining"):
+                print(json.dumps({"ok": False, "resource": a.resource,
+                                  "phase": phase,
+                                  "reason": e.get("reason", "")},
+                                 sort_keys=True))
+                return 1
+            if _time.monotonic() >= deadline:
+                print(json.dumps({
+                    "ok": False, "resource": a.resource, "phase": phase,
+                    "reason": f"window reserved but lane not ready within "
+                              f"{a.wait}s; keep waiting with 'codic window "
+                              f"status', or release with 'codic window "
+                              f"close {a.ticket} --resource {a.resource} "
+                              f"--worker {a.worker} --epoch {a.epoch}'"},
+                    sort_keys=True))
+                return 1
+            _time.sleep(a.interval)
+    if a.action == "close":
+        try:
+            out = c.window_close(_op(a), a.ticket, resource=a.resource,
+                                 lease_epoch=a.epoch, worker=a.worker,
+                                 actor={"role": a.role, "id": a.worker})
+        except Rejection as e:
+            print(json.dumps({"ok": False, "reason": str(e)}, sort_keys=True))
+            return 1
+        return _emit(out)
+    return 2
+
+
 # -- #248: authenticated handoff + authoritative read-only queries ---------
 
-def admission_view(f: Codic, res: str):
-    """Shared fail-closed admission answer for the CLI AND the socket:
-    (view, None) when the journal is readable and the resource is known,
-    else (None, reason). Missing journal, unreadable state, or unknown
-    resource is never an admit."""
-    try:
-        c = Controller(f)
-        if not f.events_dir.exists():
-            return None, f"admission-unknown: no journal at {f.events_dir}"
-        state = c.state()
-        if res not in state.resource_ledger \
-                and res not in c.capacity.resources:
-            return None, ("admission-unknown: no such resource in capacity "
-                          "or ledger")
-        return handoff.admission(state, res), None
-    except Exception as e:
-        return None, f"admission-unknown: {e}"
 
 
-def cmd_handoff_verify(f: Codic, a) -> int:
-    """Verify a supervisor handoff against the authoritative journal. The
-    reason for every refusal is recorded in the reply (signature,
-    stale-epoch, future-epoch, quarantine-drift, fenced-since-issue,
-    drain-drift, unknown-ticket)."""
-    state = Controller(f).state()
-    ok, reason, payload = handoff.verify(f, a.payload, a.sig, state=state)
-    rep: dict = {"ok": ok, "reason": reason, "handoff": payload}
-    if ok and payload.get("resource"):
-        rep["admission"] = handoff.admission(state, payload["resource"])
-    print(json.dumps(rep, sort_keys=True))
-    return 0 if ok else 1
 
 
-def cmd_query(f: Codic, a) -> int:
-    """Authoritative, read-only admission query - journal replay only, no
-    writer lock, no appends. FAILS CLOSED: a missing/unreadable journal or
-    an unknown resource answers admission-unknown with exit 2, so hooks and
-    watchdogs cannot treat "could not check" as "not quarantined". With
-    --admit the exit code is the decision: 0 admit, 1 deny, 2 unknown."""
-    out, unknown = admission_view(f, str(a.resource))
-    if out is None:
-        print(json.dumps({"resource": str(a.resource), "admit": False,
-                          "reason": unknown}, sort_keys=True))
-        return 2
-    print(json.dumps(out, sort_keys=True))
-    return 0 if (out["admit"] or not a.admit) else 1
 
 
 SERVE_COMMANDS = ("ping", "ticket", "resources", "admission", "handoff")
 
 
-def serve_respond(f: Codic, req: dict, peer_uid) -> dict:
-    """One read-only query round. Everything that could mutate - claim,
-    submit, verdict, drain, amend - is unreachable from here by
-    construction: this dispatch only ever reads replayed state. The peer
-    uid (SO_PEERCRED) is echoed for attribution. Like the CLI, every
-    "cannot read state" answer is an error, never a permissive default."""
-    out: dict = {"peer_uid": peer_uid}
-    cmd = str(req.get("cmd") or "")
-    if cmd not in SERVE_COMMANDS:
-        out.update({"ok": False,
-                    "error": f"{cmd!r} is not a read-only command "
-                             f"(allowed: {', '.join(SERVE_COMMANDS)})"})
-        return out
-    if cmd != "ping" and not f.events_dir.exists():
-        # a wrong or empty --codic root must not masquerade as a healthy
-        # all-free ledger (fail CLOSED, same contract as the CLI exit 2)
-        out.update({"ok": False,
-                    "error": f"state unavailable: no journal at {f.events_dir}"})
-        return out
-    try:
-        c = Controller(f)
-        if cmd == "ping":
-            out.update({"ok": True, "pong": True})
-        elif cmd == "ticket":
-            t = c.state().get(str(req.get("id") or ""))
-            if t is None:
-                out.update({"ok": False, "error": "no such ticket"})
-            else:
-                out.update({"ok": True, "ticket": t.projection()})
-        elif cmd == "resources":
-            ledger = c.state().resource_ledger
-            out.update({"ok": True, "resources": {
-                n: {"phase": e.get("phase", "free"),
-                    "holders": e.get("holders", {}),
-                    "drained": bool(e.get("drained")),
-                    "drain_by": e.get("drain_by", ""),
-                    "reason": e.get("reason", "")}
-                for n, e in sorted(ledger.items())}})
-        elif cmd == "admission":
-            view, unknown = admission_view(f, str(req.get("resource") or ""))
-            if view is None:
-                out.update({"ok": False, "error": unknown})
-            else:
-                out.update({"ok": True, "admission": view})
-        elif cmd == "handoff":
-            ok, reason, payload = handoff.verify(
-                f, str(req.get("payload") or ""), str(req.get("sig") or ""))
-            out.update({"ok": ok, "reason": reason, "handoff": payload})
-    except Exception as e:
-        # fail closed: a query that cannot read state reports unavailability,
-        # never a permissive default
-        out.update({"ok": False, "error": f"state unavailable: {e}"})
-    return out
 
 
-def cmd_serve(f: Codic, a) -> int:
-    """Read-only query socket for the #248 deploy split: run this under the
-    controller identity, which owns .codic state at 0600; worker sessions
-    get only the socket - they can ask, never write. One newline-delimited
-    JSON request per connection: {"cmd": "ticket"|"resources"|"admission"
-    |"handoff"|"ping", ...}. Never takes the writer lock, never appends."""
-    import socket
-    import struct
-    path = Path(a.socket)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        # bind(2) follows symlinks: a planted link in a shared dir would
-        # move the controller's socket to an attacker-chosen path
-        print(f"{path}: refusing to bind through a symlink", file=sys.stderr)
-        return 2
-    if path.exists():
-        try:    # never steal a live socket: probe before unlinking
-            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            probe.connect(str(path))
-            probe.close()
-            print(f"{path}: a server already answers there", file=sys.stderr)
-            return 1
-        except OSError:
-            path.unlink()
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        srv.bind(str(path))
-        # mode BEFORE listen: no window where a loose umask admits strangers
-        os.chmod(path, 0o660 if a.group_readable else 0o600)
-    except OSError as e:
-        print(f"{path}: bind failed: {e}", file=sys.stderr)
-        srv.close()
-        return 2
-    srv.listen(8)
-
-    def _bye(signum, frame):
-        raise KeyboardInterrupt      # run the finally block: drop the socket
-    signal.signal(signal.SIGTERM, _bye)
-    print(json.dumps({"serving": str(path), "read_only": True,
-                      "commands": list(SERVE_COMMANDS)}), flush=True)
-    try:
-        while True:
-            conn, _ = srv.accept()
-            try:
-                conn.settimeout(5)   # a silent peer cannot starve the
-                uid = None           # surface for everyone else
-                try:
-                    _pid, uid, _gid = struct.unpack(
-                        "iII", conn.getsockopt(socket.SOL_SOCKET,
-                                               socket.SO_PEERCRED, 12))
-                except OSError:
-                    pass
-                with conn.makefile("rwb") as rf:
-                    line = rf.readline(65536)
-                    if line:
-                        try:
-                            req = json.loads(line)
-                        except Exception:
-                            req = {}
-                        rep = serve_respond(f, req if isinstance(req, dict)
-                                            else {}, uid)
-                        rf.write((json.dumps(rep, sort_keys=True)
-                                  + "\n").encode())
-                        rf.flush()
-            except Exception:      # one broken or hostile connection must
-                pass               # never take the query surface down
-            finally:
-                conn.close()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.close()
-        path.unlink(missing_ok=True)
-    return 0
 
 
 def cmd_budget(f: Codic, a) -> int:
-    c = Controller(f)
+    c = _controller(f)
     if a.action == "list":
         state = c.state()
         print(json.dumps({"currency": c.policy.currency,
@@ -927,37 +670,6 @@ def cmd_budget(f: Codic, a) -> int:
     return 2
 
 
-def cmd_resource(f: Codic, a) -> int:
-    from datetime import datetime, timedelta, timezone
-    c = Controller(f)
-    if a.action == "drain":
-        return _emit(c.resource_drain(_op(a), a.name, actor=MAINT))
-    if a.action == "resume":
-        state = c.state()
-        e = state.resource_ledger.get(a.name, {})
-        if e.get("phase") == "quarantined":
-            cap = c.capacity
-            hooks = ((cap.resource_hooks(a.name).get("restore") or [])
-                     + (cap.resource_hooks(a.name).get("health") or []))
-            if not hooks:
-                print(f"resource {a.name} is quarantined and has no restore/health "
-                      f"hooks; cannot verify safe state", file=sys.stderr)
-                return 2
-            session = f"sup-{a.name}-verify"
-            deadline = (datetime.now(timezone.utc)
-                        + timedelta(seconds=cap.resource_recovery_deadline(a.name))
-                        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-            out = c.resource_verify(_op(a), a.name, session=session,
-                                    deadline=deadline, actor=MAINT)
-            from .supervisor import Supervisor
-            Supervisor(f.state / "supervisors").launch(
-                session, hooks, timeout=cap.resource_recovery_deadline(a.name))
-            print(json.dumps({"resource": a.name, "verification": "started",
-                              "session": session,
-                              "result": out.result}, sort_keys=True))
-            return 0
-        return _emit(c.resource_resume(_op(a), a.name, actor=MAINT))
-    return 2
 
 
 def cmd_policy(f: Codic, a) -> int:
@@ -971,85 +683,91 @@ def cmd_policy(f: Codic, a) -> int:
     summary = {"authority": {"spend_classes": p.spend_classes,
                              "auto_amend": p.auto_amend,
                              "scope_files": p.scope_files},
-               "budget": {"metered": p.metered, "cap_claims": p.cap_claims}}
+               "budget": {"metered": p.metered, "cap_claims": p.cap_claims},
+               "preconditions": {"mode": p.precond_mode,
+                                 "rules": len(p.precond_rules)},
+               "grants": "policy-declared" if p.grants else "builtin-baseline"}
     if action == "validate":
         print(json.dumps({"valid": True, **summary}, sort_keys=True))
+        return 0
+    if action in ("apply", "revoke", "history"):
+        import hashlib
+        c = _controller(f)
+        if action == "apply":
+            digest = hashlib.sha256(
+                f.policy_path.read_bytes() if f.policy_path.exists()
+                else b"").hexdigest()
+            return _emit(c.policy_apply(_op(a), digest=digest,
+                                        reason=a.reason or "policy file applied",
+                                        actor=_kactor(a)))
+        if action == "revoke":
+            return _emit(c.policy_revoke(_op(a), scope=a.scope or "",
+                                         reason=a.reason or "",
+                                         actor=_kactor(a)))
+        from .journal import Journal
+        for ev in Journal(f.events_dir).read():
+            if ev.type == "policy.apply":
+                print(f"rev {ev.payload['new_rev']}: apply digest="
+                      f"{ev.payload['digest'][:12]} by {ev.payload['by']} "
+                      f"at {ev.at}: {ev.payload['reason']}")
+            elif ev.type == "policy.revoke":
+                print(f"rev {c.state().policy_rev}: revoke {ev.payload['scope']} "
+                      f"by {ev.payload['by']} at {ev.at}: {ev.payload['reason']}")
         return 0
     print(json.dumps(summary, sort_keys=True))
     return 0
 
 
+def cmd_fact(f: Codic, a) -> int:
+    c = _controller(f)
+    act = _kactor(a, f, a.id)
+    if a.action == "verdict":
+        return _emit(c.verdict_record(_op(a), a.id, kind=a.kind,
+                                      decision=a.decision,
+                                      findings=a.findings or "",
+                                      evidence=a.evidence or "", actor=act))
+    if a.action == "integration":
+        return _emit(c.integration_record(_op(a), a.id, target=a.target,
+                                          commit=a.commit,
+                                          target_commit=a.target_commit,
+                                          actor=act))
+    if a.action == "target":
+        return _emit(c.target_record(_op(a), a.id, name=a.name,
+                                     commit=a.commit, actor=act))
+    if a.action == "scope-check":
+        return _emit(c.scope_check_record(_op(a), a.id, ok=not a.fail,
+                                          paths=a.path, actor=act))
+    if a.action == "attestation":
+        return _emit(c.attestation_record(_op(a), a.id,
+                                          attestation_kind=a.kind,
+                                          subject=a.subject, actor=act))
+    if a.action == "check":
+        return _emit(c.check_record(_op(a), a.id, name=a.name,
+                                    ok=not a.fail, actor=act))
+    raise SystemExit(f"unknown fact action {a.action!r}")
+
+
+def cmd_override(f: Codic, a) -> int:
+    c = _controller(f)
+    return _emit(c.override_record(_op(a), a.id, precondition=a.precondition,
+                                   reason=a.reason, actor=_kactor(a, f, a.id)))
+
+
+def cmd_complete(f: Codic, a) -> int:
+    c = _controller(f)
+    return _emit(c.work_complete(_op(a), a.id, actor=_kactor(a, f, a.id)))
+
+
 def cmd_objectives(f: Codic, a) -> int:
     from . import objectives as obj_mod
-    c = Controller(f)
+    c = _controller(f)
     declared = obj_mod.load(f.objectives_path)
     print(json.dumps(obj_mod.report(c.state(), declared), sort_keys=True))
     return 0
 
 
-def cmd_blockers(f: Codic, a) -> int:
-    from . import blockers, objectives as obj_mod
-    from .runner import (read_launch_failures, read_merge_infra,
-                         read_orphans)
-    c = Controller(f)
-    state = c.state()
-    out = blockers.compute(state, capacity=c.capacity, policy=c.policy,
-                           laws_list=laws.load(f.laws_dir),
-                           objectives_declared=obj_mod.load(f.objectives_path),
-                           worker_orphans=read_orphans(f),
-                           launch_failures=read_launch_failures(f),
-                           merge_infra=read_merge_infra(f),
-                           attempt_loop=attloop.read(f))
-    print(json.dumps(out, sort_keys=True))
-    return 1 if out else 0
 
 
-def cmd_plan(f: Codic, a) -> int:
-    from . import objectives as obj_mod, planning
-    c = Controller(f)
-    actor = {"role": a.role, "id": a.actor_id or "planner"}
-    if getattr(a, "from_", None):
-        from .agent_worker import plan_from_spec
-        try:
-            _agent_env(f)
-            data = plan_from_spec([Path(p) for p in a.from_], f.repo)
-        except SystemExit as e:
-            print(f"plan: {e}", file=sys.stderr)
-            return 2
-        if not getattr(a, "apply", False):
-            print(json.dumps({"proposals": data}, sort_keys=True))
-            return 0
-        from . import objectives as obj_mod
-        if data.get("objectives") and not obj_mod.load(f.objectives_path):
-            try:
-                f.objectives_path.write_text(obj_mod.render(
-                    obj_mod.from_plan(data.get("objectives") or [])))
-            except obj_mod.ObjectiveError as e:
-                print(f"plan: invalid objectives: {e}", file=sys.stderr)
-                return 2
-        return _emit(c.propose(_op(a), adds=data.get("add", []),
-                               amends=data.get("amend", []), actor=MAINT))
-    if a.action == "apply":
-        raw = Path(a.file).read_text() if a.file else sys.stdin.read()
-        data = json.loads(raw)
-        return _emit(c.propose(_op(a), adds=data.get("add", []),
-                               amends=data.get("amend", []), actor=actor))
-    if a.action == "status":
-        st = c.state()
-        report = obj_mod.report(st, obj_mod.load(f.objectives_path))
-        needs, sig = c.needs_planning(st)
-        print(json.dumps({"exhausted": planning.exhausted(st, report),
-                          "needs_planning": needs, "signature": sig,
-                          "last_sig": st.plan_sig, "objectives": report},
-                         sort_keys=True))
-        return 0
-    if a.action == "trigger":
-        needs, sig = c.needs_planning()
-        if not sig:
-            print(json.dumps({"triggered": False, "reason": "not exhausted"}))
-            return 0
-        return _emit(c.plan_trigger(_op(a), sig=sig, actor=actor))
-    return 2
 
 
 _ADMISSION = {"start": "running", "pause": "paused", "resume": "running",
@@ -1062,196 +780,21 @@ def cmd_admission(f: Codic, a) -> int:
     return cmd_fleet(f, _map_admission(a))
 
 
-def _plan_native(f: Codic, c: Controller, specs: list[Path]) -> dict:
-    """Run the planning agent as a named, visible Herdr agent (OMP/opencode)
-    with its model passed on the CLI, then read the JSON plan it writes."""
-    from . import agent_worker
-    from .harness import HerdrAgents
-    cap = c.capacity
-    model = agent_worker._planner_model(cap)
-    kind = cap.agent_kind(model)
-    if not cap.agent_model(model):
-        raise SystemExit("planner has no agent_model")
-    spec_text = "\n\n".join(Path(p).read_text() for p in specs if Path(p).exists())
-    roles = sorted(cap.roles.keys())
-    prompt = agent_worker._build_planner_prompt(spec_text, roles)
-    prompt += ("\n\nWrite the fenced JSON block to a file named "
-               "bootstrap-plan.json in the current directory, then print "
-               "CODIC_PLAN_DONE on its own line.")
-    base = f.root / "state" / "planner" / f"boot-{uuid.uuid4().hex[:8]}"
-    base.mkdir(parents=True, exist_ok=True)
-    for p in specs:
-        shutil.copy2(p, base / Path(p).name)
-    if not cap.coding_agent(kind).get("cli_model"):
-        # #194: a config-file launcher takes no --model on the CLI; without
-        # this project pin the TUI resolves the operator's global config -
-        # a possibly metered model the fleet never provisioned. The plan
-        # would be drafted by the wrong model with nothing surfacing it.
-        agent_worker.write_agent_model(cap, base, model)
-    h = HerdrAgents(session=str(cap.harness.get("herdr_session", "") or ""),
-                    workspace=str(cap.harness.get("workspace", "") or "codic"),
-                    start_timeout_secs=int(
-                        cap.harness.get("start_timeout_secs", 60) or 60))
-    name = "planner-boot"
-    h.start(name, kind, str(base),
-            args=agent_worker.native_agent_args(cap, model))
-    data: dict = {}
-    try:
-        h.prompt(name, prompt)
-        if cap.coding_agent(kind).get("submit_enter"):
-            try:
-                h.press_enter(name)
-            except Exception:  # noqa: BLE001
-                pass
-        deadline = time.time() + int(os.environ.get("CODIC_PLAN_TIMEOUT", "900"))
-        while time.time() < deadline:
-            path = base / "bootstrap-plan.json"
-            if path.exists():
-                data = agent_worker.extract_json(path.read_text())
-                if data.get("add") or data.get("amend"):
-                    break
-            a = h.get(name) or {}
-            if a.get("agent_status") in ("exited", "stopped"):
-                break
-            time.sleep(2)
-        if not data:
-            try:
-                data = agent_worker.extract_json(h.read(name, 400))
-            except Exception:  # noqa: BLE001
-                data = {}
-    finally:
-        h.stop(name)
-    if not data:
-        raise SystemExit(f"planner agent produced no JSON proposals (cwd={base})")
-    shutil.rmtree(base, ignore_errors=True)
-    return data
 
 
-def cmd_boot(f: Codic, a) -> int:
-    """Bootstrap from SPEC.md via a temporary planning agent, then launch the
-    autonomous runner in the background (detached, with a pidfile and log)."""
-    from .agent_worker import plan_from_spec
-    f.ensure()
-    f.write_defaults()
-    c = Controller(f)
-    specs = [Path(p) for p in (getattr(a, "from_", None) or [])] or [f.spec_path]
-    if getattr(a, "plan", ""):
-        specs.append(Path(a.plan))
-    specs = [p for p in specs if p.exists()]
-    if not specs:
-        print("boot: no SPEC.md found (pass --from)", file=sys.stderr)
-        return 2
-    backend = getattr(a, "backend", "") or str(c.capacity.harness.get("backend", ""))
-    if backend not in ("mock", "herdr", "none"):
-        print("boot: no backend; pass --backend or set [harness].backend", file=sys.stderr)
-        return 2
-    if backend == "herdr" and not c.capacity.real_agent_ready():
-        print("boot: herdr requires a configured real coding agent; refusing mock fallback",
-              file=sys.stderr)
-        return 2
-    try:
-        _agent_env(f)
-        data = (_plan_native(f, c, specs) if backend == "herdr"
-                else plan_from_spec(specs, f.repo))
-    except SystemExit as e:
-        print(f"boot: {e}", file=sys.stderr)
-        return 2
-    adds, amends = data.get("add") or [], data.get("amend") or []
-    from . import objectives as obj_mod
-    if data.get("objectives") and not obj_mod.load(f.objectives_path):
-        try:
-            f.objectives_path.write_text(obj_mod.render(
-                obj_mod.from_plan(data.get("objectives") or [])))
-        except obj_mod.ObjectiveError as e:
-            print(f"boot: invalid planned objectives: {e}", file=sys.stderr)
-            return 2
-    try:
-        out = c.propose(_op(a), adds=adds, amends=amends, actor=MAINT)
-        print(json.dumps({"booted": out.result}, sort_keys=True))
-    except Rejection as e:
-        print(json.dumps({"booted": False, "reason": str(e)}, sort_keys=True))
-    if getattr(a, "no_run", False):
-        return 0
-    binp = (os.environ.get("CODIC_BIN") or shutil.which("codic")
-            or str(Path(sys.argv[0]).resolve()))
-    f.runner_log_path.parent.mkdir(parents=True, exist_ok=True)
-    log = open(f.runner_log_path, "ab")
-    argv = [sys.executable, binp, "--codic", str(f.root), "run",
-            "--backend", backend, "--cwd", str(f.repo)]
-    proc = subprocess.Popen(argv, stdout=log, stderr=log,
-                            start_new_session=True, cwd=str(f.repo))
-    f.runner_pid_path.write_text(f"{proc.pid}\n")
-    print(json.dumps({"runner_pid": proc.pid, "log": str(f.runner_log_path)}, sort_keys=True))
-    return 0
 
 
-def cmd_planner(f: Codic, a) -> int:
-    """Adaptive/bootstrap planner entry point: the same temporary planning agent
-    as `codic boot`, applied under standing authority, then the exhaustion
-    trigger is recorded and the planner slot released."""
-    from .agent_worker import plan_from_spec
-    c = Controller(f)
-    specs = [p for p in (f.spec_path, f.repo / "PLAN.md") if Path(p).exists()]
-    if not specs:
-        print("planner: no SPEC.md", file=sys.stderr)
-        return 2
-    try:
-        _agent_env(f)
-        data = plan_from_spec(specs, f.repo,
-                              context=os.environ.get("CODIC_PLAN_CONTEXT", ""))
-    except SystemExit as e:
-        print(f"planner: {e}", file=sys.stderr)
-        return 2
-    adds, amends = data.get("add") or [], data.get("amend") or []
-    actor = {"role": "planner", "id": "planner"}
-    if adds or amends:
-        try:
-            out = c.propose(f"planner-{uuid.uuid4().hex[:8]}", adds=adds, amends=amends,
-                            actor=actor)
-            print(json.dumps({"proposed": out.result}, sort_keys=True))
-        except Rejection as e:
-            print(json.dumps({"proposed": False, "reason": str(e)}, sort_keys=True))
-    sig = os.environ.get("CODIC_PLAN_SIG", "")
-    if sig:
-        try:
-            c.plan_trigger(f"plan-ack-{sig[:12]}", sig=sig, actor=actor)
-        except Rejection:
-            pass
-    try:
-        c.worker_end(f"wend-planner-{uuid.uuid4().hex[:8]}", "planner", actor=actor)
-    except Rejection:
-        pass
-    return 0
 
 
-def _human_decisions(c: Controller) -> list[dict]:
-    from . import blockers, objectives as obj_mod
-    from .runner import (read_launch_failures, read_merge_infra,
-                         read_orphans)
-    return blockers.compute(
-        c.state(), capacity=c.capacity, policy=c.policy,
-        laws_list=laws.load(c.f.laws_dir),
-        objectives_declared=obj_mod.load(c.f.objectives_path),
-        worker_orphans=read_orphans(c.f),
-        launch_failures=read_launch_failures(c.f),
-        merge_infra=read_merge_infra(c.f),
-        attempt_loop=attloop.read(c.f))
 
 
-def cmd_decisions(f: Codic, a) -> int:
-    """Journal new human decisions, resolve cleared ones, then list live ones."""
-    from . import blockers
-    c = Controller(f)
-    blockers.sync(c, _human_decisions(c), actor=MAINT)
-    print(json.dumps(_human_decisions(c), sort_keys=True))
-    return 0
 
 
 def cmd_decide(f: Codic, a) -> int:
     """Resolve one decision by stable id (legacy: list index). Safe mechanical
     resolutions act; other decisions are acknowledged and print the action."""
     from . import blockers
-    c = Controller(f)
+    c = _controller(f)
     human = _human_decisions(c)
     blockers.sync(c, human, actor=MAINT)
     human = _human_decisions(c)
@@ -1262,6 +805,21 @@ def cmd_decide(f: Codic, a) -> int:
         if 0 <= idx < len(human):
             b = human[idx]
     if b is None:
+        # #283: producer-opened decisions (worker escalations, window
+        # yields) are not derived blockers conditions, so they never
+        # appear in the compute list above. An open decision addressed
+        # by its stable id resolves directly.
+        rec = c.state().decisions.get(target)
+        if rec is not None and rec.get("status") == "open":
+            try:
+                c.decision_ack(f"decision-ack-{target}-{_op(a)}", target,
+                               action="", actor=MAINT)
+            except Rejection:
+                pass
+            out = c.decision_resolve(_op(a), target, actor=MAINT,
+                                     resolution="resolved by maintainer")
+            blockers.sync(c, _human_decisions(c), actor=MAINT)
+            return _emit(out)
         print(f"no decision {target!r} (have {len(human)})", file=sys.stderr)
         return 1
     try:
@@ -1287,70 +845,55 @@ def cmd_decide(f: Codic, a) -> int:
     return 0
 
 
-def cmd_agents(f: Codic, a) -> int:
-    """List Codicil's native agents (role, ticket, model, status, pane) in its
-    own workspace; --focus brings one into view."""
-    from .harness import HerdrAgents
-    from .intents import Intents
-    c = Controller(f)
-    hc = c.capacity.harness
-    h = HerdrAgents(session=str(hc.get("herdr_session", "")),
-                    workspace=str(hc.get("workspace", "codic")))
-    if not h.available():
-        print("agents: herdr not available", file=sys.stderr)
-        return 2
-    intents = Intents(f.intents_dir).by_session()
-    degraded = {t.degraded.get("session"): t.degraded
-                for t in c.state().tickets.values() if t.degraded}
-    try:
-        ws = h.workspace_id()
-    except Exception:  # noqa: BLE001
-        ws = None
-    rows = []
-    if not ws:
-        # Never list the whole session: an unknown workspace means we cannot
-        # tell our agents from anyone else's.
-        print(json.dumps(rows, sort_keys=True))
-        return 0
-    for name, ag in h.list().items():
-        if ag.get("workspace_id") != ws:
-            continue
-        it = intents.get(name, {})
-        rows.append({"name": name, "role": it.get("kind"), "ticket": it.get("ticket"),
-                     "model": (it.get("env") or {}).get("model"),
-                     "model_degraded": degraded.get(name),
-                     "status": ag.get("agent_status"), "pane": ag.get("pane_id"),
-                     "cwd": ag.get("cwd")})
-    print(json.dumps(rows, sort_keys=True))
-    if getattr(a, "focus", ""):
-        h.focus(a.focus)
-    return 0
 
 
-def cmd_watch(f: Codic, a) -> int:
-    """Print an agent's live viewport (safe while it is working)."""
-    from .harness import HerdrAgents
-    c = Controller(f)
-    hc = c.capacity.harness
-    h = HerdrAgents(session=str(hc.get("herdr_session", "")),
-                    workspace=str(hc.get("workspace", "codic")))
-    ok, text = h.observe(a.name, lines=a.lines, source=a.source)
-    print(text)
-    return 0 if ok else 1
+
+
+RUNNER_HEARTBEAT_STALE_SECS = 120
 
 
 def cmd_runner(f: Codic, a) -> int:
     pidp = f.runner_pid_path
     if a.action == "status":
-        pid = int(pidp.read_text().strip()) if pidp.exists() else None
+        # #283: liveness comes from the durable heartbeat every runner
+        # tick writes, falling back to the pidfile every launch mode now
+        # writes. pid:null alone is never authoritative: a direct or
+        # foreground runner registers both records, so null means no
+        # runner has run (or has run since records were cleared).
+        hb = {}
+        try:
+            hb = json.loads(f.runner_heartbeat_path.read_text())
+        except (OSError, ValueError):
+            hb = {}
+        pid = hb.get("pid")
+        if pid is None and pidp.exists():
+            try:
+                pid = int(pidp.read_text().strip())
+            except ValueError:
+                pid = None
         alive = False
         if pid:
             try:
-                os.kill(pid, 0)
+                os.kill(int(pid), 0)
                 alive = True
             except OSError:
                 alive = False
-        print(json.dumps({"running": alive, "pid": pid, "log": str(f.runner_log_path)}))
+        last_tick = str(hb.get("at") or "")
+        age = None
+        if last_tick:
+            try:
+                age = max(0, int((_parse(now_utc())
+                                  - _parse(last_tick)).total_seconds()))
+            except (ValueError, TypeError):
+                age, last_tick = None, ""
+        log = str(hb.get("log") or f.runner_log_path)
+        print(json.dumps({
+            "running": alive, "pid": pid, "log": log,
+            "last_tick": last_tick or None,
+            "heartbeat_age_secs": age,
+            "responsive": bool(alive and age is not None
+                               and age <= RUNNER_HEARTBEAT_STALE_SECS)},
+            sort_keys=True))
         return 0
     if a.action == "stop":
         if not pidp.exists():
@@ -1368,7 +911,7 @@ def cmd_runner(f: Codic, a) -> int:
 
 
 def cmd_ticket_prioritize(f: Codic, a) -> int:
-    return _emit(Controller(f).set_priority(_op(a), a.id, priority=a.level,
+    return _emit(_controller(f).set_priority(_op(a), a.id, priority=a.level,
                                             actor=MAINT))
 
 
@@ -1401,76 +944,8 @@ def cmd_law_history(f: Codic, a) -> int:
     return 0
 
 
-def _migrate_legacy(f: Codic, a, root: Path) -> int:
-    from . import legacy as legacy_mod
-    from .fs import sha256_bytes
-    c = Controller(f)
-    project = legacy_mod.read(root)
-    data = legacy_mod.plan(project, c.state())
-    if not getattr(a, "apply", False):
-        print(json.dumps({"dry_run": True, "legacy": str(root),
-                          "capacity_report": data["capacity_report"],
-                          "tickets_report": data["tickets_report"],
-                          "laws": [n for n, _ in data["laws"]],
-                          "adds": data["adds"]}, sort_keys=True))
-        return 0
-    f.ensure()
-    force = bool(getattr(a, "force", False))
-    files = []
-    for path, text in ((f.capacity_path, data["capacity"]),
-                       (f.policy_path, data["policy"])):
-        if path.exists() and not force:
-            files.append({"file": str(path), "written": False, "reason": "exists"})
-        else:
-            path.write_text(text)
-            files.append({"file": str(path), "written": True})
-    for name, text in data["laws"]:
-        path = f.laws_dir / name
-        if path.exists() and not force:
-            files.append({"file": str(path), "written": False, "reason": "exists"})
-        else:
-            path.write_text(text)
-            files.append({"file": str(path), "written": True})
-    if data["adds"] and not f.objectives_path.exists():
-        f.objectives_path.write_text(data["objectives"])
-        files.append({"file": str(f.objectives_path), "written": True})
-    proposed = None
-    if data["adds"]:
-        op = _op(a) or ("migrate-legacy-" + sha256_bytes(
-            json.dumps(sorted(x["id"] for x in data["adds"])).encode()).hexdigest()[:16])
-        proposed = c.propose(op, adds=data["adds"], amends=[], actor=MAINT).result
-    print(json.dumps({"applied": True, "legacy": str(root), "files": files,
-                      "proposed": proposed,
-                      "tickets_report": data["tickets_report"],
-                      "capacity_report": data["capacity_report"]},
-                     sort_keys=True))
-    return 0
 
 
-def cmd_migrate(f: Codic, a) -> int:
-    from . import legacy as legacy_mod, migration
-    from .fs import sha256_bytes
-    c = Controller(f)
-    source = getattr(a, "legacy", "") or getattr(a, "from_path", "")
-    legacy_root = legacy_mod.find(Path(source)) if source else None
-    if legacy_root is not None:
-        return _migrate_legacy(f, a, legacy_root)
-    if not getattr(a, "from_path", ""):
-        print("migrate: pass --from <export> or --legacy <v1 .codic>",
-              file=sys.stderr)
-        return 2
-    export = migration.load_export(Path(a.from_path))
-    adds, report = migration.plan(c.state(), export)
-    if not a.apply:
-        print(json.dumps({"dry_run": True, "report": report, "adds": adds}, sort_keys=True))
-        return 0
-    if not adds:
-        print(json.dumps({"applied": False, "reason": "nothing importable", "report": report}))
-        return 0
-    op = _op(a) or ("migrate-" + sha256_bytes(
-        json.dumps(sorted(x["id"] for x in adds)).encode()).hexdigest()[:16])
-    out = c.propose(op, adds=adds, amends=[], actor=MAINT)
-    return _emit(out)
 
 
 def cmd_events(f: Codic, a) -> int:
@@ -1490,7 +965,7 @@ def cmd_law(f: Codic, a) -> int:
         loaded = laws.load(f.laws_dir)  # validates schema; fails closed
         rev = max((l["revision"] for l in loaded), default=0)
         digest = contracts.digest({"laws": sorted(l["id"] for l in loaded)})
-        return _emit(Controller(f).apply_law(_op(a), law_rev=rev, digest=digest,
+        return _emit(_controller(f).apply_law(_op(a), law_rev=rev, digest=digest,
                                              actor=MAINT, laws_summary=laws.summary(loaded)))
     if a.action == "validate":
         try:
@@ -1510,76 +985,207 @@ def cmd_law(f: Codic, a) -> int:
     return 2
 
 
-def cmd_doctor(f: Codic, a) -> int:
-    from . import blockers, objectives as obj_mod
-    try:
-        c = Controller(f, lease_ttl_secs=a.lease_ttl)
-        report = c.reconcile(now=a.now)
-    except JournalError as e:
-        print(f"journal unrecoverable: {e}", file=sys.stderr)
-        return 1
-    st = c.state()
-    declared = obj_mod.load(f.objectives_path)
-    report["blockers"] = blockers.compute(
-        st, capacity=c.capacity, policy=c.policy, laws_list=laws.load(f.laws_dir),
-        objectives_declared=declared)
-    report["operational"] = blockers.operational(
-        st, capacity=c.capacity, policy=c.policy, laws_list=laws.load(f.laws_dir),
-        objectives_declared=declared)
-    report["objectives"] = obj_mod.report(st, obj_mod.load(f.objectives_path))
-    report["needs_planning"], _ = c.needs_planning(st)
-    report["resources_quarantined"] = sorted(
-        n for n, e in st.resource_ledger.items() if e.get("phase") == "quarantined")
-    if c.capacity.qualification_enforced:
-        # #179: proposed work waiting on qualification is an operational
-        # state an operator must be able to see without reading tickets.
-        from . import planning
-        report["unqualified"] = [
-            {"ticket": t.id, "reason": planning.qualification_block(t)}
-            for t in eligibility.claimable(st)
-            if planning.qualification_block(t)
-            and not planning.skips_qualification(t)]   # #240
-        # #181: tickets admitted WITHOUT qualification because the stage
-        # died - visible, never silent.
-        report["qual_bypassed"] = sorted(
-            t.id for t in st.tickets.values()
-            if (t.qual_bypass or {}).get("digest") == contracts.digest(t.contract))
-    # #195: a worker.start with no worker.end whose session is gone is a
-    # leaked role slot. The runner's reconcile self-heals these while it
-    # runs; a stopped runner leaks silently and a restart cannot help -
-    # usage is recomputed from the durable ledger. Surface exactly what
-    # the sweep would release. Omitted when no backend is reachable.
-    backend_name = str(c.capacity.harness.get("backend", ""))
-    if backend_name in ("herdr", "mock"):
+
+
+# -- Phase 4: knowledge and context (core-side; docs/design/knowledge-model.md)
+
+
+def _kactor(a, f=None, tid=None):
+    """Actor for a mutating verb. A launch-issued --token overrides the
+    self-asserted --by/--role: the identity is whatever Fleet signed, so a
+    launched agent cannot claim a role it was not issued (policy-authority).
+    """
+    tok = str(getattr(a, "token", "") or "")
+    if tok:
+        from . import identity
         try:
-            from . import backend as backend_mod
-            be = backend_mod.get_backend(backend_name, f)
-            if be.available():
-                from .intents import Intents
-                from .reconciler import sweepable
-                live = set(be.list_sessions())
-                report["leaked_workers"] = [
-                    {"session": s, "role": r.get("role", ""),
-                     "kind": r.get("kind", ""), "ticket": r.get("ticket", "")}
-                    for s, r in sorted(st.reservations.items())
-                    if sweepable(st, s, r, live)]
-                # #198: the mirror invariant - every live controller-owned
-                # session must hold a ledger slot. A session with a launch
-                # intent, alive in the backend, and no reservation runs
-                # uncounted against role, model, provider and global limits
-                # (the replayed-worker_start shape). A pane that outlived
-                # its retired intent shows here too - briefly during
-                # teardown, permanently when teardown failed.
-                owned = set(Intents(f.intents_dir).by_session())
-                report["uncounted_sessions"] = sorted(
-                    s for s in live if s in owned and s not in st.reservations)
-        except Exception:  # noqa: BLE001 - best effort; never fail doctor
-            pass
-    print(json.dumps(report, sort_keys=True))
-    return 1 if report["projection_drift"] else 0
+            bound = identity.verify(f, tok, ticket=str(tid or ""))
+        except identity.TokenError as e:
+            raise SystemExit(f"launch token refused: {e}")
+        return {"role": bound["role"], "id": bound["id"]}
+    return {"role": getattr(a, "role", "maintainer") or "maintainer",
+            "id": str(getattr(a, "by", "") or "cli")}
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _text_or_file(a, text_attr="body", file_attr="body_file"):
+    text = getattr(a, text_attr, "") or ""
+    if getattr(a, file_attr, ""):
+        text = Path(getattr(a, file_attr)).read_text()
+    return text
+
+
+def _kv_pairs(pairs):
+    out = {}
+    for p in pairs or []:
+        if "=" not in p:
+            raise SystemExit(f"expected key=value, got {p!r}")
+        k, v = p.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def cmd_knowledge(f: Codic, a) -> int:
+    from . import knowledge as kmod
+    c = _controller(f)
+    act = _kactor(a)
+    if a.action == "add":
+        links = []
+        for l in a.link or []:
+            if ":" not in l:
+                raise SystemExit(f"--link must be type:target, got {l!r}")
+            t, tgt = l.split(":", 1)
+            links.append({"type": t, "target": tgt})
+        entry = {"id": a.id, "kind": a.kind, "title": a.title,
+                 "body": _text_or_file(a), "scope": a.scope,
+                 "conditions": _kv_pairs(a.cond),
+                 "generalization": a.generalization or "",
+                 "links": links, "evidence": list(a.evidence or [])}
+        return _emit(c.knowledge_add(_op(a), entry, actor=act))
+    if a.action == "list":
+        rows, nxt = kmod.query(c.state(), kind=a.kind, scope=a.scope,
+                               standing=a.standing, lifecycle=a.lifecycle,
+                               limit=a.limit)
+        return _print_entries(rows, nxt)
+    if a.action == "query":
+        rows, nxt = kmod.query(c.state(), kind=a.kind, scope=a.scope,
+                               standing=a.standing, text=a.text,
+                               since=a.since, ticket=a.ticket,
+                               limit=a.limit, cursor=a.cursor or 0)
+        return _print_entries(rows, nxt)
+    if a.action == "show":
+        e = c.state().knowledge.get(a.id)
+        if e is None:
+            print(f"no entry {a.id!r}", file=sys.stderr)
+            return 1
+        print(json.dumps(e.projection(), sort_keys=True, indent=1))
+        return 0
+    if a.action == "history":
+        chain = kmod.history(c.state(), a.id)
+        for e in chain:
+            print(f"{e.id} [{e.kind}/{e.standing}/{e.lifecycle}] {e.title}")
+            for v in e.validated_by:
+                print(f"    standing -> {v['standing']} by {v['by']} "
+                      f"at {v['at']}")
+            for d in e.disputes:
+                print(f"    disputed by {d['by']} at {d['at']}: {d['reason']}")
+        return 0
+    if a.action == "validate":
+        return _emit(c.knowledge_validate(_op(a), a.id, standing=a.standing,
+                                          evidence=a.evidence or "",
+                                          actor=act))
+    if a.action == "dispute":
+        return _emit(c.knowledge_dispute(_op(a), a.id, reason=a.reason,
+                                         evidence=a.evidence or "",
+                                         actor=act))
+    if a.action == "withdraw":
+        return _emit(c.knowledge_withdraw(_op(a), a.id, reason=a.reason,
+                                          actor=act))
+    if a.action == "supersede":
+        return _emit(c.knowledge_supersede(_op(a), a.id, a.old,
+                                           reason=a.reason, actor=act))
+    if a.action == "link":
+        return _emit(c.knowledge_link(_op(a), a.id, link_type=a.type,
+                                      target=a.target, actor=act))
+    if a.action == "note":
+        if a.note_action != "add":
+            raise SystemExit("unknown note action")
+        if not (a.text or a.text_file):
+            raise SystemExit("note add needs --text or --text-file")
+        return _emit(c.note_add(_op(a), session=a.session,
+                                text=_text_or_file(a, "text", "text_file"),
+                                ticket=a.ticket, worker=a.worker,
+                                lease_epoch=a.epoch, actor=act))
+    if a.action == "checkpoint":
+        if a.checkpoint_action == "record":
+            if not a.session:
+                raise SystemExit("checkpoint record needs --session")
+            if not (a.wip or a.wip_file):
+                raise SystemExit("checkpoint record needs --wip or --wip-file")
+            return _emit(c.checkpoint_record(
+                _op(a), session=a.session, wip=_text_or_file(a, "wip", "wip_file"),
+                sha=a.sha or "", artifacts=a.artifact, ticket=a.ticket,
+                worker=a.worker, lease_epoch=a.epoch, actor=act))
+        if a.checkpoint_action == "verify":
+            if not a.id:
+                raise SystemExit("checkpoint verify needs <id>")
+            return _emit(c.checkpoint_verify(_op(a), a.id, ok=not a.missing,
+                                             reason=a.reason or "",
+                                             actor=act))
+    raise SystemExit(f"unknown knowledge action {a.action!r}")
+
+
+def _print_entries(rows, nxt) -> int:
+    for e in rows:
+        preview = (e.body or "").strip().splitlines()
+        preview = preview[0][:100] if preview else ""
+        print(f"{e.id} [{e.kind}/{e.standing}/{e.lifecycle}] "
+              f"scope={e.scope} {e.title} :: {preview}")
+    if nxt is not None:
+        print(f"-- more: codic knowledge query --cursor {nxt}")
+    return 0
+
+
+def cmd_context(f: Codic, a) -> int:
+    from . import context as ctx_mod, objectives as obj_mod
+    c = _controller(f)
+    pol = c.policy
+    if a.ticket:
+        view, budget_default = "ticket", pol.context_ticket
+    elif a.objective:
+        view, budget_default = "objective", pol.context_objective
+    elif a.session or a.anchor:
+        view, budget_default = "caller", pol.context_project
+    else:
+        view, budget_default = "project", pol.context_project
+    budget = a.budget or budget_default
+    objs = []
+    try:
+        objs = obj_mod.load(f.objectives_path)
+    except Exception:
+        pass
+    try:
+        bundle = ctx_mod.build_bundle(
+            c.state(), view=view, ticket=a.ticket, objective=a.objective,
+            session=a.session, anchors=a.anchor or (),
+            excludes=a.exclude or (), budget=budget,
+            notes_per_ticket=pol.context_notes_per_ticket,
+            values=_kv_pairs(a.value), include_superseded=a.include_superseded,
+            objectives=objs)
+    except ValueError as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps(bundle, sort_keys=True, indent=1))
+        return 3 if bundle["incomplete_context"] else 0
+    if bundle["incomplete_context"]:
+        print(json.dumps({"incomplete_context": True,
+                          "mandatory_omitted": bundle["mandatory_omitted"],
+                          "budget": bundle["budget"],
+                          "mandatory_tokens": bundle["mandatory_tokens"]},
+                         sort_keys=True))
+        print("mandatory context does not fit the budget; raise --budget or "
+              "narrow the view (never launch blind)", file=sys.stderr)
+        return 3
+    print(f"# codic context: view={bundle['view']} "
+          f"estimated_tokens={bundle['estimated_tokens']}/{bundle['budget']}")
+    cur = None
+    for item in bundle["items"]:
+        cls = item["class"]
+        if cls != cur:
+            cur = cls
+            print(f"\n## {cls}")
+        print(item["text"])
+    if bundle["remainder_hint"]:
+        print(f"\n{bundle['remainder_hint']}")
+    return 0
+
+
+def build_parser():
+    """Build the Core parser; returns (parser, subparsers, mut).
+
+    The composition shim (`codicil_cli`) lets `codic_fleet.cli.register`
+    add Fleet verbs onto the same operator surface.
+    """
     p = argparse.ArgumentParser(prog="codic", description="Codicil V2 control plane")
     p.add_argument("--codic", default=".codic", help="path to the .codic root")
     p.add_argument("--version", action="version", version=__version__)
@@ -1588,6 +1194,9 @@ def build_parser() -> argparse.ArgumentParser:
     def mut(sp):
         sp.add_argument("--op-id", dest="op_id", default="",
                         help="stable intent id; reuse to retry, omit for a new execution")
+        sp.add_argument("--token", default="",
+                        help="launch-issued actor identity token; replaces "
+                             "self-asserted --by/--role when present")
 
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)
 
@@ -1640,6 +1249,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="priority class name or integer")
     tam.add_argument("--profile", default=None,
                      help="execution profile name")
+    tam.add_argument("--procedural", action="store_true",
+                     help="declare the amendment a procedural clarification "
+                          "(evidence pointers, timing discipline): keeps the "
+                          "active lease and the qualification. Refused if it "
+                          "changes acceptance, scope, role, kind, gate "
+                          "definition, resources, or deps (#269)")
     tam.add_argument("--clear-producer", dest="clear_producer",
                      action="store_true",
                      help="drop a stale producer commit + rejected_commit "
@@ -1722,18 +1337,35 @@ def build_parser() -> argparse.ArgumentParser:
     sb.add_argument("--role", default="implementer")
     sb.set_defaults(fn=cmd_submit)
 
-    ev = sub.add_parser("evidence")
-    evs = ev.add_subparsers(dest="action", required=True)
-    ea = evs.add_parser("attach")
-    ea.add_argument("id", nargs="?", default="",
-                    help="ticket id (default: the session's CODIC_TICKET)")
-    ea.add_argument("--cmd", required=True,
-                    help="exact command line to run in the current directory")
-    ea.add_argument("--epoch", type=int, default=None,
-                    help="lease epoch (default: the session's CODIC_EPOCH)")
-    ea.add_argument("--timeout", type=int, default=1800,
-                    help="command timeout seconds (default 1800)")
-    ea.set_defaults(fn=cmd_evidence)
+
+    wn = sub.add_parser("window")
+    wa = wn.add_subparsers(dest="action", required=True)
+    wo = wa.add_parser("open"); mut(wo)
+    wo.add_argument("ticket"); wo.add_argument("--resource", required=True)
+    wo.add_argument("--worker", required=True)
+    wo.add_argument("--epoch", type=int, required=True)
+    wo.add_argument("--role", default="implementer")
+    wo.add_argument("--wait", type=int, default=3600,
+                    help="seconds to wait for the lane to become ready; "
+                         "0 returns as soon as the reservation is made")
+    wo.add_argument("--interval", type=float, default=2.0,
+                    help="poll interval while waiting")
+    wo.set_defaults(fn=cmd_window)
+    wc = wa.add_parser("close"); mut(wc)
+    wc.add_argument("ticket"); wc.add_argument("--resource", required=True)
+    wc.add_argument("--worker", required=True)
+    wc.add_argument("--epoch", type=int, required=True)
+    wc.add_argument("--role", default="implementer")
+    wc.set_defaults(fn=cmd_window)
+    wx = wa.add_parser("cancel"); mut(wx)
+    wx.add_argument("ticket"); wx.add_argument("--resource", required=True)
+    wx.add_argument("--worker", required=True)
+    wx.add_argument("--epoch", type=int, required=True)
+    wx.add_argument("--role", default="implementer")
+    wx.set_defaults(fn=cmd_window)
+    ws = wa.add_parser("status"); mut(ws)
+    ws.add_argument("ticket", nargs="?", default="")
+    ws.set_defaults(fn=cmd_window)
 
     af = sub.add_parser("attempt-fail"); mut(af)
     af.add_argument("id"); af.add_argument("--worker", required=True)
@@ -1754,29 +1386,17 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--role", default="implementer")
     mut(sc); sc.set_defaults(fn=cmd_scope)
 
-    rs = sub.add_parser("resolve")
-    rs.add_argument("action", choices=["show", "claim", "submit", "escalate"])
-    rs.add_argument("id")
-    rs.add_argument("--integrator", default="")
-    rs.add_argument("--commit", default="")
-    rs.add_argument("--evidence", default="")
-    rs.add_argument("--evidence-file", default="")
-    rs.add_argument("--reason", default="")
-    rs.add_argument("--model", default="",
-                    help="model that authored the resolution (#243)")
-    mut(rs); rs.set_defaults(fn=cmd_resolve)
 
-    ln = sub.add_parser("launch")
-    ln.add_argument("action", choices=["clear"])
-    ln.add_argument("id"); ln.set_defaults(fn=cmd_launch)
-    atm = sub.add_parser("attempts")
-    atm.add_argument("action", choices=["clear"])
-    atm.add_argument("id"); atm.set_defaults(fn=cmd_attempts)
 
     hb = sub.add_parser("heartbeat"); mut(hb)
     hb.add_argument("id"); hb.add_argument("--worker", required=True)
     hb.add_argument("--epoch", type=int, required=True); hb.add_argument("--role", default="implementer")
     hb.add_argument("--lease-ttl", type=int, default=3600); hb.set_defaults(fn=cmd_heartbeat)
+
+    esc = sub.add_parser("escalate"); mut(esc)
+    esc.add_argument("id"); esc.add_argument("--worker", required=True)
+    esc.add_argument("--epoch", type=int, required=True); esc.add_argument("--role", default="implementer")
+    esc.add_argument("--reason", required=True); esc.set_defaults(fn=cmd_escalate)
 
     ck = sub.add_parser("checkpoint"); mut(ck)
     ck.add_argument("id"); ck.add_argument("--worker", required=True)
@@ -1787,22 +1407,8 @@ def build_parser() -> argparse.ArgumentParser:
     qz.add_argument("id"); qz.add_argument("--reason", required=True)
     qz.set_defaults(fn=cmd_quarantine)
 
-    rc = sub.add_parser("reconcile")
-    rc.add_argument("--backend", default="mock", choices=["mock", "herdr", "none"])
-    rc.add_argument("--now", default=""); rc.add_argument("--lease-ttl", type=int, default=3600)
-    rc.set_defaults(fn=cmd_reconcile)
 
-    rn = sub.add_parser("run")
-    rn.add_argument("--backend", default="", choices=["mock", "herdr", "none"])
-    rn.add_argument("--control", default=""); rn.add_argument("--cwd", default="")
-    rn.add_argument("--max-workers", type=int, default=3)
-    rn.add_argument("--interval", type=float, default=1.0)
-    rn.add_argument("--max-ticks", type=int, default=0)
-    rn.add_argument("--lease-ttl", type=int, default=3600); rn.set_defaults(fn=cmd_run)
 
-    wk = sub.add_parser("worker"); wk.set_defaults(fn=cmd_worker)
-    rv = sub.add_parser("reviewer"); rv.set_defaults(fn=cmd_reviewer)
-    ap = sub.add_parser("approver"); ap.set_defaults(fn=cmd_approver)
 
     vd = sub.add_parser("verdict"); mut(vd)
     vd.add_argument("id"); vd.add_argument("decision", choices=["accept", "reject"])
@@ -1833,30 +1439,7 @@ def build_parser() -> argparse.ArgumentParser:
     fl.set_defaults(fn=lambda f, a: cmd_fleet(f, _map_admission(a)))
 
     b = sub.add_parser("board"); b.set_defaults(fn=cmd_board)
-    st = sub.add_parser("status"); st.set_defaults(fn=cmd_status)
     rs = sub.add_parser("resources"); rs.set_defaults(fn=cmd_resources)
-    # #248: authenticated handoff verification + read-only admission query
-    hd = sub.add_parser("handoff")
-    hds = hd.add_subparsers(dest="action", required=True)
-    hv = hds.add_parser("verify")
-    hv.add_argument("payload", help="base64 CODIC_HANDOFF blob")
-    hv.add_argument("--sig", required=True, help="CODIC_HANDOFF_SIG value")
-    hv.set_defaults(fn=cmd_handoff_verify)
-    qy = sub.add_parser("query")
-    qys = qy.add_subparsers(dest="kind", required=True)
-    qa = qys.add_parser("admission")
-    qa.add_argument("resource")
-    qa.add_argument("--admit", action="store_true",
-                    help="exit code is the decision: 0 admit, 1 deny, "
-                         "2 admission-unknown (fails closed)")
-    qa.set_defaults(fn=cmd_query)
-    sv = sub.add_parser("serve")
-    sv.add_argument("--socket", required=True,
-                    help="unix socket path for the read-only query surface")
-    sv.add_argument("--group-readable", action="store_true",
-                    help="mode 0660 so a workers group may connect "
-                         "(default 0600, controller uid only)")
-    sv.set_defaults(fn=cmd_serve)
     bd = sub.add_parser("budget")
     bd.add_argument("action", choices=["list", "spend"])
     bd.add_argument("key", nargs="?", default="")
@@ -1864,26 +1447,16 @@ def build_parser() -> argparse.ArgumentParser:
     bd.add_argument("--tokens", type=int, default=0)
     bd.add_argument("--note", default="")
     mut(bd); bd.set_defaults(fn=cmd_budget)
-    rc = sub.add_parser("resource"); rc.add_argument("action", choices=["drain", "resume"])
-    rc.add_argument("name"); mut(rc); rc.set_defaults(fn=cmd_resource)
     po = sub.add_parser("policy")
-    po.add_argument("action", nargs="?", default="show", choices=["show", "validate", "apply"])
+    po.add_argument("action", nargs="?", default="show",
+                    choices=["show", "validate", "apply", "revoke", "history"])
+    mut(po)
+    po.add_argument("--reason", default="")
+    po.add_argument("--scope", default="")
+    po.add_argument("--by", default="cli")
+    po.add_argument("--role", default="maintainer")
     po.set_defaults(fn=cmd_policy)
     ob = sub.add_parser("objectives"); ob.set_defaults(fn=cmd_objectives)
-    bl = sub.add_parser("blockers"); bl.set_defaults(fn=cmd_blockers)
-    pl = sub.add_parser("plan")
-    pl.add_argument("action", nargs="?", default="",
-                    choices=["apply", "status", "trigger"])
-    pl.add_argument("--file", default=""); pl.add_argument("--role", default="planner")
-    pl.add_argument("--from", dest="from_", action="append")
-    pl.add_argument("--apply", action="store_true")
-    pl.add_argument("--actor-id", default=""); mut(pl); pl.set_defaults(fn=cmd_plan)
-    mg2 = sub.add_parser("migrate"); mg2.add_argument("--from", dest="from_path", default="")
-    mg2.add_argument("--legacy", default="",
-                     help="path to a V1 .codic (or its repository) to import")
-    mg2.add_argument("--force", action="store_true",
-                     help="overwrite existing capacity/policy/laws")
-    mg2.add_argument("--apply", action="store_true"); mut(mg2); mg2.set_defaults(fn=cmd_migrate)
     ev = sub.add_parser("events"); ev.add_argument("--limit", type=int, default=0)
     ev.set_defaults(fn=cmd_events)
 
@@ -1892,31 +1465,155 @@ def build_parser() -> argparse.ArgumentParser:
     lw.add_argument("target", nargs="?", default="")
     mut(lw); lw.set_defaults(fn=cmd_law)
 
-    bt = sub.add_parser("boot"); mut(bt)
-    bt.add_argument("--from", dest="from_", action="append")
-    bt.add_argument("--plan", default="")
-    bt.add_argument("--backend", default="", choices=["mock", "herdr", "none"])
-    bt.add_argument("--no-run", dest="no_run", action="store_true")
-    bt.set_defaults(fn=cmd_boot)
 
-    pn = sub.add_parser("planner"); pn.set_defaults(fn=cmd_planner)
-    dcs = sub.add_parser("decisions"); dcs.set_defaults(fn=cmd_decisions)
     dcd = sub.add_parser("decide"); mut(dcd); dcd.add_argument("target")
     dcd.set_defaults(fn=cmd_decide)
     rnr = sub.add_parser("runner"); rnr.add_argument("action", choices=["status", "stop"])
     rnr.set_defaults(fn=cmd_runner)
-    ag = sub.add_parser("agents"); ag.add_argument("--focus", default="")
-    ag.set_defaults(fn=cmd_agents)
-    wt = sub.add_parser("watch"); wt.add_argument("name")
-    wt.add_argument("--lines", type=int, default=60); wt.add_argument("--source", default="visible")
-    wt.set_defaults(fn=cmd_watch)
     for name in ("start", "pause", "drain", "stop"):
         sp = sub.add_parser(name); mut(sp)
         sp.set_defaults(fn=cmd_admission, admission=name)
 
-    dc = sub.add_parser("doctor"); dc.add_argument("--now", default="")
-    dc.add_argument("--lease-ttl", type=int, default=3600); dc.set_defaults(fn=cmd_doctor)
-    return p
+    # Phase 4: knowledge and context (core verbs)
+    kn = sub.add_parser("knowledge")
+    ka = kn.add_subparsers(dest="action", required=True)
+    kadd = ka.add_parser("add"); mut(kadd)
+    kadd.add_argument("id"); kadd.add_argument("--kind", required=True)
+    kadd.add_argument("--title", required=True)
+    kadd.add_argument("--body", default="")
+    kadd.add_argument("--body-file", default="")
+    kadd.add_argument("--scope", default="project")
+    kadd.add_argument("--cond", action="append", metavar="K=V")
+    kadd.add_argument("--generalization", default="")
+    kadd.add_argument("--link", action="append", metavar="TYPE:TARGET")
+    kadd.add_argument("--evidence", action="append")
+    kadd.add_argument("--by", default="cli"); kadd.add_argument("--role",
+                                                               default="maintainer")
+    kadd.set_defaults(fn=cmd_knowledge)
+    kl = ka.add_parser("list")
+    kl.add_argument("--kind", default=None); kl.add_argument("--scope", default=None)
+    kl.add_argument("--standing", default=None); kl.add_argument("--lifecycle", default=None)
+    kl.add_argument("--limit", type=int, default=50)
+    kl.set_defaults(fn=cmd_knowledge)
+    kq = ka.add_parser("query")
+    kq.add_argument("--kind", default=None); kq.add_argument("--scope", default=None)
+    kq.add_argument("--standing", default=None); kq.add_argument("--text", default="")
+    kq.add_argument("--since", default=""); kq.add_argument("--ticket", default="")
+    kq.add_argument("--limit", type=int, default=50)
+    kq.add_argument("--cursor", type=int, default=0)
+    kq.set_defaults(fn=cmd_knowledge)
+    kshow = ka.add_parser("show"); kshow.add_argument("id")
+    kshow.set_defaults(fn=cmd_knowledge)
+    khist = ka.add_parser("history"); khist.add_argument("id")
+    khist.set_defaults(fn=cmd_knowledge)
+    for name, req in (("validate", True), ("dispute", True),
+                      ("withdraw", True), ("supersede", True),
+                      ("link", True)):
+        kv = ka.add_parser(name); mut(kv); kv.add_argument("id")
+        if name == "validate":
+            kv.add_argument("--standing", required=True,
+                            choices=["accepted", "refuted"])
+            kv.add_argument("--evidence", default="")
+        if name == "dispute":
+            kv.add_argument("--reason", required=True)
+            kv.add_argument("--evidence", default="")
+        if name == "withdraw":
+            kv.add_argument("--reason", required=True)
+        if name == "supersede":
+            kv.add_argument("--old", required=True)
+            kv.add_argument("--reason", required=True)
+        if name == "link":
+            kv.add_argument("--type", required=True)
+            kv.add_argument("--target", required=True)
+        kv.add_argument("--by", default="cli")
+        kv.add_argument("--role", default="maintainer")
+        kv.set_defaults(fn=cmd_knowledge)
+    knote = ka.add_parser("note"); mut(knote)
+    knote.add_argument("note_action", choices=["add"])
+    knote.add_argument("--session", required=True)
+    knote.add_argument("--text", default="")
+    knote.add_argument("--text-file", default="")
+    knote.add_argument("--ticket", default=None)
+    knote.add_argument("--worker", default=None)
+    knote.add_argument("--epoch", type=int, default=None)
+    knote.add_argument("--by", default="cli")
+    knote.add_argument("--role", default="implementer")
+    knote.set_defaults(fn=cmd_knowledge)
+    kck = ka.add_parser("checkpoint"); mut(kck)
+    kck.add_argument("checkpoint_action", choices=["record", "verify"])
+    kck.add_argument("id", nargs="?")
+    kck.add_argument("--session", default="")
+    kck.add_argument("--wip", default="")
+    kck.add_argument("--wip-file", default="")
+    kck.add_argument("--sha", default="")
+    kck.add_argument("--artifact", action="append")
+    kck.add_argument("--ticket", default=None)
+    kck.add_argument("--worker", default=None)
+    kck.add_argument("--epoch", type=int, default=None)
+    kck.add_argument("--missing", action="store_true")
+    kck.add_argument("--reason", default="")
+    kck.add_argument("--by", default="cli")
+    kck.add_argument("--role", default="maintainer")
+    kck.set_defaults(fn=cmd_knowledge)
+
+    fa = sub.add_parser("fact")
+    faa = fa.add_subparsers(dest="action", required=True)
+    fv = faa.add_parser("verdict"); mut(fv); fv.add_argument("id")
+    fv.add_argument("--kind", required=True)
+    fv.add_argument("--decision", required=True, choices=["accept", "reject"])
+    fv.add_argument("--findings", default="")
+    fv.add_argument("--evidence", default="")
+    fv.add_argument("--by", default="cli"); fv.add_argument("--role",
+                                                           default="reviewer")
+    fv.set_defaults(fn=cmd_fact)
+    fi = faa.add_parser("integration"); mut(fi); fi.add_argument("id")
+    fi.add_argument("--target", required=True); fi.add_argument("--commit", required=True)
+    fi.add_argument("--target-commit", default="",
+                    help="integration-target commit the check was bound to")
+    fi.add_argument("--by", default="cli"); fi.add_argument("--role", default="integrator")
+    fi.set_defaults(fn=cmd_fact)
+    ftg = faa.add_parser("target"); mut(ftg); ftg.add_argument("id")
+    ftg.add_argument("--name", required=True, help="integration target branch")
+    ftg.add_argument("--commit", required=True,
+                     help="the target's current commit (recorded by Fleet)")
+    ftg.add_argument("--by", default="cli"); ftg.add_argument("--role", default="integrator")
+    ftg.set_defaults(fn=cmd_fact)
+    fs = faa.add_parser("scope-check"); mut(fs); fs.add_argument("id")
+    fs.add_argument("--fail", action="store_true"); fs.add_argument("--path", action="append")
+    fs.add_argument("--by", default="cli"); fs.add_argument("--role", default="supervisor")
+    fs.set_defaults(fn=cmd_fact)
+    ft = faa.add_parser("attestation"); mut(ft); ft.add_argument("id")
+    ft.add_argument("--kind", required=True); ft.add_argument("--subject", required=True)
+    ft.add_argument("--by", default="cli"); ft.add_argument("--role", default="supervisor")
+    ft.set_defaults(fn=cmd_fact)
+    fc = faa.add_parser("check"); mut(fc); fc.add_argument("id")
+    fc.add_argument("--name", required=True); fc.add_argument("--fail", action="store_true")
+    fc.add_argument("--by", default="cli"); fc.add_argument("--role", default="supervisor")
+    fc.set_defaults(fn=cmd_fact)
+
+    ov = sub.add_parser("override"); mut(ov); ov.add_argument("id")
+    ov.add_argument("--precondition", required=True)
+    ov.add_argument("--reason", required=True)
+    ov.add_argument("--by", default="cli"); ov.add_argument("--role", default="maintainer")
+    ov.set_defaults(fn=cmd_override)
+
+    cp = sub.add_parser("complete"); mut(cp); cp.add_argument("id")
+    cp.add_argument("--by", default="cli"); cp.add_argument("--role", default="implementer")
+    cp.set_defaults(fn=cmd_complete)
+
+    cx = sub.add_parser("context")
+    cx.add_argument("--ticket", default=None)
+    cx.add_argument("--objective", default=None)
+    cx.add_argument("--session", default=None)
+    cx.add_argument("--anchor", action="append")
+    cx.add_argument("--exclude", action="append")
+    cx.add_argument("--budget", type=int, default=0)
+    cx.add_argument("--value", action="append", metavar="K=V")
+    cx.add_argument("--include-superseded", action="store_true")
+    cx.add_argument("--json", action="store_true")
+    cx.set_defaults(fn=cmd_context)
+
+    return p, sub, mut
 
 
 ADMISSION_MAP = {"start": "running", "pause": "paused", "resume": "running",
@@ -1929,7 +1626,8 @@ def _map_admission(a):
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    p, _sub, _mut = build_parser()
+    args = p.parse_args(argv)
     f = _codic(args)
     try:
         return args.fn(f, args)

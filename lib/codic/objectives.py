@@ -7,7 +7,10 @@ scope is accepted. A project objective additionally depends on its milestones.
 
 A gate is an ordinary journal ticket (`kind="acceptance"`, `gate_for=<id>`) so
 it is visible, scheduled, evidenced and auditable like other work. It is
-excluded from the objective's ticket counts. The controller creates at most one
+excluded from the objective's ticket counts. A cancelled linked ticket is
+retired (#280): reported under `cancelled`, excluded from progress
+accounting and gate deps, but kept in linked history and the scope
+digest. The controller creates at most one
 gate per boundary; a failed gate is not recreated for the same scope, which
 prevents reassessment loops. Corrective work changes the scope digest and
 therefore permits a new gate after that work integrates.
@@ -217,9 +220,16 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
     if obj.id in stack:
         raise ObjectiveError(f"objective dependency cycle at {obj.id}")
     linked = linked_tickets(state, obj)
-    total = len(linked)
+    # #280: a cancelled linked ticket is retired, not outstanding. Cancel
+    # is terminal and maintainer-authored (superseded/consolidated work),
+    # so counting it forever stranded the objective at all_done=false
+    # with no supported untag path. Retired tickets stay in linked
+    # history and in scope_digest (their contracts still bind the scope
+    # identity), but they no longer count in progress accounting.
+    live = [t for t in linked if t.status != "cancelled"]
+    retired = [t for t in linked if t.status == "cancelled"]
     done, active, eligible, missing = [], [], [], []
-    for t in linked:
+    for t in live:
         if t.status == "done":
             done.append(t.id)
         elif t.status in ACTIVE:
@@ -230,7 +240,7 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
     for tid in obj.tickets:
         if state.get(tid) is None:
             missing.append(tid)
-    total = len(linked) + len(missing)
+    total = len(live) + len(missing)
     remaining = total - len(done)
     all_done = not missing and total > 0 and remaining == 0
     if total == 0:
@@ -292,7 +302,8 @@ def _progress(state, obj: Objective, by_id: dict[str, Objective],
                      "findings": list(last.findings)[-3:]}
     out = {"id": obj.id, "title": obj.title, "kind": obj.kind,
            "total": total, "done": sorted(done),
-           "outstanding": sorted(t.id for t in linked if t.status != "done"),
+           "cancelled": sorted(t.id for t in retired),
+           "outstanding": sorted(t.id for t in live if t.status != "done"),
            "remaining": remaining,
            "met": met, "accepted": accepted_gate is not None,
            "gated": gated, "acceptance": list(obj.acceptance),
@@ -326,6 +337,15 @@ def gate_candidate(state, obj: Objective, prog: dict) -> dict | None:
     caller supplies a stable op id derived from the attempt number."""
     if not obj.acceptance or not prog["ready"]:
         return None
+    # A MILESTONE objective with nothing delivered yet is not an acceptance
+    # boundary: zero linked tickets means no implementation exists to
+    # assess, and gating spends the retry budget - and for device-gated
+    # projects, exclusive resources - on a question no work has earned.
+    # all_done is vacuously true for total == 0 so a project objective can
+    # be represented by its deps alone (or stand for the whole product);
+    # project gating is unchanged.
+    if obj.kind == "milestone" and not linked_tickets(state, obj):
+        return None
     # Numbering follows the total gate history so ids are never reused; the
     # retry bound (prog["attempts"], failures at this scope) is separate.
     attempt = int(prog.get("gate_count", prog["attempts"])) + 1
@@ -339,7 +359,10 @@ def gate_candidate(state, obj: Objective, prog: dict) -> dict | None:
         "spec": obj.spec,
         "role": obj.role,
         "objective": obj.id,
-        "deps": [t.id for t in linked_tickets(state, obj)],
+        # #280: deps must be satisfiable; deps_done requires status done,
+        # so a retired (cancelled) linked ticket would gate forever.
+        "deps": [t.id for t in linked_tickets(state, obj)
+                 if t.status != "cancelled"],
     }
 
 
@@ -370,6 +393,26 @@ def from_plan(raw: list[dict]) -> list[Objective]:
             raise ObjectiveError(f"objective {o.id}: unknown deps {missing}")
     _check_cycles(by_id)
     return out
+
+
+def validate_ticket_refs(objs: list[Objective], known_ids) -> None:
+    """#282: every declared ticket id must resolve to a ticket that exists
+    in the journal or is added by the same proposal. A typo id ("23" for
+    "T23") written through unchecked would surface only later as a
+    permanent `missing` entry inflating the objective total, so plan
+    application fails closed here, naming the objective and the unknown
+    ids, before objectives.toml is written."""
+    known = {str(k) for k in known_ids}
+    bad = []
+    for o in objs:
+        unknown = [str(t) for t in o.tickets if str(t) not in known]
+        if unknown:
+            bad.append(f"objective {o.id} references unknown ticket(s) "
+                       f"{unknown}")
+    if bad:
+        raise ObjectiveError(
+            "; ".join(bad) + " (ids must exist in the journal or in this "
+            "proposal's adds; fix the plan or create the tickets first)")
 
 
 def _toml_str(s: str) -> str:

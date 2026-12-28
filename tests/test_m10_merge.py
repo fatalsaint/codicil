@@ -19,11 +19,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic.backend import MockBackend  # noqa: E402
+from codic_fleet.backend import MockBackend  # noqa: E402
 from codic.controller import Controller, Rejection  # noqa: E402
-from codic.merge import GitMergeBackend  # noqa: E402
+from codic_fleet.merge import GitMergeBackend  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 FAILURES: list[str] = []
 MAINT = {"role": "maintainer", "id": "test"}
@@ -209,7 +209,10 @@ def t_success_releases_dependents(tmp):
     settle(r)
     assert c.state().get("A").status == "done"
     assert (repo / "a.txt").read_text() == "A\n", "clean worktree must follow main"
-    c.claim("cb2", "B", worker="w2", actor=IMPL)
+    # #277: integration dispatches before new implement claims in the same
+    # tick, so the runner may already have claimed B when A completed.
+    if c.state().get("B").status != "implementing":
+        c.claim("cb2", "B", worker="w2", actor=IMPL)
     assert c.state().get("B").status == "implementing"
 
 

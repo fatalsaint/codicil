@@ -34,7 +34,7 @@ sys.path.insert(0, str(REPO / "lib"))
 
 from codic.controller import Controller  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner  # noqa: E402
+from codic_fleet.runner import Runner  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -228,7 +228,7 @@ def t_orphan_pane_closed_before_recreate(tmp):
     # reconcile sweep releases it before the scope phase runs (#195);
     # worker_start would refuse the reused session name until then.
     # #198: two consecutive observations confirm the loss.
-    from codic.reconciler import reconcile
+    from codic_fleet.reconciler import reconcile
     reconcile(c, r.backend)
     reconcile(c, r.backend)
     assert r._scope_tickets() == ["A"], "re-dispatch proceeds"

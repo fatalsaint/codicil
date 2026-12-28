@@ -61,9 +61,20 @@ class Journal:
         return committed
 
     def read(self) -> list[Event]:
-        files = sorted(p for p in self.dir.glob("*.json") if p.stem.isdigit())
+        return self._read_from(1)
+
+    def read_since(self, after_seq: int) -> list[Event]:
+        """Events with seq > after_seq, continuity-validated from
+        after_seq+1. Used by Controller incremental replay; a gap at
+        the boundary or a corrupt new event raises JournalError
+        (fail closed) exactly as read() does for the full history."""
+        return self._read_from(after_seq + 1)
+
+    def _read_from(self, first_expected: int) -> list[Event]:
+        files = sorted(p for p in self.dir.glob("*.json")
+                       if p.stem.isdigit() and int(p.stem) >= first_expected)
         events: list[Event] = []
-        expected = 1
+        expected = first_expected
         for p in files:
             seq = int(p.stem)
             if seq != expected:

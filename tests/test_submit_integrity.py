@@ -28,13 +28,15 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import blockers, laws, model, worktree  # noqa: E402
-from codic.agent_worker import finalize_implement  # noqa: E402
-from codic.cli import main as cli_main  # noqa: E402
+from codic import blockers, laws, model
+
+from codic_fleet import worktree  # noqa: E402
+from codic_fleet.agent_worker import finalize_implement  # noqa: E402
+from codicil_cli import main as cli_main  # noqa: E402
 from codic.controller import Controller  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner, read_launch_failures  # noqa: E402
+from codic_fleet.runner import Runner, read_launch_failures  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -325,7 +327,7 @@ def t_submission_gates_default_to_parity(tmp):
 
 
 def t_implement_prompt_carries_gate_obligation(tmp):
-    from codic.agent_worker import implement_prompt
+    from codic_fleet.agent_worker import implement_prompt
     t = {"title": "x", "role": "implementer", "files": ["a.py"],
          "acceptance": "true"}
     text = implement_prompt("T1", t, "",
@@ -339,7 +341,7 @@ def t_implement_prompt_carries_gate_obligation(tmp):
 
 
 def t_merge_fail_reason_carries_excerpt(tmp):
-    from codic.merge import GitMergeBackend
+    from codic_fleet.merge import GitMergeBackend
     gb = GitMergeBackend(tmp / "refs")
     ev: list[str] = []
     prog = tmp / "noisy.py"

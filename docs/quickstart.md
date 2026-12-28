@@ -21,6 +21,25 @@ codic init
 
 Add `.codic/` to your project's `.gitignore`. `codic init` creates starter files if they're missing and leaves existing files alone. Edit `SPEC.md` to explain the outcome, which files or behavior should stay unchanged, and how someone can tell it's done. A small change with one repeatable check is a good first job.
 
+## Choose the lifecycle
+
+New projects start in generic **declared** mode: a ticket moves `proposed ->
+active -> done` with no gates until you declare them. Decide which gates you
+want before wiring up agents:
+
+- **No gates** (the default): leave `[preconditions] mode = "declared"` with no
+  rules. Good for a first run or a project that trusts its agents to just
+  finish work.
+- **A review/approval/integration pipeline**: either set `mode = "v2-compat"`
+  to get the classic V2 gates, or copy a policy pack into `.codic/`
+  (`packs/ninox/policy.toml` and `packs/ninox/capacity.toml` reproduce
+  qualification + independent review + approval + scope check + integration),
+  or declare your own `[[preconditions.rule]]` entries. See the
+  [configuration reference](configuration.md#preconditions-and-policy-packs).
+
+The rest of this guide assumes you want the review/approval pipeline, so the
+reviewer and approver roles below matter. In no-gates mode you can skip them.
+
 ## Choose the agents and checks
 
 Open `.codic/capacity.toml` and adapt the commented example. Set the model route and launcher for the implementer, reviewer, and approver. The names in `[roles.*].models` refer to entries in `[models.*]`. Each real model needs an `agent_model` value that its coding agent accepts. Configure an integrator if you're using objective acceptance gates.

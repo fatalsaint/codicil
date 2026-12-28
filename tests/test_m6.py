@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
 from codic.controller import Controller  # noqa: E402
-from codic import migration  # noqa: E402
+from codic_fleet import migration  # noqa: E402
 from codic.paths import Codic  # noqa: E402
 
 FAILURES: list[str] = []

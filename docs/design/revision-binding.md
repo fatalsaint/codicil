@@ -1,6 +1,6 @@
 # Design: revision and fact invalidation semantics (Phase 2)
 
-Status: design deliverable for architectural review. No implementation.
+Status: design deliverable, implemented on `phase5-policy-lifecycle` (validation green; see `docs/validation/PRE-CUTOVER-ACCEPTANCE.md`).
 Depends on: `policy-authority.md`. Companion: `knowledge-model.md`.
 
 ## 1. Principle

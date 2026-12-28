@@ -1,6 +1,6 @@
 # Design: project policy and authority model (Phase 2)
 
-Status: design deliverable for architectural review. No implementation.
+Status: design deliverable, implemented on `phase5-policy-lifecycle` (validation green; see `docs/validation/PRE-CUTOVER-ACCEPTANCE.md`).
 Depends on: ADR 0001. Companion: `revision-binding.md`, `knowledge-model.md`.
 
 ## 1. Scope

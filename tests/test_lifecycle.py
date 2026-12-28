@@ -17,12 +17,12 @@ from datetime import timedelta
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from codic import agent_worker  # noqa: E402
+from codic_fleet import agent_worker  # noqa: E402
 from codic.controller import Controller, Rejection, _fmt, _parse  # noqa: E402
 from codic.fs import now_utc  # noqa: E402
 from codic.journal import Journal  # noqa: E402
 from codic.paths import Codic  # noqa: E402
-from codic.runner import Runner, _submission_landed  # noqa: E402
+from codic_fleet.runner import Runner, _submission_landed  # noqa: E402
 
 MAINT = {"role": "maintainer", "id": "test"}
 IMPL = {"role": "implementer", "id": "test"}
@@ -511,7 +511,7 @@ def t_misplaced_marker_is_inert(tmp):
 
 def t_planner_edits_are_reverted(tmp):
     import json as _json
-    from codic import agent_worker
+    from codic_fleet import agent_worker
     repo = tmp / "repo"
     repo.mkdir()
     (repo / "SPEC.md").write_text("# Spec\n")
