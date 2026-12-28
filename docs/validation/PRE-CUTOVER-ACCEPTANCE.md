@@ -68,7 +68,20 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC21 (current)
+### 5.0 3.0.0 stable (current)
+
+Version `3.0.0`, tag `v3.0.0` (annotated), source
+`0f8a1aec18492b3db975957f5476debd005be454`. Promoted from `v3.0.0rc21`
+after live running, per maintainer authorization 2026-12-22; the only
+diff from RC21 is the version string. Carries the full V3 line through
+RC21 (advisory scoping, prune, incremental replay, scope-discovery
+prompts, and all earlier guarantees). No new event types or payload
+fields.
+Regression 115/115 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0.md`. No
+open items at this cut.
+
+### 5.1 RC21 (historical)
 
 Version `3.0.0rc21`, tag `v3.0.0rc21` (annotated), source
 `f2a98e3fec9ce085b6d253bb3ec2cf150593208a`. Carries on top of `v3.0.0rc20`:
