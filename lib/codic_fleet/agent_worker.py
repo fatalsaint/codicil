@@ -20,6 +20,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from codic.capacity import Capacity
@@ -1383,6 +1385,33 @@ def finalize_implement(root, repo, binp, tid, epoch, worker, model, clone,
         Path(evpath).unlink(missing_ok=True)
 
 
+# #291: live gate progress for the runner heartbeat. Submission gates
+# run synchronously inside the runner tick for minutes at a time; the
+# runner's heartbeat thread copies this snapshot into the durable
+# heartbeat record so `codic runner status` can distinguish a healthy
+# long gate from a dead runner.
+_GATE_PROGRESS: dict = {}
+_GATE_LOCK = threading.Lock()
+
+
+def gate_progress_begin(cmd: str, pid: int | None = None) -> None:
+    with _GATE_LOCK:
+        _GATE_PROGRESS.clear()
+        _GATE_PROGRESS.update(
+            {"cmd": str(cmd), "pid": int(pid) if pid else 0,
+             "started_at": time.time()})
+
+
+def gate_progress_end() -> None:
+    with _GATE_LOCK:
+        _GATE_PROGRESS.clear()
+
+
+def gate_progress_snapshot() -> dict | None:
+    with _GATE_LOCK:
+        return dict(_GATE_PROGRESS) or None
+
+
 def _submission_gates(clone: Path, gates: list[str], sha: str,
                       timeout: int):
     """Yield an evidence block per verified gate, or a (reason, excerpt)
@@ -1392,15 +1421,25 @@ def _submission_gates(clone: Path, gates: list[str], sha: str,
         return
     lines = [f"# submission gates (harness-verified at {sha})"]
     for cmd in gates:
+        proc = None
         try:
-            cp = subprocess.run(["bash", "-lc", cmd], cwd=str(clone),
-                                capture_output=True, text=True,
-                                timeout=timeout)
-            rc, out, err = cp.returncode, cp.stdout or "", cp.stderr or ""
-        except subprocess.TimeoutExpired:
-            rc, out, err = 124, "", f"timed out after {timeout}s"
+            proc = subprocess.Popen(["bash", "-lc", cmd], cwd=str(clone),
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+            gate_progress_begin(cmd, proc.pid)
+            try:
+                out, err = proc.communicate(timeout=timeout)
+                rc = proc.returncode
+                err = err or ""
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                rc, out, err = 124, "", f"timed out after {timeout}s"
         except OSError as e:
             rc, out, err = 127, "", f"cannot run: {e}"
+        finally:
+            if proc is not None:
+                gate_progress_end()
         lines.append(f"$ {cmd}")
         lines.append(f"exit: {rc}")
         if rc != 0:

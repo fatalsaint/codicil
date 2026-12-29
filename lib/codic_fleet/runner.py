@@ -30,6 +30,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -341,6 +342,11 @@ class Runner:
         # codic_fleet.exec_admission). Core claim owns only the lease.
         from . import install as _install
         _install(self.c)
+        # #291: background heartbeat thread (run() only; tick-only
+        # embedders keep the tick-end write).
+        self._hb_interval = 5.0
+        self._hb_stop = threading.Event()
+        self._hb_thread = None
         self.backend = backend
         self.intents = Intents(c.f.intents_dir)
         self.control = control
@@ -518,6 +524,13 @@ class Runner:
         if log and not log.startswith("socket:"):
             rec["log"] = log
         try:
+            from . import agent_worker as _aw
+            _gate = _aw.gate_progress_snapshot()
+        except Exception:  # noqa: BLE001 - progress is best-effort
+            _gate = None
+        if _gate:
+            rec["gate"] = _gate
+        try:
             p = self.c.f.runner_heartbeat_path
             p.parent.mkdir(parents=True, exist_ok=True)
             fs.atomic_write(p, json.dumps(rec, sort_keys=True))
@@ -529,6 +542,28 @@ class Runner:
                 pidp.write_text(f"{_os.getpid()}\n")
         except OSError:
             pass
+
+    def _start_heartbeat_thread(self) -> None:
+        """#291: keep the durable heartbeat fresh while the main thread
+        is blocked in a synchronous finalization gate. The thread only
+        writes the heartbeat record (including live gate progress);
+        it never touches controller state or transacts."""
+        if self._hb_thread is not None and self._hb_thread.is_alive():
+            return
+        self._hb_stop.clear()
+
+        def _loop():
+            while not self._hb_stop.wait(self._hb_interval):
+                self._write_heartbeat()
+        self._hb_thread = threading.Thread(
+            target=_loop, name="runner-heartbeat", daemon=True)
+        self._hb_thread.start()
+
+    def _stop_heartbeat_thread(self) -> None:
+        self._hb_stop.set()
+        if self._hb_thread is not None:
+            self._hb_thread.join(timeout=2.0)
+            self._hb_thread = None
 
     def run(self, *, interval: float = 1.0, max_ticks: int = 0) -> None:
         if self.agents is not None:
@@ -553,6 +588,7 @@ class Runner:
         except OSError:
             pass
         self._write_heartbeat()
+        self._start_heartbeat_thread()
         try:
             ticks = 0
             while True:
@@ -574,6 +610,7 @@ class Runner:
                     return
                 time.sleep(interval)
         finally:
+            self._stop_heartbeat_thread()
             try:
                 if self.c.f.runner_pid_path.read_text().strip() == \
                         str(os.getpid()):

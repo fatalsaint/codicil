@@ -887,12 +887,39 @@ def cmd_runner(f: Codic, a) -> int:
             except (ValueError, TypeError):
                 age, last_tick = None, ""
         log = str(hb.get("log") or f.runner_log_path)
+        # #291: surface a live synchronous gate (command, elapsed,
+        # child liveness) so a healthy long gate is distinguishable
+        # from a dead runner; the heartbeat thread keeps `at` fresh
+        # while the gate runs, which is what `responsive` measures.
+        gate_out = None
+        gate = hb.get("gate") or {}
+        if isinstance(gate, dict) and gate.get("cmd"):
+            gpid = gate.get("pid") or 0
+            child_alive = False
+            if gpid:
+                try:
+                    os.kill(int(gpid), 0)
+                    child_alive = True
+                except (OSError, TypeError, ValueError):
+                    child_alive = False
+            elapsed = None
+            try:
+                if gate.get("started_at"):
+                    elapsed = max(0, int(time.time()
+                                         - float(gate["started_at"])))
+            except (TypeError, ValueError):
+                elapsed = None
+            gate_out = {"command": str(gate.get("cmd")),
+                        "pid": int(gpid) if gpid else None,
+                        "elapsed_secs": elapsed,
+                        "child_alive": child_alive}
         print(json.dumps({
             "running": alive, "pid": pid, "log": log,
             "last_tick": last_tick or None,
             "heartbeat_age_secs": age,
             "responsive": bool(alive and age is not None
-                               and age <= RUNNER_HEARTBEAT_STALE_SECS)},
+                               and age <= RUNNER_HEARTBEAT_STALE_SECS),
+            "gate": gate_out},
             sort_keys=True))
         return 0
     if a.action == "stop":
