@@ -148,7 +148,10 @@ def t_no_variant_and_no_probe_skip(tmp):
     intent(r, session="w-1")                  # variant but probe answers low?
     r._probe_variants()
     notes = read_variant_probes(f)
-    assert notes["w-2"] == {"done": True}, notes       # nothing to verify
+    # #292: a plain (variant-less) spec still probes for model identity
+    # when a probe is configured; a variant-only reply records effective
+    # without any model verdict.
+    assert notes["w-2"].get("done") and notes["w-2"].get("effective") == "low", notes
     assert notes["w-1"].get("done")                    # probe ran once
 
 

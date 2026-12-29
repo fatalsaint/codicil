@@ -309,7 +309,7 @@ restart while workers heartbeat or their sessions stay live.
 | `herdr_kind` | string | `""` | Herdr agent kind tag for the pane (typing/lifecycle detection). |
 | `cli_model` | bool | `false` | Pass `model_flag <agent_model>` on the CLI (OMP, claude, codex). Otherwise Codicil writes a per-clone `opencode.json`. |
 | `submit_enter` | bool | `false` | Send an explicit Enter after `agent prompt` (OMP needs it; opencode does not). |
-| `variant_probe` | command template | unset | Verify the effective model variant of a live session (issue #160). Placeholders `{name} {cwd} {repo} {model} {requested}`; the command prints the variant the agent actually recorded, or nothing/`unknown` while no assistant message exists. One verdict per session; a mismatch journals `model.degraded`, surfaced in `codic status` and `codic agents`. Best-effort: five misses and the probe is dropped, engineering is never gated on instrumentation. |
+| `variant_probe` | command template | unset | Verify the effective model of a live session (issue #160, #292). Placeholders `{name} {cwd} {repo} {model} {requested}`; the command prints the variant the agent actually recorded, or nothing/`unknown` while no assistant message exists. One verdict per session; a mismatch journals `model.degraded`, surfaced in `codic status` and `codic agents`. Best-effort for variants: five misses and the probe is dropped. If the probe prints a full `provider/model` (optionally `#variant`) naming a different model than assigned, the session is stopped and the attempt fenced as a protocol failure — a wrong-model session never continues on a corrective turn (#292). |
 
 #### `[policy]`
 

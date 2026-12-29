@@ -2262,13 +2262,9 @@ sys.exit(0 if ok else 1)
             lm = str((intent.get("env") or {}).get("model") or "")
             spec = fc.agent_model(cap, lm) or ""
             model_, _, variant = spec.partition("#")
-            if not variant:
-                notes[name] = {"done": True}
-                changed = True
-                continue
             tmpl = str(fc.coding_agent(cap, fc.agent_kind(cap, lm)).get(
                 "variant_probe") or "")
-            if not tmpl:
+            if not tmpl or not model_:
                 notes[name] = {"done": True}
                 changed = True
                 continue
@@ -2303,7 +2299,18 @@ sys.exit(0 if ok else 1)
                 continue
             notes[name] = {"done": True, "effective": effective}
             changed = True
-            if effective != variant:
+            # #292: a probe reply naming a full provider/model is
+            # authoritative for identity: mismatch stops and fences
+            # the attempt instead of letting work continue on the
+            # wrong (possibly paid) model. Variant-only replies keep
+            # the #160 degraded-only behavior.
+            eff_name, eff_sep, eff_variant = effective.partition("#")
+            model_mismatch = "/" in eff_name and eff_name != model_
+            variant_mismatch = (
+                not model_mismatch and bool(variant)
+                and (eff_variant if eff_sep else effective) != variant
+                and (eff_sep or "/" not in effective))
+            if model_mismatch or variant_mismatch:
                 tid = str(intent.get("ticket") or "")
                 if tid:
                     try:
@@ -2313,6 +2320,19 @@ sys.exit(0 if ok else 1)
                                               effective=effective, actor=CONT)
                     except Rejection:
                         pass
+                    if model_mismatch:
+                        notes[name] = {"done": True,
+                                       "effective": effective,
+                                       "model_mismatch": eff_name}
+                        # #292: never a corrective turn on the wrong
+                        # model (that re-spends on it): stop the session
+                        # (pane + abort hook), then fence the attempt.
+                        intent.setdefault("env", {})["correct"] = "1"
+                        self._terminate_session(name)
+                        self._protocol_fail(
+                            name, intent, self.c.state().get(tid),
+                            f"session model mismatch: assigned {spec}, "
+                            f"actual {effective} (#292)")
         if changed:
             fs.atomic_write(Path(self.c.f.state) / "lifecycle" /
                             "probes.json", json.dumps(notes, sort_keys=True))
