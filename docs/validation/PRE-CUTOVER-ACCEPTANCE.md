@@ -68,7 +68,19 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 3.0.0 stable (current)
+### 5.0 RC22 (current)
+
+Version `3.0.0rc22`, tag `v3.0.0rc22` (annotated), source
+`ff92e39b9b2fd3821f31a87c0a7935d2f2eeaa56`. Carries on top of `v3.0.0`:
+runner heartbeat stays fresh during synchronous finalization gates via a
+background heartbeat thread, with gate progress (command/pid/elapsed/child
+liveness) surfaced in `codic runner status` (#291). No new event types
+or payload fields.
+Regression 116/116 at the tagged tree; artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc22.md`. No
+open items at this cut.
+
+### 5.1 3.0.0 stable (historical)
 
 Version `3.0.0`, tag `v3.0.0` (annotated), source
 `0f8a1aec18492b3db975957f5476debd005be454`. Promoted from `v3.0.0rc21`
