@@ -68,7 +68,21 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC22 (current)
+### 5.0 RC23 (current)
+
+Version `3.0.0rc23`, tag `v3.0.0rc23` (annotated), source
+`a3729001afab9c5f0ef781806ae48fe89858a307`. Carries on top of `v3.0.0rc22`:
+runner heartbeat stays fresh during synchronous finalization gates via a
+background heartbeat thread, gate progress surfaced in `runner status`
+(#291), plus probe-based session model assertion stopping/fencing
+wrong-model sessions (#292). No new event types or payload fields.
+Regression 117/117 across recorded tagged-tree runs (three
+load-timing flakes in timing-sensitive files across two runs, each
+passing standalone, disclosed in the release record); artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc23.md`. No
+open items at this cut.
+
+### 5.1 RC22 (historical)
 
 Version `3.0.0rc22`, tag `v3.0.0rc22` (annotated), source
 `ff92e39b9b2fd3821f31a87c0a7935d2f2eeaa56`. Carries on top of `v3.0.0`:
