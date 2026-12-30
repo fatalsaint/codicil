@@ -68,7 +68,21 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC23 (current)
+### 5.0 RC24 (current)
+
+Version `3.0.0rc24`, tag `v3.0.0rc24` (annotated), source
+`5391b999a1aad67fa3c5f15954dd398baf2378d5`. Carries on top of `v3.0.0rc23`:
+OpenCode first-prompt settle wait (`model_settle_secs`, default 3s) so
+per-directory config applies before the session binds a model, and
+session-model-mismatch fences no longer charge the attempt loop (#293).
+No new event types or payload fields.
+Regression 118/118 at the tagged tree on recorded rerun (two
+load-timing flakes on the first run under load ~21 from orphaned host
+greps, disclosed in the release record); artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc24.md`. No
+open items at this cut.
+
+### 5.1 RC23 (historical)
 
 Version `3.0.0rc23`, tag `v3.0.0rc23` (annotated), source
 `a3729001afab9c5f0ef781806ae48fe89858a307`. Carries on top of `v3.0.0rc22`:
