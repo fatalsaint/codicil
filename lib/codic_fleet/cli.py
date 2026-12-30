@@ -273,7 +273,9 @@ def cmd_run(f: Codic, a) -> int:
                           workspace=str(hc.get("workspace", "codic")),
                           start_timeout_secs=int(
                               hc.get("start_timeout_secs", 60) or 60),
-                          spool_dir=str(Path(f.state) / "prompt-spool"))
+                          spool_dir=str(Path(f.state) / "prompt-spool"),
+                          settle_secs=float(
+                              hc.get("model_settle_secs", 3.0) or 0))
         merge = GitMergeBackend(f.repo)
     else:
         be = backend_mod.get_backend(backend_name, f)

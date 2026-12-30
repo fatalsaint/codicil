@@ -1011,11 +1011,17 @@ def apply(state: State, ev: Event) -> State:
         # derived from the journal itself. A productive submission or a
         # maintainer clear resets the chain; an amendment changes the digest
         # and the next bump restarts at 1.
+        # #293: a session-model-mismatch fence is a launcher startup
+        # race (infra), not ticket work-product failure: it records the
+        # attempt above but must not charge the consecutive-failure
+        # chain that pauses dispatch behind dec-attempt_loop.
         prev = t.fail_chain or {}
-        count = (int(prev.get("count") or 0) + 1
-                 if prev.get("digest") == t.contract_digest else 1)
-        t.fail_chain = {"count": count, "digest": t.contract_digest,
-                        "reason": str(p.get("reason", ""))[:400], "at": at}
+        if not str(p.get("reason", "")).startswith(
+                "protocol failure: session model mismatch"):
+            count = (int(prev.get("count") or 0) + 1
+                     if prev.get("digest") == t.contract_digest else 1)
+            t.fail_chain = {"count": count, "digest": t.contract_digest,
+                            "reason": str(p.get("reason", ""))[:400], "at": at}
         # #169: this counter also bounds attempts (max_attempts law), so
         # infrastructure losses must increment it. What must NOT follow is
         # the rework narrative in the implementer prompt: the prompt now

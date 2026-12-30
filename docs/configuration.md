@@ -281,6 +281,7 @@ private while allowing read-only queries.
 | `correction_grace_secs` | int | `120` | Additional time after the correction before the attempt is fenced (protocol failure: repair/requeue, never a reject verdict). Lease expiry remains the last-resort fallback. |
 | `lease_ttl_secs` | int | `3600` | Attempt lease length. The runner renews it every third of the TTL while a session is proven alive and in flight (`ticket.heartbeat` events, windowed and deduplicated), so long gate sequences keep their lease; headless workers renew from their own thread. A settled idle/done session with no pending window wait stops renewing (#286), and its planned-outage idle pause is bounded (see windows), so a completed worker cannot hold its claim resources behind a drain gate forever. Expiry is reserved for dead harnesses. |
 | `abort_command` | string | `""` | Server-side session stop, run whenever a session is terminated or retired (it receives the session name in `CODIC_ABORT_SESSION`). Closing a pane does not stop a server-hosted agent; projects hosting sessions server-side must set the command that actually stops them. |
+| `model_settle_secs` | float | `3.0` | Wait after `interactive_ready` before the first prompt to an OpenCode session (#293), so per-directory config/model/agent state has applied server-side before the session binds a model. Applies once per session (first prompt only); `0` disables. |
 
 Runner liveness is durable and observable from every launch mode
 (`boot`, foreground `run`, direct `codic-fleet run`): the runner writes

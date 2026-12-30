@@ -43,9 +43,16 @@ class HerdrAgents:
     _SPOOL_RETENTION_SECS = 6 * 3600
 
     def __init__(self, session: str = "", workspace: str = "codic",
-                 start_timeout_secs: int = 60, spool_dir=None):
+                 start_timeout_secs: int = 60, spool_dir=None,
+                 settle_secs: float = 3.0):
         self.session = session
         self.workspace = workspace or "codic"
+        # #293: seconds to wait after interactive_ready before the
+        # FIRST prompt to an opencode session, so per-directory
+        # config/model/agent state has applied server-side before the
+        # session binds a model. 0 disables.
+        self.settle_secs = max(0.0, float(settle_secs or 0.0))
+        self._settle_pending: set[str] = set()
         # #271: where oversized prompts ride (see prompt()). The runner
         # points this at the project's state dir so retire-time cleanup
         # and the startup sweep see one bounded directory; standalone
@@ -168,6 +175,8 @@ class HerdrAgents:
         if args:
             argv += ["--", *args]
         self._json(argv, timeout=self.start_timeout_secs + 60)
+        if kind == "opencode":
+            self._settle_pending.add(name)
         return pane
 
     def prompt(self, name: str, text: str, wait_ready: float = 90.0) -> None:
@@ -193,6 +202,14 @@ class HerdrAgents:
             if a is None or a.get("interactive_ready"):
                 break
             time.sleep(1.0)
+        if name in self._settle_pending:
+            # #293: first prompt to an opencode session waits out the
+            # per-directory config application window (config/model/
+            # agent.updated landing server-side) so the session binds
+            # the pinned model instead of the global fallback.
+            self._settle_pending.discard(name)
+            if self.settle_secs > 0:
+                time.sleep(self.settle_secs)
         if len(text.encode("utf-8", "replace")) > _PROMPT_ARGV_LIMIT:
             text = self._spool_prompt(name, text)
         self._json(["agent", "prompt", name, text], timeout=60)
@@ -296,10 +313,12 @@ class AgentBackend:
     name = "herdr"
 
     def __init__(self, session: str = "", workspace: str = "codic",
-                 start_timeout_secs: int = 60, spool_dir=None):
+                 start_timeout_secs: int = 60, spool_dir=None,
+                 settle_secs: float = 3.0):
         self.agents = HerdrAgents(session=session, workspace=workspace,
                                   start_timeout_secs=start_timeout_secs,
-                                  spool_dir=spool_dir)
+                                  spool_dir=spool_dir,
+                                  settle_secs=settle_secs)
 
     def sweep_spool(self) -> None:
         self.agents.sweep_spool()
