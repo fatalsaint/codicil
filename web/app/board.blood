@@ -306,6 +306,16 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     }
 }
 
+priv fn editor_label(id: str, text: str, mut v: web.View<Msg>) {
+    // View.field's label argument is only an aria-label on the input,
+    // so the editor renders a visible <label> per field and links it
+    // with for/id (the field gets its id through FieldOptions.attrs).
+    v.cls("label", "editor__label") { v =>
+        v.attr("for", id)
+        v.text(text)
+    }
+}
+
 priv fn draw_card(t: Ticket, backlog: bool, selected: bool,
                  edit_q: str, edit_a: str, edit_labels: str,
                  mut v: web.View<Msg>) {
@@ -375,17 +385,21 @@ priv fn draw_card(t: Ticket, backlog: bool, selected: bool,
         }
         if selected {
             v.cls("div", "editor-inline") { v =>
+                editor_label("edit-q", "Question", mut v)
                 v.field("edit-q", "Question", edit_q,
                     name: "question", class: "editor__field",
-                    kind: .Area,
+                    kind: .Area, attrs: [("id", "edit-q")],
                 ) { move val => .EditQ(move val) }
-                v.field("edit-a", "Acceptance", edit_a,
+                editor_label("edit-a", "Acceptance criteria", mut v)
+                v.field("edit-a", "Acceptance criteria", edit_a,
                     name: "acceptance", class: "editor__field",
-                    kind: .Area,
+                    kind: .Area, attrs: [("id", "edit-a")],
                 ) { move val => .EditA(move val) }
+                editor_label("edit-labels", "Labels", mut v)
                 v.field("edit-labels", "Labels", edit_labels,
                     name: "labels", class: "editor__field",
                     placeholder: "backend, urgent",
+                    attrs: [("id", "edit-labels")],
                 ) { move val => .EditLabels(move val) }
                 v.cls("div", "editor__actions") { v =>
                     v.button("save", "Save changes", .SaveEdit,
