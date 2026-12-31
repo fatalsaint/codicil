@@ -254,6 +254,7 @@ pub fn init(move _p: ()) -> State {
 }
 
 pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
+    c.set_doc_attr("data-theme", "dark")
     fetch_board(mut s, mut c)
 }
 
@@ -341,7 +342,10 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.pending = rid.raw()
             s.pending_kind = "mutate"
         }
-        .ToggleTheme => { s.dark = !s.dark }
+        .ToggleTheme => {
+            s.dark = !s.dark
+            c.set_doc_attr("data-theme", if s.dark { "dark" } else { "light" })
+        }
         .DismissError => { s.error = "" }
         .Search(text) => { s.query = move text }
         .ToggleCreate => {
