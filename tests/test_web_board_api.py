@@ -99,6 +99,8 @@ def rig(tmp: Path):
         c.add_ticket(f"add-{tid}", tid, title=f"ticket {tid}",
                      role="implementer", question=f"Q {tid}?", acceptance="true",
                      files=[f"{tid}.py"], deps=[], actor=MAINT)
+    # dependency edge for the board payload: T3 depends on T1
+    c.amend_ticket("am-T3", "T3", deps=["T1"], actor=MAINT)
     # one done ticket for the Done column
     cl = c.claim("cl-T4", "T4", worker="w-T4", actor=IMPL, session="s-T4")
     ep = cl.result["lease_epoch"]
@@ -148,6 +150,10 @@ def t_board_grouping(tmp):
         assert board["active"] == [] and board["review"] == []
         code, one = call(base, "GET", "/api/tickets/T1")
         assert code == 200 and one["question"] == "Q T1?", one
+        assert one["dependents"] == ["T3"], one
+        assert one["deps"] == [], one
+        code, three = call(base, "GET", "/api/tickets/T3")
+        assert three["deps"] == ["T1"], three
         code, err = call(base, "GET", "/api/tickets/NOPE")
         assert code == 404, (code, err)
     finally:

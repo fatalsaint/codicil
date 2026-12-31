@@ -37,7 +37,7 @@ def _op(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
 
-def ticket_payload(t) -> dict:
+def ticket_payload(t, dependents=()) -> dict:
     return {
         "id": t.id,
         "title": getattr(t, "title", "") or "",
@@ -48,7 +48,20 @@ def ticket_payload(t) -> dict:
         "files": list(t.contract.get("files", []) or []),
         "held": bool(getattr(t, "held", False)),
         "objective": str(getattr(t, "objective", "") or ""),
+        "deps": [str(d) for d in (getattr(t, "deps", []) or [])],
+        "dependents": [str(d) for d in dependents],
     }
+
+
+def dependents_map(state) -> dict:
+    """Unfinished tickets that depend on each ticket ("blocks: ...")."""
+    out: dict[str, list[str]] = {}
+    for t in state.tickets.values():
+        if t.status in ("done", "cancelled"):
+            continue
+        for dep in getattr(t, "deps", []) or []:
+            out.setdefault(str(dep), []).append(t.id)
+    return out
 
 
 def board_payload(c: Controller) -> dict:
@@ -59,12 +72,17 @@ def board_payload(c: Controller) -> dict:
     review = [t for t in state.tickets.values()
               if t.status in ("review_ready", "approval_ready", "merge_ready")]
     done = [t for t in state.tickets.values() if t.status == "done"]
-    ordered = lambda ts: [ticket_payload(t) for t in eligibility.priority_order(state, ts)]  # noqa: E731
+    dependents = dependents_map(state)
+
+    def payload(t):
+        return ticket_payload(t, dependents.get(t.id, ()))
+
+    ordered = lambda ts: [payload(t) for t in eligibility.priority_order(state, ts)]  # noqa: E731
     return {
         "backlog": ordered(backlog),
         "active": ordered(active),
         "review": ordered(review),
-        "done": [ticket_payload(t) for t in
+        "done": [payload(t) for t in
                  sorted(done, key=lambda t: t.updated_at, reverse=True)],
     }
 
@@ -141,11 +159,13 @@ def make_handler(codic_root: Path, dist: Path):
                     self._json(200, board_payload(controller))
                 elif self.path.startswith("/api/tickets/"):
                     tid = self.path.split("/", 3)[3]
-                    t = controller.state().get(tid)
+                    st = controller.state()
+                    t = st.get(tid)
                     if t is None:
                         self._json(404, {"error": f"no ticket {tid}"})
                     else:
-                        self._json(200, ticket_payload(t))
+                        self._json(200, ticket_payload(
+                            t, dependents_map(st).get(t.id, ())))
                 elif self.path.startswith("/api/"):
                     self._json(404, {"error": "unknown endpoint"})
                 else:
