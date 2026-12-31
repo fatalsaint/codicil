@@ -183,6 +183,19 @@ def t_move_reorders_backlog(tmp):
                            {"id": "T1", "dir": "up"})
         assert [t["id"] for t in board["backlog"]] == ["T1", "T3", "T2"], \
             "moving the head up is a no-op, not an error"
+        # pointer-drag form: move to an insertion index (pre-removal list).
+        # T2 is used because T3 depends on T1, so priority order keeps
+        # T1 ahead of T3 whatever the numbers say.
+        code, board = call(base, "POST", "/api/board/move",
+                           {"id": "T2", "dir": "to:0"})
+        assert code == 200, board
+        assert [t["id"] for t in board["backlog"]] == ["T2", "T1", "T3"], board
+        code, board = call(base, "POST", "/api/board/move",
+                           {"id": "T2", "dir": "to:3"})
+        assert [t["id"] for t in board["backlog"]] == ["T1", "T3", "T2"], board
+        code, err = call(base, "POST", "/api/board/move",
+                         {"id": "T2", "dir": "to:x"})
+        assert code == 400, (code, err)
     finally:
         srv.shutdown()
 

@@ -53,8 +53,10 @@ the CLI, as the maintainer actor.
   files?, deps?, labels?, objective?}` — create a backlog ticket
   (role defaults to `implementer`; labels accept a list or one
   comma-separated string).
-- `POST /api/board/move` `{id, dir: "up"|"down"}` — swap a backlog
-  ticket with its neighbor and renumber backlog priorities.
+- `POST /api/board/move` `{id, dir: "up"|"down"|"to:<index>"}` — swap
+  a backlog ticket with its neighbor, or move it to an insertion index
+  in the pre-removal backlog list (pointer drag-and-drop), then
+  renumber backlog priorities.
 - `POST /api/tickets/<id>/amend` `{question?, acceptance?, files?,
   labels?}` — amend the contract (files replaces the list and labels
   replaces the label list when provided; labels may be a list or one

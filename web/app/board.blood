@@ -77,6 +77,13 @@ pub struct State {
     pub new_q: str = ""
     pub new_a: str = ""
     pub new_labels: str = ""
+    pub drag_id: str = ""
+    pub drag_pointer: i32 = 0i32
+    pub drag_active: bool = false
+    pub drag_from: i64 = -1i64
+    pub drag_target: i64 = -1i64
+    pub drag_x: f32 = 0.0
+    pub drag_y: f32 = 0.0
     pub shown_backlog: u64 = 10u64
     pub shown_active: u64 = 10u64
     pub shown_review: u64 = 10u64
@@ -106,6 +113,11 @@ pub enum Msg {
     NewA(str)
     NewLabels(str)
     CreateTicket
+    CardDown(str, web.PointerEvent)
+    CardMove(str, web.PointerEvent)
+    CardEnter(str, web.PointerEvent)
+    CardUp(str, web.PointerEvent)
+    CardCancel(web.PointerEvent)
 }
 
 const BOARD_PATH: str = "/api/board"
@@ -215,6 +227,24 @@ priv fn reveal(mut s: State, id: str) {
     }
 }
 
+priv fn backlog_index(s: State, id: str) -> u64 {
+    for i in 0..s.board.backlog.len() {
+        if s.board.backlog[i].id == id { return i }
+    }
+    s.board.backlog.len()
+}
+
+priv fn apply_select(mut s: State, id: str, mut c: web.Cmds<Msg>) {
+    reveal(mut s, id.clone())
+    let selector = "[data-ticket='${id}']"
+    let (q, a, _h, labels) = find_fields(s.clone(), id.clone())
+    s.selected = id.clone()
+    s.edit_q = q
+    s.edit_a = a
+    s.edit_labels = labels
+    c.scroll_into_view(.Select(selector), block: .Center, smooth: true)
+}
+
 priv fn fetch_board(mut s: State, mut c: web.Cmds<Msg>) {
     let id = c.fetch(web.Request.get(BOARD_PATH))
     s.pending = id.raw()
@@ -274,16 +304,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 .Err(e) => { s.error = "Request failed: ${e}" }
             }
         }
-        .Select(id) => {
-            reveal(mut s, id.clone())
-            let selector = "[data-ticket='${id}']"
-            let (q, a, _h, labels) = find_fields(s.clone(), id.clone())
-            s.selected = id
-            s.edit_q = q
-            s.edit_a = a
-            s.edit_labels = labels
-            c.scroll_into_view(.Select(selector), block: .Center, smooth: true)
-        }
+        .Select(id) => { apply_select(mut s, id, mut c) }
         .Deselect => { s.selected = "" }
         .EditQ(text) => { s.edit_q = move text; c.skip_draw() }
         .EditA(text) => { s.edit_a = move text; c.skip_draw() }
@@ -344,6 +365,88 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.pending = rid.raw()
             s.pending_kind = "create"
         }
+        .CardDown(id, ev) => {
+            if ev.button != 0u8 || ev.pointer_id == 0i32 { return }
+            if s.selected == id { return }
+            // The actions row (Edit/Hold/move buttons) sits at the card
+            // bottom; presses there belong to those buttons, not a drag.
+            if ev.height > 0.0 && ev.local_y > ev.height - 48.0 { return }
+            let idx = backlog_index(s.clone(), id.clone())
+            if idx >= s.board.backlog.len() { return }
+            s.drag_id = id
+            s.drag_pointer = ev.pointer_id
+            s.drag_active = false
+            s.drag_from = idx.to_i64()
+            s.drag_target = idx.to_i64()
+            s.drag_x = ev.x
+            s.drag_y = ev.y
+        }
+        .CardMove(id, ev) => {
+            if s.drag_id.is_empty() || ev.pointer_id != s.drag_pointer { return }
+            if !s.drag_active {
+                let dx = ev.x - s.drag_x
+                let dy = ev.y - s.drag_y
+                if std.f32.abs(dx) < 5.0 && std.f32.abs(dy) < 5.0 { return }
+                s.drag_active = true
+            }
+            let idx = backlog_index(s.clone(), id.clone())
+            if idx >= s.board.backlog.len() {
+                s.drag_target = -1i64
+                return
+            }
+            s.drag_target = if ev.height > 0.0 && ev.local_y > ev.height / 2.0 {
+                (idx + 1u64).to_i64()
+            } else {
+                idx.to_i64()
+            }
+        }
+        .CardEnter(id, ev) => {
+            if s.drag_id.is_empty() || ev.pointer_id != s.drag_pointer { return }
+            if id == s.drag_id { return }
+            let idx = backlog_index(s.clone(), id.clone())
+            if idx >= s.board.backlog.len() { return }
+            s.drag_target = if ev.height > 0.0 && ev.local_y > ev.height / 2.0 {
+                (idx + 1u64).to_i64()
+            } else {
+                idx.to_i64()
+            }
+            s.drag_active = true
+        }
+        .CardUp(id, ev) => {
+            if s.drag_id.is_empty() || ev.pointer_id != s.drag_pointer { return }
+            let src = s.drag_id.clone()
+            let active = s.drag_active
+            let from = s.drag_from
+            let target0 = s.drag_target
+            s.drag_id = "".clone()
+            s.drag_pointer = 0i32
+            s.drag_active = false
+            s.drag_from = -1i64
+            s.drag_target = -1i64
+            if !active {
+                if id == src { apply_select(mut s, src, mut c) }
+                return
+            }
+            let target = if id.is_empty() {
+                s.board.backlog.len().to_i64()
+            } else {
+                target0
+            }
+            if target < 0i64 || target == from || target == from + 1i64 { return }
+            let rid = c.fetch(web.Request.post_json(
+                "/api/board/move", MoveReq { id: src, dir: "to:${target}" }))
+            s.pending = rid.raw()
+            s.pending_kind = "mutate"
+        }
+        .CardCancel(ev) => {
+            if ev.pointer_id == s.drag_pointer && !s.drag_id.is_empty() {
+                s.drag_id = "".clone()
+                s.drag_pointer = 0i32
+                s.drag_active = false
+                s.drag_from = -1i64
+                s.drag_target = -1i64
+            }
+        }
         .ShowMore(col) => {
             match col {
                 "backlog" => { s.shown_backlog += 10u64 }
@@ -365,13 +468,19 @@ priv fn editor_label(id: str, text: str, mut v: web.View<Msg>) {
     }
 }
 
-priv fn draw_card(t: Ticket, backlog: bool, selected: bool,
+priv fn draw_card(t: Ticket, backlog: bool, selected: bool, dragging: bool,
                  edit_q: str, edit_a: str, edit_labels: str,
                  mut v: web.View<Msg>) {
     let cls = if selected { "card is-selected" } else { "card" }
     let cls = if t.held { "${cls} is-held" } else { cls }
+    let cls = if dragging { "${cls} is-dragging" } else { cls }
     v.cls("article", cls) { v =>
         v.attr("data-ticket", t.id.clone())
+        v.on(web.POINTER_DOWN, prevent: true) { ev => .Some(.CardDown(t.id.clone(), ev)) }
+        v.on(web.POINTER_MOVE, prevent: true) { ev => .Some(.CardMove(t.id.clone(), ev)) }
+        v.on(web.POINTER_ENTER, prevent: true) { ev => .Some(.CardEnter(t.id.clone(), ev)) }
+        v.on(web.POINTER_UP, prevent: true) { ev => .Some(.CardUp(t.id.clone(), ev)) }
+        v.on(web.POINTER_CANCEL, prevent: true) { ev => .Some(.CardCancel(ev)) }
         v.cls("div", "card__top") { v =>
             v.cls_text("span", "card__id", t.id.clone())
             v.cls_text("span", "card__status", t.status.clone())
@@ -466,10 +575,18 @@ priv fn draw_card(t: Ticket, backlog: bool, selected: bool,
 priv fn draw_column(title: str, col_key: str, all_tickets: Vec<Ticket>,
                     backlog: bool, selected: str, edit_q: str,
                     edit_a: str, edit_labels: str, shown: u64, needle: str,
+                    drag_id: str, drag_active: bool, drag_target: i64,
                     mut v: web.View<Msg>) {
     let tickets = filtered(all_tickets, needle)
     let total = tickets.len()
-    v.cls("section", "col") { v =>
+    let col_cls = if backlog { "col col--backlog" } else { "col" }
+    v.cls("section", col_cls) { v =>
+        v.attr("data-drag-id", drag_id.clone())
+        v.attr("data-drag-target", "${drag_target}")
+        v.attr("data-drag-active", if drag_active { "1" } else { "0" })
+        if backlog {
+            v.on(web.POINTER_UP) { ev => .Some(.CardUp("".clone(), ev)) }
+        }
         v.cls("header", "col__head") { v =>
             v.cls_text("h2", "col__title", title)
             v.cls_text("span", "col__count", "${total}")
@@ -479,6 +596,7 @@ priv fn draw_column(title: str, col_key: str, all_tickets: Vec<Ticket>,
             for i in 0..limit {
                 let t = tickets[i]
                 draw_card(t, backlog, t.id == selected,
+                    drag_active && t.id == drag_id,
                     edit_q.clone(), edit_a.clone(), edit_labels.clone(), mut v)
             }
             if tickets.is_empty() {
@@ -563,16 +681,16 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         v.main(class: "board") { v =>
             draw_column("Backlog", "backlog", s.board.backlog.clone(), true,
                 s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.edit_labels.clone(), s.shown_backlog, needle.clone(), mut v)
+                s.edit_labels.clone(), s.shown_backlog, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
             draw_column("In flight", "active", s.board.active.clone(), false,
                 s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.edit_labels.clone(), s.shown_active, needle.clone(), mut v)
+                s.edit_labels.clone(), s.shown_active, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
             draw_column("In review", "review", s.board.review.clone(), false,
                 s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.edit_labels.clone(), s.shown_review, needle.clone(), mut v)
+                s.edit_labels.clone(), s.shown_review, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
             draw_column("Done", "done", s.board.done.clone(), false,
                 s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.edit_labels.clone(), s.shown_done, needle.clone(), mut v)
+                s.edit_labels.clone(), s.shown_done, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
         }
     }
 }

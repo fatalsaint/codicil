@@ -122,8 +122,6 @@ def board_payload(c: Controller) -> dict:
 
 
 def move_ticket(c: Controller, tid: str, direction: str) -> dict:
-    if direction not in ("up", "down"):
-        raise Rejection("dir must be 'up' or 'down'")
     state = c.state()
     backlog = eligibility.priority_order(
         state, [t for t in state.tickets.values() if t.status == "proposed"])
@@ -131,10 +129,26 @@ def move_ticket(c: Controller, tid: str, direction: str) -> dict:
     if tid not in ids:
         raise Rejection(f"ticket {tid} is not in the backlog")
     i = ids.index(tid)
-    j = i - 1 if direction == "up" else i + 1
-    if j < 0 or j >= len(ids):
-        return board_payload(c)
-    ids[i], ids[j] = ids[j], ids[i]
+    if direction.startswith("to:"):
+        # Pointer-drag drop: target is an insertion index in the
+        # pre-removal list (before the card at that index, or len(ids)
+        # for the end); removing the dragged ticket shifts later
+        # insertion points down by one.
+        try:
+            target = int(direction[3:])
+        except ValueError:
+            raise Rejection("to:<index> needs an integer index") from None
+        ids.pop(i)
+        adj = target - 1 if target > i else target
+        adj = max(0, min(adj, len(ids)))
+        ids.insert(adj, tid)
+    elif direction in ("up", "down"):
+        j = i - 1 if direction == "up" else i + 1
+        if j < 0 or j >= len(ids):
+            return board_payload(c)
+        ids[i], ids[j] = ids[j], ids[i]
+    else:
+        raise Rejection("dir must be 'up', 'down', or 'to:<index>'")
     n = len(ids)
     for pos, x in enumerate(ids):
         value = (n - pos) * 10
@@ -241,9 +255,13 @@ def make_handler(codic_root: Path, dist: Path):
                     self._json(200, full_ticket_payload(controller, tid))
                     return
                 if parts == ["api", "board", "move"]:
+                    direction = body.get("dir")
+                    if direction is None and body.get("to") is not None:
+                        # tolerate a numeric "to" field alongside "to:<index>"
+                        direction = f"to:{body['to']}"
                     self._json(200, move_ticket(
                         controller, str(body.get("id", "")),
-                        str(body.get("dir", ""))))
+                        str(direction or "")))
                     return
                 if len(parts) == 4 and parts[:2] == ["api", "tickets"]:
                     tid, action = parts[2], parts[3]
