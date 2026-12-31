@@ -49,6 +49,10 @@ the CLI, as the maintainer actor.
   (review_ready/approval_ready/merge_ready), done (newest first).
   Cancelled tickets are not shown.
 - `GET /api/tickets/<id>` — one ticket's board payload.
+- `POST /api/tickets` `{id, title, question, acceptance, role?,
+  files?, deps?, labels?, objective?}` — create a backlog ticket
+  (role defaults to `implementer`; labels accept a list or one
+  comma-separated string).
 - `POST /api/board/move` `{id, dir: "up"|"down"}` — swap a backlog
   ticket with its neighbor and renumber backlog priorities.
 - `POST /api/tickets/<id>/amend` `{question?, acceptance?, files?,

@@ -125,6 +125,12 @@ body {
 }
 .editor__field:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
 .editor__label { display: block; }
+.create-panel {
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: 16px; margin: 0 0 16px; max-width: 760px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.create-panel__title { margin: 0 0 4px; font-size: 16px; }
 .editor__actions { display: flex; gap: 8px; }
 .editor__hint { color: var(--muted); font-size: 12px; line-height: 1.5; margin: 2px 0 0; }
 label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; }

@@ -227,6 +227,33 @@ def t_amend_and_hold(tmp):
         srv.shutdown()
 
 
+def t_create_ticket(tmp):
+    f, c, srv, base = rig(tmp)
+    try:
+        code, one = call(base, "POST", "/api/tickets",
+                         {"id": "T5", "title": "ticket T5",
+                          "question": "Q T5?", "acceptance": "true",
+                          "files": ["T5.py"], "labels": "backend, api"})
+        assert code == 200, one
+        assert one["status"] == "proposed", one
+        assert one["labels"] == ["backend", "api"], one
+        code, board = call(base, "GET", "/api/board")
+        assert "T5" in [t["id"] for t in board["backlog"]], board
+        code, err = call(base, "POST", "/api/tickets",
+                         {"id": "T5", "title": "dup", "question": "Q?",
+                          "acceptance": "true"})
+        assert code == 400, (code, err)
+        code, err = call(base, "POST", "/api/tickets",
+                         {"id": "T6", "question": "Q?", "acceptance": "true"})
+        assert code == 400, (code, err)
+        code, err = call(base, "POST", "/api/tickets",
+                         {"id": "T6", "title": "t", "question": "Q?",
+                          "acceptance": "true", "labels": 123})
+        assert code == 400, (code, err)
+    finally:
+        srv.shutdown()
+
+
 def t_static_index(tmp):
     f, c, srv, base = rig(tmp)
     try:
@@ -243,6 +270,7 @@ if __name__ == "__main__":
         t_board_grouping,
         t_move_reorders_backlog,
         t_amend_and_hold,
+        t_create_ticket,
         t_static_index,
     ]:
         check(fn.__name__, fn)

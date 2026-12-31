@@ -44,6 +44,15 @@ pub struct SaveReq {
 }
 
 @derive(Eq, Show, std.Json, web.Wire)
+pub struct CreateReq {
+    pub id: str
+    pub title: str
+    pub question: str
+    pub acceptance: str
+    pub labels: str
+}
+
+@derive(Eq, Show, std.Json, web.Wire)
 pub struct MoveReq {
     pub id: str
     pub dir: str
@@ -62,6 +71,12 @@ pub struct State {
     pub edit_labels: str = ""
     pub dark: bool = true
     pub query: str = ""
+    pub creating: bool = false
+    pub new_id: str = ""
+    pub new_title: str = ""
+    pub new_q: str = ""
+    pub new_a: str = ""
+    pub new_labels: str = ""
     pub shown_backlog: u64 = 10u64
     pub shown_active: u64 = 10u64
     pub shown_review: u64 = 10u64
@@ -84,6 +99,13 @@ pub enum Msg {
     DismissError
     ShowMore(str)
     Search(str)
+    ToggleCreate
+    NewId(str)
+    NewTitle(str)
+    NewQ(str)
+    NewA(str)
+    NewLabels(str)
+    CreateTicket
 }
 
 const BOARD_PATH: str = "/api/board"
@@ -238,6 +260,14 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                             .Err(_) => { s.error = "Board response did not decode." }
                         }
                     } else {
+                        if kind == "create" {
+                            s.creating = false
+                            s.new_id = "".clone()
+                            s.new_title = "".clone()
+                            s.new_q = "".clone()
+                            s.new_a = "".clone()
+                            s.new_labels = "".clone()
+                        }
                         fetch_board(mut s, mut c)
                     }
                 }
@@ -295,6 +325,25 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .ToggleTheme => { s.dark = !s.dark }
         .DismissError => { s.error = "" }
         .Search(text) => { s.query = move text }
+        .ToggleCreate => { s.creating = !s.creating }
+        .NewId(text) => { s.new_id = move text; c.skip_draw() }
+        .NewTitle(text) => { s.new_title = move text; c.skip_draw() }
+        .NewQ(text) => { s.new_q = move text; c.skip_draw() }
+        .NewA(text) => { s.new_a = move text; c.skip_draw() }
+        .NewLabels(text) => { s.new_labels = move text; c.skip_draw() }
+        .CreateTicket => {
+            if s.new_id.trim().is_empty() || s.new_title.trim().is_empty()
+                    || s.new_q.trim().is_empty() || s.new_a.trim().is_empty() {
+                s.error = "A ticket id, title, question, and acceptance are required."
+                return
+            }
+            let rid = c.fetch(web.Request.post_json("/api/tickets", CreateReq {
+                id: s.new_id.clone(), title: s.new_title.clone(),
+                question: s.new_q.clone(), acceptance: s.new_a.clone(),
+                labels: s.new_labels.clone() }))
+            s.pending = rid.raw()
+            s.pending_kind = "create"
+        }
         .ShowMore(col) => {
             match col {
                 "backlog" => { s.shown_backlog += 10u64 }
@@ -457,6 +506,8 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                     name: "search", class: "search-input",
                     placeholder: "Search id, title, question, label…",
                 ) { move val => .Search(move val) }
+                v.button("new-ticket", "New ticket", .ToggleCreate,
+                    class: "btn btn--primary")
                 v.button("refresh", "Refresh", .Refresh, class: "btn")
                 let theme_label = if s.dark { "Light" } else { "Dark" }
                 v.button("theme", theme_label, .ToggleTheme, class: "btn btn--ghost")
@@ -470,6 +521,43 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         }
         if !s.loaded {
             v.cls_text("p", "shell__loading", "Loading board…")
+        }
+        if s.creating {
+            v.cls("section", "create-panel") { v =>
+                v.cls_text("h2", "create-panel__title", "New backlog ticket")
+                editor_label("new-id", "Ticket id", mut v)
+                v.field("new-id", "Ticket id", s.new_id.clone(),
+                    name: "id", class: "editor__field",
+                    placeholder: "T123", attrs: [("id", "new-id")],
+                ) { move val => .NewId(move val) }
+                editor_label("new-title", "Title", mut v)
+                v.field("new-title", "Title", s.new_title.clone(),
+                    name: "title", class: "editor__field",
+                    attrs: [("id", "new-title")],
+                ) { move val => .NewTitle(move val) }
+                editor_label("new-q", "Question", mut v)
+                v.field("new-q", "Question", s.new_q.clone(),
+                    name: "question", class: "editor__field",
+                    kind: .Area, attrs: [("id", "new-q")],
+                ) { move val => .NewQ(move val) }
+                editor_label("new-a", "Acceptance criteria", mut v)
+                v.field("new-a", "Acceptance criteria", s.new_a.clone(),
+                    name: "acceptance", class: "editor__field",
+                    kind: .Area, attrs: [("id", "new-a")],
+                ) { move val => .NewA(move val) }
+                editor_label("new-labels", "Labels", mut v)
+                v.field("new-labels", "Labels", s.new_labels.clone(),
+                    name: "labels", class: "editor__field",
+                    placeholder: "backend, urgent",
+                    attrs: [("id", "new-labels")],
+                ) { move val => .NewLabels(move val) }
+                v.cls("div", "editor__actions") { v =>
+                    v.button("create-ticket", "Create ticket", .CreateTicket,
+                        class: "btn btn--primary")
+                    v.button("cancel-create", "Cancel", .ToggleCreate,
+                        class: "btn btn--ghost")
+                }
+            }
         }
         let needle = ascii_lower(s.query.trim())
         v.main(class: "board") { v =>

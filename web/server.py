@@ -211,6 +211,35 @@ def make_handler(codic_root: Path, dist: Path):
             try:
                 body = self._body()
                 parts = [p for p in self.path.split("/") if p]
+                if parts == ["api", "tickets"]:
+                    tid = str(body.get("id") or "").strip()
+                    title = str(body.get("title") or "").strip()
+                    question = str(body.get("question") or "")
+                    acceptance = str(body.get("acceptance") or "")
+                    if not tid or not title or not question.strip() \
+                            or not acceptance.strip():
+                        raise Rejection(
+                            "id, title, question, and acceptance are required")
+                    files = body.get("files") or []
+                    deps = body.get("deps") or []
+                    if not isinstance(files, (list, tuple)) or \
+                            any(not isinstance(x, str) for x in files):
+                        raise Rejection("files must be a list of strings")
+                    if not isinstance(deps, (list, tuple)) or \
+                            any(not isinstance(x, str) for x in deps):
+                        raise Rejection("deps must be a list of strings")
+                    labels = (labels_from_body(body["labels"])
+                              if "labels" in body else None)
+                    controller.add_ticket(
+                        _op("add"), tid, title=title,
+                        role=str(body.get("role") or "implementer"),
+                        question=question, acceptance=acceptance,
+                        files=[str(x) for x in files],
+                        deps=[str(x) for x in deps],
+                        objective=str(body.get("objective") or ""),
+                        labels=labels, actor=MAINT)
+                    self._json(200, full_ticket_payload(controller, tid))
+                    return
                 if parts == ["api", "board", "move"]:
                     self._json(200, move_ticket(
                         controller, str(body.get("id", "")),
