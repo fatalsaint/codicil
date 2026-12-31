@@ -1,0 +1,14 @@
+/// Codicil kanban board island: fetches board state from the Codicil web
+/// API server (web/server.py) and renders backlog/active/review/done
+/// columns with priority arrangement and ticket editing.
+Package {
+    name: "codic_board"
+    src: "."
+    entry: "codic_board.bw_call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "d911f71ef4308dad524a250ea89bcdeea77603f5", path: "pkg/web" } }
+    ]
+}

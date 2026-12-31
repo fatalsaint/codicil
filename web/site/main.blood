@@ -1,0 +1,63 @@
+/// Builds the Codicil board static site into target/dist (or argv[1]).
+/// One page mounting the codic_board island; the Python API server
+/// (../server.py) serves the output directory and the JSON API.
+namespace codic_site
+
+priv fn add_board_page(mut site: web.build.Site, css_url: str, wasm_url: str) {
+    let head = web.Head {
+        title: "Codicil Board",
+        description: "Kanban board for Codicil tickets: backlog, in-flight, review, done.",
+        canonical: site.canonical("/"),
+        icons: web.Icons { svg: "/favicon.svg" },
+        color_scheme: "dark light",
+        theme_color: "#0b0e14",
+        styles: [css_url.clone()],
+        preload: wasm_url.clone(),
+    }
+    site.add_page("/", head) { v =>
+        v.main(class: "page") { v =>
+            v.mount(
+                codic_board.app(),
+                src: wasm_url.clone(),
+                build_id: "1",
+                boot: .Interact,
+            )
+        }
+    }
+}
+
+priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0u64 { args[0].clone() } else { "target/dist" }
+    if !std.sys.Fs.exists("web/app/board.blood")? {
+        std.sys.Stdio.eprintln("board build failed: run from the repository root (web/app/board.blood missing)")
+        return false
+    }
+    if !std.sys.Fs.exists("target/codic-board.wasm")? {
+        std.sys.Stdio.eprintln("board build failed: missing target/codic-board.wasm (build the island first)")
+        return false
+    }
+    let site = web.build.Site.new(out_dir)
+    site.clean = true
+    site.origin = "http://127.0.0.1:8765"
+    site.public_dir = "web/public"
+    let css_url = site.add_asset("styles.css", "web/styles.css")?
+    let wasm_url = site.add_asset("codic-board.wasm", "target/codic-board.wasm")?
+    site.add_raw("favicon.svg", "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='3' y='3' width='26' height='26' rx='7' fill='none' stroke='%236ea8fe' stroke-width='3'/><rect x='12' y='12' width='8' height='8' fill='%236ea8fe'/></svg>\n")
+    add_board_page(mut site, css_url, wasm_url)
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { run_build()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("board build failed: ${e}")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

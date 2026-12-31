@@ -1,0 +1,304 @@
+/// Codicil kanban board island: backlog / in-flight / in-review / done
+/// columns fed by the Codicil web API (`web/server.py`). Backlog cards
+/// arrange top-to-bottom with move buttons (priority renumbered by the
+/// server); clicking a card opens the editor for its question and
+/// acceptance text. Advisory-only server state: all mutations go
+/// through the normal controller transacts server-side.
+namespace codic_board
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+pub struct Ticket {
+    pub id: str = ""
+    pub title: str = ""
+    pub status: str = ""
+    pub priority: i64 = 0i64
+    pub question: str = ""
+    pub acceptance: str = ""
+    pub held: bool = false
+    pub objective: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+pub struct Board {
+    pub backlog: Vec<Ticket> = []
+    pub active: Vec<Ticket> = []
+    pub review: Vec<Ticket> = []
+    pub done: Vec<Ticket> = []
+}
+
+@derive(Eq, Show, std.Json, web.Wire)
+pub struct SaveReq {
+    pub question: str
+    pub acceptance: str
+}
+
+@derive(Eq, Show, std.Json, web.Wire)
+pub struct MoveReq {
+    pub id: str
+    pub dir: str
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub board: Board = Board {}
+    pub loaded: bool = false
+    pub error: str = ""
+    pub pending: u64 = 0u64
+    pub pending_kind: str = ""
+    pub selected: str = ""
+    pub edit_q: str = ""
+    pub edit_a: str = ""
+    pub dark: bool = true
+}
+
+pub enum Msg {
+    Refresh
+    Resp(u64, Result<web.Response, web.NetError>)
+    Select(str)
+    Deselect
+    EditQ(str)
+    EditA(str)
+    SaveEdit
+    MoveUp(str)
+    MoveDown(str)
+    ToggleHold(str)
+    ToggleTheme
+    DismissError
+}
+
+const BOARD_PATH: str = "/api/board"
+
+priv fn find_fields(s: State, id: str) -> (str, str, bool) {
+    for i in 0..s.board.backlog.len() {
+        let t = s.board.backlog[i]
+        if t.id == id { return (t.question.clone(), t.acceptance.clone(), t.held) }
+    }
+    for i in 0..s.board.active.len() {
+        let t = s.board.active[i]
+        if t.id == id { return (t.question.clone(), t.acceptance.clone(), t.held) }
+    }
+    for i in 0..s.board.review.len() {
+        let t = s.board.review[i]
+        if t.id == id { return (t.question.clone(), t.acceptance.clone(), t.held) }
+    }
+    for i in 0..s.board.done.len() {
+        let t = s.board.done[i]
+        if t.id == id { return (t.question.clone(), t.acceptance.clone(), t.held) }
+    }
+    ("".clone(), "".clone(), false)
+}
+
+priv fn fetch_board(mut s: State, mut c: web.Cmds<Msg>) {
+    let id = c.fetch(web.Request.get(BOARD_PATH))
+    s.pending = id.raw()
+    s.pending_kind = "board"
+}
+
+pub fn init(move _p: ()) -> State {
+    State {}
+}
+
+pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
+    fetch_board(mut s, mut c)
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.responses({ id, move res => .Resp(id.raw(), move res) })
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Refresh => { fetch_board(mut s, mut c) }
+        .Resp(raw, res) => {
+            if raw != s.pending || s.pending == 0u64 { return }
+            let kind = s.pending_kind.clone()
+            s.pending = 0u64
+            s.pending_kind = ""
+            match move res {
+                .Ok(resp) => {
+                    if resp.status >= 400u16 {
+                        s.error = resp.text()
+                        return
+                    }
+                    if kind == "board" {
+                        match resp.json<Board>() {
+                            .Ok(b) => {
+                                s.board = move b
+                                s.loaded = true
+                                s.error = ""
+                            }
+                            .Err(_) => { s.error = "Board response did not decode." }
+                        }
+                    } else {
+                        fetch_board(mut s, mut c)
+                    }
+                }
+                .Err(e) => { s.error = "Request failed: ${e}" }
+            }
+        }
+        .Select(id) => {
+            let (q, a, _h) = find_fields(s.clone(), id.clone())
+            s.selected = id
+            s.edit_q = q
+            s.edit_a = a
+        }
+        .Deselect => { s.selected = "" }
+        .EditQ(text) => { s.edit_q = move text; c.skip_draw() }
+        .EditA(text) => { s.edit_a = move text; c.skip_draw() }
+        .SaveEdit => {
+            if s.selected.is_empty() { return }
+            let url = "/api/tickets/${s.selected}/amend"
+            let id = c.fetch(web.Request.post_json(
+                url, SaveReq { question: s.edit_q.clone(), acceptance: s.edit_a.clone() }))
+            s.pending = id.raw()
+            s.pending_kind = "mutate"
+        }
+        .MoveUp(id) => {
+            let rid = c.fetch(web.Request.post_json(
+                "/api/board/move", MoveReq { id: id.clone(), dir: "up" }))
+            s.pending = rid.raw()
+            s.pending_kind = "mutate"
+        }
+        .MoveDown(id) => {
+            let rid = c.fetch(web.Request.post_json(
+                "/api/board/move", MoveReq { id: id.clone(), dir: "down" }))
+            s.pending = rid.raw()
+            s.pending_kind = "mutate"
+        }
+        .ToggleHold(id) => {
+            let (_q, _a, held) = find_fields(s.clone(), id.clone())
+            let path = if held {
+                "/api/tickets/${id}/resume"
+            } else {
+                "/api/tickets/${id}/hold"
+            }
+            let rid = c.fetch(web.Request.post_json(
+                path, SaveReq { question: "", acceptance: "" }))
+            s.pending = rid.raw()
+            s.pending_kind = "mutate"
+        }
+        .ToggleTheme => { s.dark = !s.dark }
+        .DismissError => { s.error = "" }
+    }
+}
+
+priv fn draw_card(t: Ticket, backlog: bool, selected: bool, mut v: web.View<Msg>) {
+    let cls = if selected { "card is-selected" } else { "card" }
+    let cls = if t.held { "${cls} is-held" } else { cls }
+    v.cls("article", cls) { v =>
+        v.attr("data-ticket", t.id.clone())
+        v.cls("div", "card__top") { v =>
+            v.cls_text("span", "card__id", t.id.clone())
+            v.cls_text("span", "card__status", t.status.clone())
+        }
+        v.cls("h3", "card__title") { v =>
+            v.text(t.title.clone())
+        }
+        if !t.objective.is_empty() {
+            v.cls_text("span", "card__objective", t.objective.clone())
+        }
+        v.cls("p", "card__question") { v =>
+            v.text(t.question.clone())
+        }
+        v.cls("div", "card__actions") { v =>
+            v.button("sel-${t.id}", "Edit", .Select(t.id.clone()),
+                class: "btn btn--ghost")
+            let hold_label = if t.held { "Resume" } else { "Hold" }
+            v.button("hold-${t.id}", hold_label, .ToggleHold(t.id.clone()),
+                class: "btn btn--ghost")
+            if backlog {
+                v.button("up-${t.id}", "↑", .MoveUp(t.id.clone()),
+                    class: "btn btn--icon", label: "Move up")
+                v.button("down-${t.id}", "↓", .MoveDown(t.id.clone()),
+                    class: "btn btn--icon", label: "Move down")
+            }
+        }
+    }
+}
+
+priv fn draw_column(title: str, tickets: Vec<Ticket>, backlog: bool,
+                    selected: str, mut v: web.View<Msg>) {
+    v.cls("section", "col") { v =>
+        v.cls("header", "col__head") { v =>
+            v.cls_text("h2", "col__title", title)
+            v.cls_text("span", "col__count", "${tickets.len()}")
+        }
+        v.cls("div", "col__cards") { v =>
+            for t in tickets {
+                draw_card(t.clone(), backlog, t.id == selected, mut v)
+            }
+            if tickets.is_empty() {
+                v.cls_text("p", "col__empty", "Nothing here.")
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    let theme = if s.dark { "dark" } else { "light" }
+    v.cls("div", "shell") { v =>
+        v.attr("data-theme", theme)
+        v.header(class: "shell__head") { v =>
+            v.cls("div", "shell__brand") { v =>
+                v.cls_text("span", "shell__mark", "◆")
+                v.cls_text("span", "shell__name", "Codicil Board")
+            }
+            v.cls("div", "shell__tools") { v =>
+                v.button("refresh", "Refresh", .Refresh, class: "btn")
+                let theme_label = if s.dark { "Light" } else { "Dark" }
+                v.button("theme", theme_label, .ToggleTheme, class: "btn btn--ghost")
+            }
+        }
+        if !s.error.is_empty() {
+            v.cls("div", "banner banner--error") { v =>
+                v.text(s.error.clone())
+                v.button("dismiss", "Dismiss", .DismissError, class: "btn btn--ghost")
+            }
+        }
+        if !s.loaded {
+            v.cls_text("p", "shell__loading", "Loading board…")
+        }
+        v.main(class: "board") { v =>
+            draw_column("Backlog", s.board.backlog.clone(), true,
+                s.selected.clone(), mut v)
+            draw_column("In flight", s.board.active.clone(), false,
+                s.selected.clone(), mut v)
+            draw_column("In review", s.board.review.clone(), false,
+                s.selected.clone(), mut v)
+            draw_column("Done", s.board.done.clone(), false,
+                s.selected.clone(), mut v)
+        }
+        if !s.selected.is_empty() {
+            v.aside(class: "editor") { v =>
+                v.cls("h2", "editor__title") { v =>
+                    v.text("Edit ${s.selected}")
+                }
+                v.field("edit-q", "Question", s.edit_q.clone(),
+                    name: "question", class: "editor__field",
+                    kind: .Area,
+                ) { move val => .EditQ(move val) }
+                v.field("edit-a", "Acceptance", s.edit_a.clone(),
+                    name: "acceptance", class: "editor__field",
+                    kind: .Area,
+                ) { move val => .EditA(move val) }
+                v.cls("div", "editor__actions") { v =>
+                    v.button("save", "Save changes", .SaveEdit,
+                        class: "btn btn--primary")
+                    v.button("close-editor", "Close", .Deselect,
+                        class: "btn btn--ghost")
+                }
+                v.cls_text("p", "editor__hint",
+                    "Saving amends the contract (maintainer act, journalled). Claims, dispatch, and gates are unaffected while you edit.")
+            }
+        }
+    }
+}
+
+pub fn app() -> web.App<State, Msg, ()> {
+    web.App.from("codic-board", init, draw, on).on_mount(on_mount).listen(listen)
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch(app(), op, h, arg, input, mut out)
+}

@@ -1,0 +1,14 @@
+/// Codicil board static site builder: one page mounting the codic_board
+/// island over the Python API server in ../server.py.
+Package {
+    name: "codic_site"
+    src: "."
+    entry: "codic_site.main"
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: []
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "d911f71ef4308dad524a250ea89bcdeea77603f5", path: "pkg/web" } }
+        Dep { name: "web.build", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "d911f71ef4308dad524a250ea89bcdeea77603f5", path: "pkg/web/build" }, caps: [.Fs, .Stdio] }
+        Dep { name: "codic_board" }
+    ]
+}

@@ -1,0 +1,8 @@
+// Codicil web workspace (Blood 0.0.28, matching blood-web pins).
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "app",
+        "site",
+    ]
+}
