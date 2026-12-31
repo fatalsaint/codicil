@@ -68,7 +68,21 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC24 (current)
+### 5.0 RC25 (current)
+
+Version `3.0.0rc25`, tag `v3.0.0rc25` (annotated), source
+`0bf9ec263c0a418f2a38d4d732fac18d03cfb0e1`. Carries on top of `v3.0.0rc24`:
+the web board (`web/`: Blood kanban island + stdlib Python API server;
+backlog arrangement, ticket editing, hold/resume, dark theme, 15s
+auto-refresh). No control-plane behavior change and no new event
+types or payload fields.
+Regression 119/119 at the tagged tree on recorded rerun (one
+load-timing flake in test_validation_sustained on the first run under
+load ~21, disclosed in the release record); artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc25.md`. No
+open items at this cut.
+
+### 5.1 RC24 (historical)
 
 Version `3.0.0rc24`, tag `v3.0.0rc24` (annotated), source
 `5391b999a1aad67fa3c5f15954dd398baf2378d5`. Carries on top of `v3.0.0rc23`:
