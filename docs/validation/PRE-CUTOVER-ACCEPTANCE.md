@@ -68,7 +68,20 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC25 (current)
+### 5.0 RC26 (current)
+
+Version `3.0.0rc26`, tag `v3.0.0rc26` (annotated), source
+`f06dea9c6b1cbdcb0dcc4395691e0dc4d47c9962`. Carries on top of `v3.0.0rc25`:
+web board refinements (inline card editor, 10-per-column cap with
+show-more, dependency chips). No control-plane behavior change and no
+new event types or payload fields.
+Regression 119 files across two recorded tagged-tree runs (118/119
+and 117/119; timing flakes in known load-sensitive files, each
+passing standalone, disclosed in the release record); artifact checksums,
+upgrade/compatibility/rollback procedures: `RELEASE-v3.0.0rc26.md`. No
+open items at this cut.
+
+### 5.1 RC25 (historical)
 
 Version `3.0.0rc25`, tag `v3.0.0rc25` (annotated), source
 `0bf9ec263c0a418f2a38d4d732fac18d03cfb0e1`. Carries on top of `v3.0.0rc24`:
