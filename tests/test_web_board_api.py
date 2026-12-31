@@ -96,10 +96,13 @@ def rig(tmp: Path):
     c = Controller(f)
     codic_fleet.install(c)
     for tid in ("T1", "T2", "T3", "T4"):
+        labels = (["backend", " urgent "] if tid == "T1"
+                  else ["frontend"] if tid == "T2" else None)
         c.add_ticket(f"add-{tid}", tid, title=f"ticket {tid}",
                      role="implementer", question=f"Q {tid}?", acceptance="true",
-                     files=[f"{tid}.py"], deps=[], actor=MAINT)
-    # dependency edge for the board payload: T3 depends on T1
+                     files=[f"{tid}.py"], deps=[], actor=MAINT, labels=labels)
+    # dependency edges for the board payload: T3 depends on T1, and
+    # T2 depends on T4 (added once T4 below is done)
     c.amend_ticket("am-T3", "T3", deps=["T1"], actor=MAINT)
     # one done ticket for the Done column
     cl = c.claim("cl-T4", "T4", worker="w-T4", actor=IMPL, session="s-T4")
@@ -112,6 +115,7 @@ def rig(tmp: Path):
               review_of="c1", actor={"role": "approver", "id": "a-1"})
     c.merge_start("ms-T4", "T4", actor=MAINT)
     c.merge_complete("mc-T4", "T4", merge_commit="c1", actor=MAINT)
+    c.amend_ticket("am-T2", "T2", deps=["T4"], actor=MAINT)
     dist = tmp / "dist"
     dist.mkdir()
     (dist / "index.html").write_text("<html><body>board</body></html>\n")
@@ -152,8 +156,13 @@ def t_board_grouping(tmp):
         assert code == 200 and one["question"] == "Q T1?", one
         assert one["dependents"] == ["T3"], one
         assert one["deps"] == [], one
+        assert one["labels"] == ["backend", "urgent"], one
         code, three = call(base, "GET", "/api/tickets/T3")
-        assert three["deps"] == ["T1"], three
+        assert three["deps"] == [{"id": "T1", "status": "proposed"}], three
+        assert three["labels"] == [], three
+        code, two = call(base, "GET", "/api/tickets/T2")
+        assert two["labels"] == ["frontend"], two
+        assert two["deps"] == [{"id": "T4", "status": "done"}], two
         code, err = call(base, "GET", "/api/tickets/NOPE")
         assert code == 404, (code, err)
     finally:
@@ -186,6 +195,21 @@ def t_amend_and_hold(tmp):
         assert code == 200, one
         assert one["question"] == "Q revised?" and one["acceptance"] == "new bar"
         assert Controller(f).state().get("T1").contract["question"] == "Q revised?"
+        digest_before = Controller(f).state().get("T1").contract_digest
+        code, one = call(base, "POST", "/api/tickets/T1/amend",
+                         {"labels": "api, backend, api"})
+        assert code == 200 and one["labels"] == ["api", "backend"], one
+        relabeled = Controller(f).state().get("T1")
+        assert relabeled.contract_digest == digest_before, \
+            "labels are metadata and must not change contract identity"
+        assert relabeled.projection()["labels"] == ["api", "backend"]
+        code, one = call(base, "POST", "/api/tickets/T1/amend",
+                         {"labels": []})
+        assert code == 200 and one["labels"] == [], one
+        assert "labels" not in Controller(f).state().get("T1").contract
+        code, err = call(base, "POST", "/api/tickets/T1/amend",
+                         {"labels": 123})
+        assert code == 400, (code, err)
         code, one = call(base, "POST", "/api/tickets/T2/hold",
                          {"reason": "waiting on advice"})
         assert code == 200 and one["held"] is True, one

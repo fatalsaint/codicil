@@ -47,6 +47,19 @@ def _fmt(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime(UTC)
 
 
+def _clean_labels(labels) -> list[str]:
+    """Normalize free-form ticket labels: comma-split, trim, drop blanks,
+    and de-duplicate while preserving first-seen order."""
+    out: list[str] = []
+    values = [labels] if isinstance(labels, str) else (labels or [])
+    for value in values:
+        for part in str(value).split(","):
+            label = part.strip()
+            if label and label not in out:
+                out.append(label)
+    return out
+
+
 class Rejection(Exception):
     """A validated refusal: no event is written."""
 
@@ -308,7 +321,8 @@ class Controller:
                    workload_timeout=0, gate_for="", scope_digest="",
                    spec="", commands=None, attempt=0,
                    acceptance_timeout=0, profile=None,
-                   requires_device=False, evidence_only=False) -> Outcome:
+                   requires_device=False, evidence_only=False,
+                   labels=None) -> Outcome:
         contract = {"question": question, "acceptance": acceptance,
                     "files": list(files), "role": role,
                     "resources": list(resources or []), "kind": str(kind or ""),
@@ -330,6 +344,13 @@ class Controller:
         # tickets' digests and journals stay stable.
         if evidence_only:
             contract["evidence_only"] = True
+        # Labels: free-form tags carried in the contract but absent from
+        # the digest projection, so labeling never changes contract
+        # identity. The key is absent when empty to keep stored bodies
+        # and older journals minimal.
+        _labels = _clean_labels(labels)
+        if _labels:
+            contract["labels"] = _labels
         if contract.get("requires_device"):
             dev = self.capacity.device_resource
             if not dev or dev not in self.capacity.resources:
@@ -2069,7 +2090,8 @@ class Controller:
                      resources=None, kind=None, workload=None,
                      workload_timeout=None, profile=None,
                      replace_files=False, requires_device=None,
-                     evidence_only=None, procedural=False) -> Outcome:
+                     evidence_only=None, procedural=False,
+                     labels=None) -> Outcome:
         """Amend a ticket contract. A maintainer may always amend; any other
         actor needs standing in-scope amendment authority (policy.toml), else
         the amendment is refused as an out-of-authority decision. The new
@@ -2087,7 +2109,8 @@ class Controller:
         if (question is None and acceptance is None and files is None
                 and deps is None and resources is None and kind is None
                 and workload is None and workload_timeout is None
-                and requires_device is None and evidence_only is None):
+                and requires_device is None and evidence_only is None
+                and labels is None):
             if priority is not None and profile is None:
                 return self.set_priority(op_id, tid, priority=priority, actor=actor)
             if profile is not None and priority is None:
@@ -2151,6 +2174,14 @@ class Controller:
                   else bool(t.contract.get("evidence_only")))
             if eo:
                 contract["evidence_only"] = True
+            # Labels amend: None keeps, [] clears, a list replaces. They
+            # are not part of the digest/core projections, so a label-only
+            # amendment changes neither identity nor substance.
+            _new_labels = _clean_labels(
+                labels if labels is not None
+                else (t.contract.get("labels") or []))
+            if _new_labels:
+                contract["labels"] = _new_labels
             if contract["kind"] == "validation":
                 if not contract["workload"] or not contract["resources"]:
                     raise Rejection("a validation ticket needs a workload and a resource")

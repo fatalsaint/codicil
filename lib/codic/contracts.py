@@ -15,6 +15,8 @@ from .fs import sha256_bytes
 
 # Fields that define the contract a worker is held to. Changing any of these
 # changes the digest, which invalidates pinned claims and prior verdicts.
+# Labels deliberately stay outside this projection: they are display and
+# search metadata, not work substance, so relabeling changes no identity.
 CONTRACT_KEYS = ("question", "acceptance", "files", "role")
 # Acceptance gates carry the evidence question too: a different command list or
 # scope must invalidate the gate. Old tickets have no `kind`, so their digests

@@ -127,7 +127,7 @@ body {
 .editor__actions { display: flex; gap: 8px; }
 .editor__hint { color: var(--muted); font-size: 12px; line-height: 1.5; margin: 2px 0 0; }
 label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; }
-.card__deps { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 2px 0 8px; }
+.card__deps, .card__labels { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 2px 0 8px; }
 .card__deps-label { font-size: 11px; color: var(--faint); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; margin-right: 2px; }
 .chip {
   appearance: none; border: 1px solid var(--line); background: var(--panel-2); color: var(--accent);
@@ -136,6 +136,18 @@ label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: 
 }
 .chip:hover { border-color: var(--accent); }
 .chip--muted { color: var(--muted); }
+.chip--done { text-decoration: line-through; opacity: 0.55; }
+.chip--label {
+  color: var(--good); border-color: rgba(76, 195, 138, 0.4);
+  font-family: inherit; background: rgba(76, 195, 138, 0.08);
+}
+.card { scroll-margin-top: 12px; }
+.search-input {
+  width: 210px; background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 6px 11px; font: inherit; font-size: 13px;
+}
+.search-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
 .btn--more { width: 100%; padding: 8px 12px; }
 .editor-inline {
   margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line);

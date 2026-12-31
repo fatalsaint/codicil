@@ -37,7 +37,11 @@ def _op(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
 
-def ticket_payload(t, dependents=()) -> dict:
+def ticket_payload(t, dependents=(), dep_status=None) -> dict:
+    deps = []
+    for d in getattr(t, "deps", []) or []:
+        deps.append({"id": str(d),
+                     "status": (dep_status or {}).get(str(d), "missing")})
     return {
         "id": t.id,
         "title": getattr(t, "title", "") or "",
@@ -48,9 +52,38 @@ def ticket_payload(t, dependents=()) -> dict:
         "files": list(t.contract.get("files", []) or []),
         "held": bool(getattr(t, "held", False)),
         "objective": str(getattr(t, "objective", "") or ""),
-        "deps": [str(d) for d in (getattr(t, "deps", []) or [])],
+        "labels": [str(x) for x in ((t.contract or {}).get("labels") or [])],
+        "deps": deps,
         "dependents": [str(d) for d in dependents],
     }
+
+
+def labels_from_body(value) -> list[str]:
+    """Accept labels as one comma-separated string or a list of strings."""
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, (list, tuple)):
+        values = value
+    else:
+        raise Rejection("labels must be a string or a list of strings")
+    out: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            raise Rejection("labels must be a string or a list of strings")
+        for part in item.split(","):
+            label = part.strip()
+            if label and label not in out:
+                out.append(label)
+    return out
+
+
+def full_ticket_payload(c: Controller, tid: str):
+    state = c.state()
+    t = state.get(tid)
+    if t is None:
+        return None
+    statuses = {x.id: x.status for x in state.tickets.values()}
+    return ticket_payload(t, dependents_map(state).get(t.id, ()), statuses)
 
 
 def dependents_map(state) -> dict:
@@ -73,9 +106,10 @@ def board_payload(c: Controller) -> dict:
               if t.status in ("review_ready", "approval_ready", "merge_ready")]
     done = [t for t in state.tickets.values() if t.status == "done"]
     dependents = dependents_map(state)
+    statuses = {t.id: t.status for t in state.tickets.values()}
 
     def payload(t):
-        return ticket_payload(t, dependents.get(t.id, ()))
+        return ticket_payload(t, dependents.get(t.id, ()), statuses)
 
     ordered = lambda ts: [payload(t) for t in eligibility.priority_order(state, ts)]  # noqa: E731
     return {
@@ -159,13 +193,11 @@ def make_handler(codic_root: Path, dist: Path):
                     self._json(200, board_payload(controller))
                 elif self.path.startswith("/api/tickets/"):
                     tid = self.path.split("/", 3)[3]
-                    st = controller.state()
-                    t = st.get(tid)
-                    if t is None:
+                    payload = full_ticket_payload(controller, tid)
+                    if payload is None:
                         self._json(404, {"error": f"no ticket {tid}"})
                     else:
-                        self._json(200, ticket_payload(
-                            t, dependents_map(st).get(t.id, ())))
+                        self._json(200, payload)
                 elif self.path.startswith("/api/"):
                     self._json(404, {"error": "unknown endpoint"})
                 else:
@@ -195,19 +227,21 @@ def make_handler(codic_root: Path, dist: Path):
                         if "files" in body:
                             kw["files"] = [str(x) for x in body["files"]]
                             kw["replace_files"] = True
+                        if "labels" in body:
+                            kw["labels"] = labels_from_body(body["labels"])
                         controller.amend_ticket(
                             _op("amend"), tid, actor=MAINT, **kw)
-                        self._json(200, ticket_payload(controller.state().get(tid)))
+                        self._json(200, full_ticket_payload(controller, tid))
                         return
                     if action == "hold":
                         controller.hold(_op("hold"), tid,
                                         reason=str(body.get("reason") or "held from web board"),
                                         actor=MAINT)
-                        self._json(200, ticket_payload(controller.state().get(tid)))
+                        self._json(200, full_ticket_payload(controller, tid))
                         return
                     if action == "resume":
                         controller.resume(_op("resume"), tid, actor=MAINT)
-                        self._json(200, ticket_payload(controller.state().get(tid)))
+                        self._json(200, full_ticket_payload(controller, tid))
                         return
                 self._json(404, {"error": "unknown endpoint"})
             except Rejection as e:

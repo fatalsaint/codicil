@@ -139,6 +139,7 @@ class Ticket:
             "id": self.id, "title": self.title, "role": self.role,
             "question": self.contract.get("question", ""),
             "acceptance": self.contract.get("acceptance", ""),
+            "labels": list(self.contract.get("labels") or []),
             "files": list(self.contract.get("files", [])),
             "reservations": list(self.res_paths),
             "write_scope": effective_scope(self),

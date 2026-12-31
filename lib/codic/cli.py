@@ -92,7 +92,8 @@ def cmd_ticket_add(f: Codic, a) -> int:
                               requires_device=getattr(a, "requires_device",
                                                       False),
                               evidence_only=getattr(a, "evidence_only",
-                                                    False)))
+                                                    False),
+                              labels=getattr(a, "label", None)))
 
 
 def cmd_ticket_scope(f: Codic, a) -> int:
@@ -133,6 +134,7 @@ def cmd_ticket_amend(f: Codic, a) -> int:
     if getattr(a, "clear_producer", False):
         if any(v not in (None, [], "") for v in (
                 a.question, a.accept, a.file, a.blocked_by, a.resource,
+                getattr(a, "label", None),
                 a.requires_device, getattr(a, "kind", None),
                 getattr(a, "evidence_only", None),
                 getattr(a, "workload", None),
@@ -157,7 +159,11 @@ def cmd_ticket_amend(f: Codic, a) -> int:
         prio = data.get("priority", prio)
         prof = data.get("profile", prof)
     replace = bool(getattr(a, "replace_files", False))
+    labels = getattr(a, "label", None)
+    if af:
+        labels = data.get("labels", labels)
     return _emit(c.amend_ticket(_op(a), a.id, question=q, acceptance=acc,
+                                labels=labels,
                                 files=files, deps=deps, priority=prio, actor=MAINT,
                                 replace_files=replace,
                                 resources=(a.resource if a.resource else None),
@@ -1249,7 +1255,10 @@ def build_parser():
                          "the work product; zero tree changes may submit (#242)")
     ta.add_argument("--workload", default="", help="validation workload command")
     ta.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=0)
-    ta.add_argument("--objective", default=""); ta.set_defaults(fn=cmd_ticket_add)
+    ta.add_argument("--objective", default="")
+    ta.add_argument("--label", action="append", default=None,
+                    help="ticket label (repeatable; comma-separated values are split)")
+    ta.set_defaults(fn=cmd_ticket_add)
     tam = t.add_parser("amend"); mut(tam)
     tam.add_argument("id"); tam.add_argument("--question"); tam.add_argument("--accept")
     tam.add_argument("--file", action="append"); tam.add_argument("--blocked-by", action="append")
@@ -1269,6 +1278,9 @@ def build_parser():
     tam.add_argument("--kind", default=None); tam.add_argument("--workload", default=None)
     tam.add_argument("--workload-timeout", dest="workload_timeout", type=int, default=None)
     tam.add_argument("--amend-file", dest="amend_file", default="")
+    tam.add_argument("--label", action="append", default=None,
+                     help="replace the ticket label list (repeatable; "
+                          "comma-separated values are split; --label '' clears)")
     tam.add_argument("--replace-files", dest="replace_files", action="store_true",
                      help="replace the declared file list instead of adding to it "
                           "(default: --file unions with the existing scope, #175)")

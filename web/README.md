@@ -51,7 +51,11 @@ the CLI, as the maintainer actor.
 - `GET /api/tickets/<id>` — one ticket's board payload.
 - `POST /api/board/move` `{id, dir: "up"|"down"}` — swap a backlog
   ticket with its neighbor and renumber backlog priorities.
-- `POST /api/tickets/<id>/amend` `{question?, acceptance?, files?}` —
-  amend the contract (files replaces the list when provided).
+- `POST /api/tickets/<id>/amend` `{question?, acceptance?, files?,
+  labels?}` — amend the contract (files replaces the list and labels
+  replaces the label list when provided; labels may be a list or one
+  comma-separated string). Labels are search metadata stored in the
+  contract outside its digest, so relabeling changes no contract
+  identity.
 - `POST /api/tickets/<id>/hold` `{reason?}` / `.../resume` — explicit
   hold and release, independent of any advisory scoping opt-in.

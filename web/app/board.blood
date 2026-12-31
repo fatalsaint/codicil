@@ -8,6 +8,12 @@
 namespace codic_board
 
 @derive(Eq, Show, Default, std.Json, web.Wire)
+pub struct DepRef {
+    pub id: str = ""
+    pub status: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
 pub struct Ticket {
     pub id: str = ""
     pub title: str = ""
@@ -17,7 +23,8 @@ pub struct Ticket {
     pub acceptance: str = ""
     pub held: bool = false
     pub objective: str = ""
-    pub deps: Vec<str> = []
+    pub labels: Vec<str> = []
+    pub deps: Vec<DepRef> = []
     pub dependents: Vec<str> = []
 }
 
@@ -33,6 +40,7 @@ pub struct Board {
 pub struct SaveReq {
     pub question: str
     pub acceptance: str
+    pub labels: str
 }
 
 @derive(Eq, Show, std.Json, web.Wire)
@@ -51,7 +59,9 @@ pub struct State {
     pub selected: str = ""
     pub edit_q: str = ""
     pub edit_a: str = ""
+    pub edit_labels: str = ""
     pub dark: bool = true
+    pub query: str = ""
     pub shown_backlog: u64 = 10u64
     pub shown_active: u64 = 10u64
     pub shown_review: u64 = 10u64
@@ -65,6 +75,7 @@ pub enum Msg {
     Deselect
     EditQ(str)
     EditA(str)
+    EditLabels(str)
     SaveEdit
     MoveUp(str)
     MoveDown(str)
@@ -72,28 +83,114 @@ pub enum Msg {
     ToggleTheme
     DismissError
     ShowMore(str)
+    Search(str)
 }
 
 const BOARD_PATH: str = "/api/board"
 
-priv fn find_fields(s: State, id: str) -> (str, str, bool) {
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(web.to_lower_ascii(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn labels_text(labels: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..labels.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(labels[i].clone())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn any_label_matches(t: Ticket, needle: str) -> bool {
+    for i in 0..t.labels.len() {
+        if ascii_lower(t.labels[i].clone()).contains(needle.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ticket_matches(t: Ticket, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    ascii_lower(t.id).contains(needle.clone())
+        || ascii_lower(t.title).contains(needle.clone())
+        || ascii_lower(t.question).contains(needle.clone())
+        || ascii_lower(t.objective).contains(needle.clone())
+        || any_label_matches(t.clone(), needle)
+}
+
+priv fn filtered(tickets: Vec<Ticket>, needle: str) -> Vec<Ticket> {
+    let out: Vec<Ticket> = []
+    for t in tickets {
+        if ticket_matches(t.clone(), needle.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn find_ticket(s: State, id: str) -> Ticket {
     for i in 0..s.board.backlog.len() {
         let t = s.board.backlog[i]
-        if t.id == id { return (t.question.clone(), t.acceptance.clone(), t.held) }
+        if t.id == id { return t.clone() }
     }
     for i in 0..s.board.active.len() {
         let t = s.board.active[i]
-        if t.id == id { return (t.question.clone(), t.acceptance.clone(), t.held) }
+        if t.id == id { return t.clone() }
     }
     for i in 0..s.board.review.len() {
         let t = s.board.review[i]
-        if t.id == id { return (t.question.clone(), t.acceptance.clone(), t.held) }
+        if t.id == id { return t.clone() }
     }
     for i in 0..s.board.done.len() {
         let t = s.board.done[i]
-        if t.id == id { return (t.question.clone(), t.acceptance.clone(), t.held) }
+        if t.id == id { return t.clone() }
     }
-    ("".clone(), "".clone(), false)
+    Ticket {}
+}
+
+priv fn find_fields(s: State, id: str) -> (str, str, bool, str) {
+    let t = find_ticket(s, id)
+    (t.question.clone(), t.acceptance.clone(), t.held,
+     labels_text(t.labels.clone()))
+}
+
+priv fn reveal(mut s: State, id: str) {
+    // A jump to a card the current search excludes would select nothing
+    // visible, so clear that search first. A matching search stays.
+    let needle = ascii_lower(s.query.trim())
+    if !needle.is_empty() {
+        let target = find_ticket(s.clone(), id.clone())
+        if !target.id.is_empty() && !ticket_matches(target, needle) {
+            s.query = "".clone()
+        }
+    }
+    // Raise the target column cap so a dependency jump actually
+    // renders the selected card (columns cap at shown_* per column).
+    for i in 0..s.board.backlog.len() {
+        if s.board.backlog[i].id == id && s.shown_backlog <= i {
+            s.shown_backlog = i + 1u64
+        }
+    }
+    for i in 0..s.board.active.len() {
+        if s.board.active[i].id == id && s.shown_active <= i {
+            s.shown_active = i + 1u64
+        }
+    }
+    for i in 0..s.board.review.len() {
+        if s.board.review[i].id == id && s.shown_review <= i {
+            s.shown_review = i + 1u64
+        }
+    }
+    for i in 0..s.board.done.len() {
+        if s.board.done[i].id == id && s.shown_done <= i {
+            s.shown_done = i + 1u64
+        }
+    }
 }
 
 priv fn fetch_board(mut s: State, mut c: web.Cmds<Msg>) {
@@ -148,19 +245,26 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             }
         }
         .Select(id) => {
-            let (q, a, _h) = find_fields(s.clone(), id.clone())
+            reveal(mut s, id.clone())
+            let selector = "[data-ticket='${id}']"
+            let (q, a, _h, labels) = find_fields(s.clone(), id.clone())
             s.selected = id
             s.edit_q = q
             s.edit_a = a
+            s.edit_labels = labels
+            c.scroll_into_view(.Select(selector), block: .Center, smooth: true)
         }
         .Deselect => { s.selected = "" }
         .EditQ(text) => { s.edit_q = move text; c.skip_draw() }
         .EditA(text) => { s.edit_a = move text; c.skip_draw() }
+        .EditLabels(text) => { s.edit_labels = move text; c.skip_draw() }
         .SaveEdit => {
             if s.selected.is_empty() { return }
             let url = "/api/tickets/${s.selected}/amend"
             let id = c.fetch(web.Request.post_json(
-                url, SaveReq { question: s.edit_q.clone(), acceptance: s.edit_a.clone() }))
+                url, SaveReq { question: s.edit_q.clone(),
+                               acceptance: s.edit_a.clone(),
+                               labels: s.edit_labels.clone() }))
             s.pending = id.raw()
             s.pending_kind = "mutate"
         }
@@ -177,19 +281,20 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.pending_kind = "mutate"
         }
         .ToggleHold(id) => {
-            let (_q, _a, held) = find_fields(s.clone(), id.clone())
+            let (_q, _a, held, _labels) = find_fields(s.clone(), id.clone())
             let path = if held {
                 "/api/tickets/${id}/resume"
             } else {
                 "/api/tickets/${id}/hold"
             }
             let rid = c.fetch(web.Request.post_json(
-                path, SaveReq { question: "", acceptance: "" }))
+                path, SaveReq { question: "", acceptance: "", labels: "" }))
             s.pending = rid.raw()
             s.pending_kind = "mutate"
         }
         .ToggleTheme => { s.dark = !s.dark }
         .DismissError => { s.error = "" }
+        .Search(text) => { s.query = move text }
         .ShowMore(col) => {
             match col {
                 "backlog" => { s.shown_backlog += 10u64 }
@@ -202,7 +307,8 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
 }
 
 priv fn draw_card(t: Ticket, backlog: bool, selected: bool,
-                 edit_q: str, edit_a: str, mut v: web.View<Msg>) {
+                 edit_q: str, edit_a: str, edit_labels: str,
+                 mut v: web.View<Msg>) {
     let cls = if selected { "card is-selected" } else { "card" }
     let cls = if t.held { "${cls} is-held" } else { cls }
     v.cls("article", cls) { v =>
@@ -220,13 +326,27 @@ priv fn draw_card(t: Ticket, backlog: bool, selected: bool,
         v.cls("p", "card__question") { v =>
             v.text(t.question.clone())
         }
+        if !t.labels.is_empty() {
+            v.cls("div", "card__labels") { v =>
+                for i in 0..t.labels.len() {
+                    let label = t.labels[i].clone()
+                    v.button("label-${t.id}-${i}", label.clone(),
+                        .Search(label), class: "chip chip--label")
+                }
+            }
+        }
         if !t.deps.is_empty() {
             v.cls("div", "card__deps") { v =>
                 v.cls_text("span", "card__deps-label", "depends on:")
                 for i in 0..t.deps.len() {
                     let dep = t.deps[i].clone()
-                    v.button("dep-${t.id}-${i}", dep.clone(), .Select(dep),
-                        class: "chip")
+                    let dep_cls = if dep.status == "done" {
+                        "chip chip--done"
+                    } else {
+                        "chip"
+                    }
+                    v.button("dep-${t.id}-${i}", dep.id.clone(),
+                        .Select(dep.id.clone()), class: dep_cls)
                 }
             }
         }
@@ -263,6 +383,10 @@ priv fn draw_card(t: Ticket, backlog: bool, selected: bool,
                     name: "acceptance", class: "editor__field",
                     kind: .Area,
                 ) { move val => .EditA(move val) }
+                v.field("edit-labels", "Labels", edit_labels,
+                    name: "labels", class: "editor__field",
+                    placeholder: "backend, urgent",
+                ) { move val => .EditLabels(move val) }
                 v.cls("div", "editor__actions") { v =>
                     v.button("save", "Save changes", .SaveEdit,
                         class: "btn btn--primary")
@@ -270,15 +394,17 @@ priv fn draw_card(t: Ticket, backlog: bool, selected: bool,
                         class: "btn btn--ghost")
                 }
                 v.cls_text("p", "editor__hint",
-                    "Saving amends the contract (maintainer act, journalled). Claims, dispatch, and gates are unaffected while you edit.")
+                    "Saving amends the contract (maintainer act, journalled). Labels are metadata only and do not change contract identity.")
             }
         }
     }
 }
 
-priv fn draw_column(title: str, col_key: str, tickets: Vec<Ticket>,
+priv fn draw_column(title: str, col_key: str, all_tickets: Vec<Ticket>,
                     backlog: bool, selected: str, edit_q: str,
-                    edit_a: str, shown: u64, mut v: web.View<Msg>) {
+                    edit_a: str, edit_labels: str, shown: u64, needle: str,
+                    mut v: web.View<Msg>) {
+    let tickets = filtered(all_tickets, needle)
     let total = tickets.len()
     v.cls("section", "col") { v =>
         v.cls("header", "col__head") { v =>
@@ -290,7 +416,7 @@ priv fn draw_column(title: str, col_key: str, tickets: Vec<Ticket>,
             for i in 0..limit {
                 let t = tickets[i]
                 draw_card(t, backlog, t.id == selected,
-                    edit_q.clone(), edit_a.clone(), mut v)
+                    edit_q.clone(), edit_a.clone(), edit_labels.clone(), mut v)
             }
             if tickets.is_empty() {
                 v.cls_text("p", "col__empty", "Nothing here.")
@@ -313,6 +439,10 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 v.cls_text("span", "shell__name", "Codicil Board")
             }
             v.cls("div", "shell__tools") { v =>
+                v.field("search", "Search", s.query.clone(),
+                    name: "search", class: "search-input",
+                    placeholder: "Search id, title, question, label…",
+                ) { move val => .Search(move val) }
                 v.button("refresh", "Refresh", .Refresh, class: "btn")
                 let theme_label = if s.dark { "Light" } else { "Dark" }
                 v.button("theme", theme_label, .ToggleTheme, class: "btn btn--ghost")
@@ -327,19 +457,20 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         if !s.loaded {
             v.cls_text("p", "shell__loading", "Loading board…")
         }
+        let needle = ascii_lower(s.query.trim())
         v.main(class: "board") { v =>
             draw_column("Backlog", "backlog", s.board.backlog.clone(), true,
                 s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.shown_backlog, mut v)
+                s.edit_labels.clone(), s.shown_backlog, needle.clone(), mut v)
             draw_column("In flight", "active", s.board.active.clone(), false,
                 s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.shown_active, mut v)
+                s.edit_labels.clone(), s.shown_active, needle.clone(), mut v)
             draw_column("In review", "review", s.board.review.clone(), false,
                 s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.shown_review, mut v)
+                s.edit_labels.clone(), s.shown_review, needle.clone(), mut v)
             draw_column("Done", "done", s.board.done.clone(), false,
                 s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.shown_done, mut v)
+                s.edit_labels.clone(), s.shown_done, needle.clone(), mut v)
         }
     }
 }
