@@ -1,8 +1,10 @@
 /// Codicil kanban board island: backlog / in-flight / in-review / done
 /// columns fed by the Codicil web API (`web/server.py`). Backlog cards
 /// arrange top-to-bottom with move buttons (priority renumbered by the
-/// server); clicking a card expands an inline editor at the card for
-/// its question and acceptance text. Columns cap at 10 cards with a
+/// server) and pointer drag-and-drop; clicking anywhere on a card opens
+/// a centered modal editor for its question and acceptance text, and
+/// the New ticket button opens the same modal in create mode. Columns
+/// cap at 10 cards with a
 /// "Show more" overflow. Advisory-only server state: all mutations go
 /// through the normal controller transacts server-side.
 namespace codic_board
@@ -74,9 +76,6 @@ pub struct State {
     pub creating: bool = false
     pub new_id: str = ""
     pub new_title: str = ""
-    pub new_q: str = ""
-    pub new_a: str = ""
-    pub new_labels: str = ""
     pub drag_id: str = ""
     pub drag_pointer: i32 = 0i32
     pub drag_active: bool = false
@@ -109,10 +108,8 @@ pub enum Msg {
     ToggleCreate
     NewId(str)
     NewTitle(str)
-    NewQ(str)
-    NewA(str)
-    NewLabels(str)
     CreateTicket
+    Backdrop
     CardDown(str, web.PointerEvent)
     CardMove(str, web.PointerEvent)
     CardEnter(str, web.PointerEvent)
@@ -238,6 +235,7 @@ priv fn apply_select(mut s: State, id: str, mut c: web.Cmds<Msg>) {
     reveal(mut s, id.clone())
     let selector = "[data-ticket='${id}']"
     let (q, a, _h, labels) = find_fields(s.clone(), id.clone())
+    s.creating = false
     s.selected = id.clone()
     s.edit_q = q
     s.edit_a = a
@@ -294,9 +292,9 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                             s.creating = false
                             s.new_id = "".clone()
                             s.new_title = "".clone()
-                            s.new_q = "".clone()
-                            s.new_a = "".clone()
-                            s.new_labels = "".clone()
+                            s.edit_q = "".clone()
+                            s.edit_a = "".clone()
+                            s.edit_labels = "".clone()
                         }
                         fetch_board(mut s, mut c)
                     }
@@ -346,22 +344,40 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .ToggleTheme => { s.dark = !s.dark }
         .DismissError => { s.error = "" }
         .Search(text) => { s.query = move text }
-        .ToggleCreate => { s.creating = !s.creating }
+        .ToggleCreate => {
+            s.creating = !s.creating
+            if s.creating {
+                // Create reuses the editor fields in the same modal panel.
+                s.selected = "".clone()
+                s.edit_q = "".clone()
+                s.edit_a = "".clone()
+                s.edit_labels = "".clone()
+            }
+        }
+        .Backdrop => {
+            if s.creating {
+                s.creating = false
+                s.new_id = "".clone()
+                s.new_title = "".clone()
+                s.edit_q = "".clone()
+                s.edit_a = "".clone()
+                s.edit_labels = "".clone()
+            } else {
+                s.selected = "".clone()
+            }
+        }
         .NewId(text) => { s.new_id = move text; c.skip_draw() }
         .NewTitle(text) => { s.new_title = move text; c.skip_draw() }
-        .NewQ(text) => { s.new_q = move text; c.skip_draw() }
-        .NewA(text) => { s.new_a = move text; c.skip_draw() }
-        .NewLabels(text) => { s.new_labels = move text; c.skip_draw() }
         .CreateTicket => {
             if s.new_id.trim().is_empty() || s.new_title.trim().is_empty()
-                    || s.new_q.trim().is_empty() || s.new_a.trim().is_empty() {
+                    || s.edit_q.trim().is_empty() || s.edit_a.trim().is_empty() {
                 s.error = "A ticket id, title, question, and acceptance are required."
                 return
             }
             let rid = c.fetch(web.Request.post_json("/api/tickets", CreateReq {
                 id: s.new_id.clone(), title: s.new_title.clone(),
-                question: s.new_q.clone(), acceptance: s.new_a.clone(),
-                labels: s.new_labels.clone() }))
+                question: s.edit_q.clone(), acceptance: s.edit_a.clone(),
+                labels: s.edit_labels.clone() }))
             s.pending = rid.raw()
             s.pending_kind = "create"
         }
@@ -371,18 +387,22 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             // The actions row (Edit/Hold/move buttons) sits at the card
             // bottom; presses there belong to those buttons, not a drag.
             if ev.height > 0.0 && ev.local_y > ev.height - 48.0 { return }
+            // Every card is a click candidate (whole-card click opens
+            // its details); only backlog cards can actually drag, which
+            // drag_from >= 0 marks. Other columns keep drag_from = -1.
             let idx = backlog_index(s.clone(), id.clone())
-            if idx >= s.board.backlog.len() { return }
+            let from = if idx < s.board.backlog.len() { idx.to_i64() } else { -1i64 }
             s.drag_id = id
             s.drag_pointer = ev.pointer_id
             s.drag_active = false
-            s.drag_from = idx.to_i64()
-            s.drag_target = idx.to_i64()
+            s.drag_from = from
+            s.drag_target = from
             s.drag_x = ev.x
             s.drag_y = ev.y
         }
         .CardMove(id, ev) => {
             if s.drag_id.is_empty() || ev.pointer_id != s.drag_pointer { return }
+            if s.drag_from < 0i64 { return }
             if !s.drag_active {
                 let dx = ev.x - s.drag_x
                 let dy = ev.y - s.drag_y
@@ -402,6 +422,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         }
         .CardEnter(id, ev) => {
             if s.drag_id.is_empty() || ev.pointer_id != s.drag_pointer { return }
+            if s.drag_from < 0i64 { return }
             if id == s.drag_id { return }
             let idx = backlog_index(s.clone(), id.clone())
             if idx >= s.board.backlog.len() { return }
@@ -468,8 +489,61 @@ priv fn editor_label(id: str, text: str, mut v: web.View<Msg>) {
     }
 }
 
+priv fn draw_editor_panel(s: State, mut v: web.View<Msg>) {
+    // One centered modal for both editing and creating: the create form
+    // is this same panel plus the Ticket id and Title fields, sharing
+    // the Question/Acceptance/Labels fields and their state.
+    v.cls("div", "modal-backdrop") { v =>
+        v.on(web.CLICK) { _ev => .Some(.Backdrop) }
+        v.cls("section", "modal-panel") { v =>
+            v.on(web.CLICK, stop: true) { _ev => .None }
+            if s.creating {
+                v.cls_text("h2", "modal-panel__title", "New ticket")
+            } else {
+                v.cls_text("h2", "modal-panel__title", "Edit ${s.selected}")
+            }
+            if s.creating {
+                editor_label("new-id", "Ticket id", mut v)
+                v.field("new-id", "Ticket id", s.new_id.clone(),
+                    name: "id", class: "editor__field",
+                    placeholder: "T123", attrs: [("id", "new-id")],
+                ) { move val => .NewId(move val) }
+                editor_label("new-title", "Title", mut v)
+                v.field("new-title", "Title", s.new_title.clone(),
+                    name: "title", class: "editor__field",
+                    attrs: [("id", "new-title")],
+                ) { move val => .NewTitle(move val) }
+            }
+            editor_label("edit-q", "Question", mut v)
+            v.field("edit-q", "Question", s.edit_q.clone(),
+                name: "question", class: "editor__field modal__area",
+                kind: .Area, attrs: [("id", "edit-q")],
+            ) { move val => .EditQ(move val) }
+            editor_label("edit-a", "Acceptance criteria", mut v)
+            v.field("edit-a", "Acceptance criteria", s.edit_a.clone(),
+                name: "acceptance", class: "editor__field modal__area",
+                kind: .Area, attrs: [("id", "edit-a")],
+            ) { move val => .EditA(move val) }
+            editor_label("edit-labels", "Labels", mut v)
+            v.field("edit-labels", "Labels", s.edit_labels.clone(),
+                name: "labels", class: "editor__field",
+                placeholder: "backend, urgent",
+                attrs: [("id", "edit-labels")],
+            ) { move val => .EditLabels(move val) }
+            v.cls("div", "editor__actions") { v =>
+                let save_msg = if s.creating { Msg.CreateTicket } else { Msg.SaveEdit }
+                let close_msg = if s.creating { Msg.ToggleCreate } else { Msg.Deselect }
+                let save_label = if s.creating { "Create ticket" } else { "Save changes" }
+                v.button("save", save_label, save_msg, class: "btn btn--primary")
+                v.button("close-editor", "Close", close_msg, class: "btn btn--ghost")
+            }
+            v.cls_text("p", "editor__hint",
+                "Saving amends the contract (maintainer act, journalled). Labels are metadata only and do not change contract identity.")
+        }
+    }
+}
+
 priv fn draw_card(t: Ticket, backlog: bool, selected: bool, dragging: bool,
-                 edit_q: str, edit_a: str, edit_labels: str,
                  mut v: web.View<Msg>) {
     let cls = if selected { "card is-selected" } else { "card" }
     let cls = if t.held { "${cls} is-held" } else { cls }
@@ -541,40 +615,12 @@ priv fn draw_card(t: Ticket, backlog: bool, selected: bool, dragging: bool,
                     class: "btn btn--icon", label: "Move down")
             }
         }
-        if selected {
-            v.cls("div", "editor-inline") { v =>
-                editor_label("edit-q", "Question", mut v)
-                v.field("edit-q", "Question", edit_q,
-                    name: "question", class: "editor__field",
-                    kind: .Area, attrs: [("id", "edit-q")],
-                ) { move val => .EditQ(move val) }
-                editor_label("edit-a", "Acceptance criteria", mut v)
-                v.field("edit-a", "Acceptance criteria", edit_a,
-                    name: "acceptance", class: "editor__field",
-                    kind: .Area, attrs: [("id", "edit-a")],
-                ) { move val => .EditA(move val) }
-                editor_label("edit-labels", "Labels", mut v)
-                v.field("edit-labels", "Labels", edit_labels,
-                    name: "labels", class: "editor__field",
-                    placeholder: "backend, urgent",
-                    attrs: [("id", "edit-labels")],
-                ) { move val => .EditLabels(move val) }
-                v.cls("div", "editor__actions") { v =>
-                    v.button("save", "Save changes", .SaveEdit,
-                        class: "btn btn--primary")
-                    v.button("close-editor", "Close", .Deselect,
-                        class: "btn btn--ghost")
-                }
-                v.cls_text("p", "editor__hint",
-                    "Saving amends the contract (maintainer act, journalled). Labels are metadata only and do not change contract identity.")
-            }
-        }
+
     }
 }
 
 priv fn draw_column(title: str, col_key: str, all_tickets: Vec<Ticket>,
-                    backlog: bool, selected: str, edit_q: str,
-                    edit_a: str, edit_labels: str, shown: u64, needle: str,
+                    backlog: bool, selected: str, shown: u64, needle: str,
                     drag_id: str, drag_active: bool, drag_target: i64,
                     mut v: web.View<Msg>) {
     let tickets = filtered(all_tickets, needle)
@@ -596,8 +642,7 @@ priv fn draw_column(title: str, col_key: str, all_tickets: Vec<Ticket>,
             for i in 0..limit {
                 let t = tickets[i]
                 draw_card(t, backlog, t.id == selected,
-                    drag_active && t.id == drag_id,
-                    edit_q.clone(), edit_a.clone(), edit_labels.clone(), mut v)
+                    drag_active && t.id == drag_id, mut v)
             }
             if tickets.is_empty() {
                 v.cls_text("p", "col__empty", "Nothing here.")
@@ -640,57 +685,19 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         if !s.loaded {
             v.cls_text("p", "shell__loading", "Loading board…")
         }
-        if s.creating {
-            v.cls("section", "create-panel") { v =>
-                v.cls_text("h2", "create-panel__title", "New backlog ticket")
-                editor_label("new-id", "Ticket id", mut v)
-                v.field("new-id", "Ticket id", s.new_id.clone(),
-                    name: "id", class: "editor__field",
-                    placeholder: "T123", attrs: [("id", "new-id")],
-                ) { move val => .NewId(move val) }
-                editor_label("new-title", "Title", mut v)
-                v.field("new-title", "Title", s.new_title.clone(),
-                    name: "title", class: "editor__field",
-                    attrs: [("id", "new-title")],
-                ) { move val => .NewTitle(move val) }
-                editor_label("new-q", "Question", mut v)
-                v.field("new-q", "Question", s.new_q.clone(),
-                    name: "question", class: "editor__field",
-                    kind: .Area, attrs: [("id", "new-q")],
-                ) { move val => .NewQ(move val) }
-                editor_label("new-a", "Acceptance criteria", mut v)
-                v.field("new-a", "Acceptance criteria", s.new_a.clone(),
-                    name: "acceptance", class: "editor__field",
-                    kind: .Area, attrs: [("id", "new-a")],
-                ) { move val => .NewA(move val) }
-                editor_label("new-labels", "Labels", mut v)
-                v.field("new-labels", "Labels", s.new_labels.clone(),
-                    name: "labels", class: "editor__field",
-                    placeholder: "backend, urgent",
-                    attrs: [("id", "new-labels")],
-                ) { move val => .NewLabels(move val) }
-                v.cls("div", "editor__actions") { v =>
-                    v.button("create-ticket", "Create ticket", .CreateTicket,
-                        class: "btn btn--primary")
-                    v.button("cancel-create", "Cancel", .ToggleCreate,
-                        class: "btn btn--ghost")
-                }
-            }
-        }
         let needle = ascii_lower(s.query.trim())
         v.main(class: "board") { v =>
             draw_column("Backlog", "backlog", s.board.backlog.clone(), true,
-                s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.edit_labels.clone(), s.shown_backlog, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
+                s.selected.clone(), s.shown_backlog, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
             draw_column("In flight", "active", s.board.active.clone(), false,
-                s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.edit_labels.clone(), s.shown_active, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
+                s.selected.clone(), s.shown_active, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
             draw_column("In review", "review", s.board.review.clone(), false,
-                s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.edit_labels.clone(), s.shown_review, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
+                s.selected.clone(), s.shown_review, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
             draw_column("Done", "done", s.board.done.clone(), false,
-                s.selected.clone(), s.edit_q.clone(), s.edit_a.clone(),
-                s.edit_labels.clone(), s.shown_done, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
+                s.selected.clone(), s.shown_done, needle.clone(), s.drag_id.clone(), s.drag_active, s.drag_target, mut v)
+        }
+        if s.creating || !s.selected.is_empty() {
+            draw_editor_panel(s.clone(), mut v)
         }
     }
 }
