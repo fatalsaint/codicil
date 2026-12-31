@@ -68,7 +68,20 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC26 (current)
+### 5.0 RC27 (current)
+
+Version `3.0.0rc27`, tag `v3.0.0rc27` (annotated), source
+`b76f08b704f7cc37e8462b1b63c4f1eb1ea82809`. Carries on top of `v3.0.0rc26`:
+web board header search, struck-through done dependencies,
+dependency-chip reveal and scroll-to-card, and ticket labels (contract
+metadata outside the digest projections; CLI, API, and board editor
+surface). No new event types; the only payload change is the optional
+`labels` contract key and the dependency id/status pairs.
+Regression 119/119 green at the tagged tree in a single recorded run;
+artifact checksums, upgrade/compatibility/rollback procedures:
+`RELEASE-v3.0.0rc27.md`. No open items at this cut.
+
+### 5.1 RC26 (historical)
 
 Version `3.0.0rc26`, tag `v3.0.0rc26` (annotated), source
 `f06dea9c6b1cbdcb0dcc4395691e0dc4d47c9962`. Carries on top of `v3.0.0rc25`:
