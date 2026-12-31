@@ -104,6 +104,9 @@ pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.responses({ id, move res => .Resp(id.raw(), move res) })
+    // Auto-refresh: agents claim/submit/move tickets continuously, so
+    // the board re-fetches on a slow timer even between user actions.
+    sub.every("board-refresh", std.time.seconds(15), .Refresh)
 }
 
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
