@@ -68,7 +68,23 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC28 (current)
+### 5.0 RC29 (current)
+
+Version `3.0.0rc29`, tag `v3.0.0rc29` (annotated), source
+`ccbdfd86142bd83f708d19cbc85ca2104ba1d89c`. Carries on top of `v3.0.0rc28`:
+pointer drag-and-drop for backlog cards (`to:<index>` move endpoint),
+a centered modal editor shared by edit and create with whole-card
+click opening details in every column, and a light-theme fix
+(document-level theme attribute plus shell background/text color).
+No new event types or payload fields.
+Regression 118/119 at the tagged tree (sustained rotation-timing flake
+under load ~10, passing standalone on retry, disclosed in the release
+record), plus headless-Chromium Playwright verification of click,
+drag, modal create, backdrop close, and light-mode computed styles;
+artifact checksums, upgrade/compatibility/rollback procedures:
+`RELEASE-v3.0.0rc29.md`. No open items at this cut.
+
+### 5.1 RC28 (historical)
 
 Version `3.0.0rc28`, tag `v3.0.0rc28` (annotated), source
 `110a5c38b49c52f01e605026de2460a6e83c1cf7`. Carries on top of `v3.0.0rc27`:
