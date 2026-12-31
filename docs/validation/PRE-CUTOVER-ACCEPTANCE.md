@@ -68,7 +68,19 @@ remain part of the authorized cutover, not this rehearsal.
 
 ## 5. Release candidates
 
-### 5.0 RC27 (current)
+### 5.0 RC28 (current)
+
+Version `3.0.0rc28`, tag `v3.0.0rc28` (annotated), source
+`110a5c38b49c52f01e605026de2460a6e83c1cf7`. Carries on top of `v3.0.0rc27`:
+visible editor field labels (Question, Acceptance criteria, Labels,
+linked `for`/`id`) and backlog ticket creation from the web UI (New
+ticket form over a new `POST /api/tickets` endpoint using the existing
+add transact). No new event types or payload fields.
+Regression 119/119 green at the tagged tree in a single recorded run;
+artifact checksums, upgrade/compatibility/rollback procedures:
+`RELEASE-v3.0.0rc28.md`. No open items at this cut.
+
+### 5.1 RC27 (historical)
 
 Version `3.0.0rc27`, tag `v3.0.0rc27` (annotated), source
 `b76f08b704f7cc37e8462b1b63c4f1eb1ea82809`. Carries on top of `v3.0.0rc26`:
